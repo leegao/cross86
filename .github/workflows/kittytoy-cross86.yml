@@ -1,0 +1,276 @@
+name: KittyToy 60s Game Bring-Up CI (cross86)
+
+# Adapted from the FEX-based KittyToy bring-up workflow:
+#   * KittyToy.exe/.pck are downloaded from the
+#     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo.
+#   * No FEX build and no AOT compile: this workflow waits for the CI
+#     (ci.yml) run for the same commit to complete, then takes the cross86
+#     ARM64EC plugin DLL from its cross86-winemu artifact instead of
+#     building cross86 here.
+#   * The plugin is installed into DroidDeck-Proton like the FEX plugins
+#     were: cross86-arm64ec.dll as itself and as wow64cpu.dll (it implements
+#     the wow64cpu interface), with cross86-cache-service.exe alongside it
+#     (the DLL launches the cache service by path relative to its own
+#     module path).
+#   * The final screenshot is published to the kittytoy-screenshots branch
+#     and embedded in the run summary via its raw URL (job summaries cannot
+#     reference runner-local or artifact-relative image paths).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  # contents: write lets the screenshot-publish step push the final
+  # screenshot to the kittytoy-screenshots branch for the run summary.
+  contents: write
+  actions: read
+
+jobs:
+  test-kittytoy-60s:
+    runs-on: ubuntu-24.04-arm
+    # Generous timeout: the job first waits for CI to complete (see below).
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime dependencies and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 curl tar xz-utils zstd xvfb \
+            libpulse0 libasound2t64 libgl1 libvulkan1 \
+            libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
+            libxinerama1 libxxf86vm1 libfreetype6 fontconfig \
+            imagemagick x11-utils procps
+
+      - name: Download KittyToy binaries
+        run: |
+          mkdir -p kittytoy
+          curl -fSL -o kittytoy/KittyToy.exe "https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.exe"
+          curl -fSL -o kittytoy/KittyToy.pck "https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.pck"
+          ls -lh kittytoy/
+
+      - name: Fetch and unpack DroidDeck-Proton 11-11.9
+        run: |
+          PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
+          mkdir -p /opt/droiddeck-proton
+          curl -fsSL "$PROTON_URL" | tar -xz -C /opt/droiddeck-proton --strip-components=1
+
+      - name: Wait for CI run for this commit to complete
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          # Poll for the CI run of this commit instead of using a workflow_run
+          # trigger: workflow_run only fires when this file is on the default
+          # branch, so it would silently never trigger from a feature branch.
+          # ci.yml triggers on the same push/PR, so its run for HEAD_SHA exists
+          # (or appears shortly); wait for it to complete successfully.
+          echo "Waiting for CI (ci.yml) run for commit $HEAD_SHA ..."
+          run_id=""
+          for attempt in $(seq 1 20); do
+            run_id="$(gh run list --workflow ci.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            if [[ -n "$run_id" ]]; then break; fi
+            echo "CI run for $HEAD_SHA not visible yet (attempt $attempt/20), waiting 30s..."
+            sleep 30
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "ERROR: no CI run found for commit $HEAD_SHA; cannot wait for it. Push the commit so CI runs, then re-run this workflow." >&2
+            exit 1
+          fi
+          echo "Found CI run $run_id; waiting for completion..."
+          status=""
+          for attempt in $(seq 1 120); do
+            status="$(gh run view "$run_id" --json status --jq '.status')"
+            if [[ "$status" == "completed" ]]; then break; fi
+            echo "CI run $run_id status=$status (attempt $attempt/120), waiting 30s..."
+            sleep 30
+          done
+          if [[ "$status" != "completed" ]]; then
+            echo "ERROR: timed out waiting for CI run $run_id to complete (last status=$status)" >&2
+            exit 1
+          fi
+          conclusion="$(gh run view "$run_id" --json conclusion --jq '.conclusion')"
+          echo "CI run $run_id conclusion=$conclusion"
+          if [[ "$conclusion" != "success" ]]; then
+            echo "ERROR: CI run $run_id did not succeed (conclusion=$conclusion); not downloading artifacts." >&2
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download WinEmu package from CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          echo "Downloading cross86-winemu artifact from CI run $RUN_ID"
+          gh run download "$RUN_ID" --name cross86-winemu --dir cross86-winemu
+          ls -lh cross86-winemu
+
+      - name: Install cross86 ARM64EC plugin into DroidDeck-Proton
+        run: |
+          set -euo pipefail
+          cd cross86-winemu
+          sha256sum -c cross86-*.tzst.sha256
+          mkdir -p extracted
+          tar --zstd -xf cross86-*.tzst -C extracted
+          ls -lh extracted
+
+          WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/cross86-arm64ec.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
+          cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
+
+      - name: Run KittyToy for 60 seconds with 5-second periodic screenshot capture
+        env:
+          WINEPREFIX: ${{ github.workspace }}/wineprefix
+          PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+        run: |
+          mkdir -p screenshots
+
+          # Clean any stale X11 locks/sockets and launch persistent Xvfb BEFORE wineboot
+          # (Avoid running xvfb-run -a prior to Xvfb :99, as xvfb-run's async SIGTERM cleanup
+          # unlinks /tmp/.X11-unix/X99 and causes explorer.exe / winex11.drv nodrv_CreateWindow!)
+          rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+          Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
+          XVFB_PID=$!
+          export DISPLAY=:99
+          for w in $(seq 1 20); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.2
+          done
+
+          # Initialize Wineprefix on the active persistent :99 display and wait for wineboot
+          wine wineboot -u || true
+          wineserver -w || true
+
+          # Install the cross86 plugin into the prefix too (mirrors cross86's own
+          # Wine test scripts): builtin/override rules may otherwise select a
+          # stale prefix copy. Stop wineserver first so no stale module is loaded;
+          # the next wine invocation restarts it. The cache service exe must sit
+          # next to the DLL; the DLL launches it by module-relative path.
+          wineserver -k || true
+          SYS32="$WINEPREFIX/drive_c/windows/system32"
+          mkdir -p "$SYS32"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
+          cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
+
+          # Background periodic screenshot taker (every 5 seconds up to 60s)
+          (
+            for i in $(seq 1 12); do
+              sleep 5
+              SEC=$((i * 5))
+              SEC_STR=$(printf "%02d" $SEC)
+              echo "[KittyToy Runner] Capturing screenshot at ${SEC}s..."
+              import -window root "screenshots/kittytoy_${SEC_STR}s.png" 2>/dev/null || \
+                xwd -root -silent -out "screenshots/kittytoy_${SEC_STR}s.xwd" 2>/dev/null || true
+              if [ -f "screenshots/kittytoy_${SEC_STR}s.xwd" ] && [ ! -f "screenshots/kittytoy_${SEC_STR}s.png" ]; then
+                convert "screenshots/kittytoy_${SEC_STR}s.xwd" "screenshots/kittytoy_${SEC_STR}s.png" 2>/dev/null || true
+              fi
+            done
+            echo "[KittyToy Runner] 60-second execution complete! Shutting down KittyToy..."
+            pkill -f "KittyToy.exe" 2>/dev/null || true
+            sleep 2
+            pkill -9 -f "KittyToy.exe" 2>/dev/null || true
+            wineserver -k 2>/dev/null || true
+          ) &
+          SHOT_PID=$!
+
+          # Execute KittyToy with its data pack in kittytoy/
+          (
+            cd kittytoy
+            wine KittyToy.exe 2>&1 | tee ../kittytoy_run.log || true
+          )
+
+          wait $SHOT_PID 2>/dev/null || true
+          kill $XVFB_PID 2>/dev/null || true
+
+          echo "=== Captured Screenshots ==="
+          ls -la screenshots/
+
+      - name: Upload KittyToy 60s screenshots and execution logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kittytoy-60s-screenshots
+          path: |
+            screenshots/kittytoy_*.png
+            screenshots/kittytoy_*.xwd
+            kittytoy_run.log
+          if-no-files-found: ignore
+          retention-days: 60
+
+      - name: Publish final screenshot to screenshots branch
+        id: screenshot
+        if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          # Job summaries cannot reference runner-local files or
+          # artifact-relative paths (the browser resolves relative image
+          # URLs against the run page URL), so publish the final screenshot
+          # to a dedicated branch and embed its raw URL in the summary.
+          # Filenames are zero-padded (05s..60s), so the lexicographically
+          # last PNG is the final capture.
+          latest="$(ls screenshots/kittytoy_*.png 2>/dev/null | sort | tail -n 1 || true)"
+          if [[ -z "$latest" ]]; then
+            echo "No PNG screenshot to publish."
+            exit 0
+          fi
+          branch="kittytoy-screenshots"
+          dest_file="${GITHUB_RUN_ID}/$(basename "$latest")"
+          url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
+          echo "Publishing $latest to $url"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "4189824+github-actions[bot]@users.noreply.github.com"
+          worktree="$(mktemp -d)/shots"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+            git fetch origin "$branch"
+            git worktree add "$worktree" "origin/$branch"
+          else
+            git worktree add --orphan -b "$branch" "$worktree"
+          fi
+          mkdir -p "$worktree/$(dirname "$dest_file")"
+          cp "$latest" "$worktree/$dest_file"
+          git -C "$worktree" add "$dest_file"
+          if git -C "$worktree" diff --cached --quiet; then
+            echo "Screenshot unchanged (re-run); already published."
+          else
+            git -C "$worktree" commit -m "KittyToy screenshot from run $GITHUB_RUN_ID"
+            for attempt in 1 2 3; do
+              if git -C "$worktree" push origin "HEAD:$branch"; then
+                break
+              fi
+              echo "Push rejected (attempt $attempt/3); rebasing onto latest $branch..."
+              git -C "$worktree" fetch origin "$branch"
+              git -C "$worktree" rebase "origin/$branch"
+            done
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Add final screenshot to run summary
+        if: always()
+        env:
+          IMAGE_URL: ${{ steps.screenshot.outputs.url }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## KittyToy 60s run"
+            echo ""
+            if [[ -n "$IMAGE_URL" ]]; then
+              echo "Final screenshot (full set in the \`kittytoy-60s-screenshots\` artifact):"
+              echo ""
+              echo "![KittyToy final screenshot]($IMAGE_URL)"
+            else
+              echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots\` artifact and \`kittytoy_run.log\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
