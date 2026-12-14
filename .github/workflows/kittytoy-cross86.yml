@@ -3,8 +3,9 @@ name: KittyToy 60s Game Bring-Up CI (cross86)
 # Adapted from the FEX-based KittyToy bring-up workflow:
 #   * Matrix over test exes downloaded from the
 #     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo:
-#     KittyToy (.exe + .pck data), AIO-Graphics-Test-64bit (.exe only), and
-#     coremark (.exe only, CLI-only: 120s run, no screenshots, log only).
+#     KittyToy (.exe + .pck data), AIO-Graphics-Test-64bit (.exe only),
+#     PolyTrack (.zip archive), and coremark (.exe only, CLI-only: 120s
+#     run, no screenshots, log only).
 #     GUI exes run for 60s under cross86 with periodic screenshots.
 #   * No FEX build and no AOT compile: this workflow waits for the CI
 #     (ci.yml) run for the same commit to complete, then takes the cross86
@@ -46,6 +47,7 @@ jobs:
             exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.exe
             data_name: KittyToy.pck
             data_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.pck
+            archive: ""
             screenshot_prefix: kittytoy
             log_file: kittytoy_run.log
             duration_seconds: 60
@@ -56,6 +58,7 @@ jobs:
             exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/AIO-Graphics-Test-64bit.exe
             data_name: ""
             data_url: ""
+            archive: ""
             screenshot_prefix: aio-graphics-test
             log_file: aio-graphics-test_run.log
             duration_seconds: 60
@@ -66,10 +69,22 @@ jobs:
             exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe
             data_name: ""
             data_url: ""
+            archive: ""
             screenshot_prefix: coremark
             log_file: coremark_run.log
             duration_seconds: 120
             capture_screenshots: false
+          - label: polytrack
+            display_name: PolyTrack
+            exe_name: PolyTrack.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/PolyTrack-v0.6.3-win32-x64.zip
+            data_name: ""
+            data_url: ""
+            archive: zip
+            screenshot_prefix: polytrack
+            log_file: polytrack_run.log
+            duration_seconds: 60
+            capture_screenshots: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,7 +93,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3 curl tar xz-utils zstd xvfb \
+            python3 curl tar xz-utils zstd unzip xvfb \
             libpulse0 libasound2t64 libgl1 libvulkan1 \
             libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
             libxinerama1 libxxf86vm1 libfreetype6 fontconfig \
@@ -90,12 +105,19 @@ jobs:
           EXE_URL: ${{ matrix.exe_url }}
           DATA_NAME: ${{ matrix.data_name }}
           DATA_URL: ${{ matrix.data_url }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
           set -euo pipefail
           mkdir -p game
-          curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
-          if [[ -n "$DATA_NAME" ]]; then
-            curl -fSL -o "game/$DATA_NAME" "$DATA_URL"
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            curl -fSL -o game/download.zip "$EXE_URL"
+            unzip -o game/download.zip -d game
+            rm game/download.zip
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+            if [[ -n "$DATA_NAME" ]]; then
+              curl -fSL -o "game/$DATA_NAME" "$DATA_URL"
+            fi
           fi
           ls -lh game/
 
