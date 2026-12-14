@@ -3,9 +3,9 @@ name: KittyToy 60s Game Bring-Up CI (cross86)
 # Adapted from the FEX-based KittyToy bring-up workflow:
 #   * Matrix over test exes downloaded from the
 #     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo:
-#     KittyToy (.exe + .pck data) and AIO-Graphics-Test-64bit (.exe only).
-#     Each matrix job runs its exe for 60s under cross86 and captures
-#     periodic screenshots.
+#     KittyToy (.exe + .pck data), AIO-Graphics-Test-64bit (.exe only), and
+#     coremark (.exe only, CLI-only: 120s run, no screenshots, log only).
+#     GUI exes run for 60s under cross86 with periodic screenshots.
 #   * No FEX build and no AOT compile: this workflow waits for the CI
 #     (ci.yml) run for the same commit to complete, then takes the cross86
 #     ARM64EC plugin DLL from its cross86-winemu artifact instead of
@@ -32,7 +32,7 @@ permissions:
 
 jobs:
   test-kittytoy-60s:
-    name: ${{ matrix.display_name }} 60s (cross86)
+    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86)
     runs-on: ubuntu-24.04-arm
     # Generous timeout: the job first waits for CI to complete (see below).
     timeout-minutes: 120
@@ -48,6 +48,8 @@ jobs:
             data_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.pck
             screenshot_prefix: kittytoy
             log_file: kittytoy_run.log
+            duration_seconds: 60
+            capture_screenshots: true
           - label: aio-graphics-test
             display_name: AIO Graphics Test (64-bit)
             exe_name: AIO-Graphics-Test-64bit.exe
@@ -56,6 +58,18 @@ jobs:
             data_url: ""
             screenshot_prefix: aio-graphics-test
             log_file: aio-graphics-test_run.log
+            duration_seconds: 60
+            capture_screenshots: true
+          - label: coremark
+            display_name: CoreMark
+            exe_name: coremark.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe
+            data_name: ""
+            data_url: ""
+            screenshot_prefix: coremark
+            log_file: coremark_run.log
+            duration_seconds: 120
+            capture_screenshots: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -159,7 +173,7 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run ${{ matrix.display_name }} for 60 seconds with 5-second periodic screenshot capture
+      - name: Run ${{ matrix.display_name }} for ${{ matrix.duration_seconds }} seconds
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -168,6 +182,8 @@ jobs:
           EXE_NAME: ${{ matrix.exe_name }}
           SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
           LOG_FILE: ${{ matrix.log_file }}
+          DURATION_SECONDS: ${{ matrix.duration_seconds }}
+          CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
         run: |
           mkdir -p screenshots
 
@@ -199,20 +215,24 @@ jobs:
           cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
           cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
 
-          # Background periodic screenshot taker (every 5 seconds up to 60s)
+          # Background timer: periodic screenshots every 5s (GUI exes only),
+          # then shut the exe down after DURATION_SECONDS.
           (
-            for i in $(seq 1 12); do
-              sleep 5
-              SEC=$((i * 5))
-              SEC_STR=$(printf "%02d" $SEC)
-              echo "[${DISPLAY_NAME} Runner] Capturing screenshot at ${SEC}s..."
-              import -window root "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" 2>/dev/null || \
-                xwd -root -silent -out "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" 2>/dev/null || true
-              if [ -f "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" ] && [ ! -f "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" ]; then
-                convert "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" 2>/dev/null || true
-              fi
-            done
-            echo "[${DISPLAY_NAME} Runner] 60-second execution complete! Shutting down $EXE_NAME..."
+            if [[ "$CAPTURE_SCREENSHOTS" == "true" ]]; then
+              for ((SEC=5; SEC<=DURATION_SECONDS; SEC+=5)); do
+                sleep 5
+                SEC_STR=$(printf "%02d" $SEC)
+                echo "[${DISPLAY_NAME} Runner] Capturing screenshot at ${SEC}s..."
+                import -window root "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" 2>/dev/null || \
+                  xwd -root -silent -out "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" 2>/dev/null || true
+                if [ -f "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" ] && [ ! -f "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" ]; then
+                  convert "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" 2>/dev/null || true
+                fi
+              done
+            else
+              sleep "$DURATION_SECONDS"
+            fi
+            echo "[${DISPLAY_NAME} Runner] ${DURATION_SECONDS}-second execution complete! Shutting down $EXE_NAME..."
             pkill -f "$EXE_NAME" 2>/dev/null || true
             sleep 2
             pkill -9 -f "$EXE_NAME" 2>/dev/null || true
@@ -252,8 +272,13 @@ jobs:
           DISPLAY_NAME: ${{ matrix.display_name }}
           LABEL: ${{ matrix.label }}
           SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
+          CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
         run: |
           set -euo pipefail
+          if [[ "$CAPTURE_SCREENSHOTS" != "true" ]]; then
+            echo "Screenshot capture disabled for this exe; nothing to publish."
+            exit 0
+          fi
           # Job summaries cannot reference runner-local files or
           # artifact-relative paths (the browser resolves relative image
           # URLs against the run page URL), so publish the final screenshot
@@ -304,19 +329,23 @@ jobs:
           DISPLAY_NAME: ${{ matrix.display_name }}
           LABEL: ${{ matrix.label }}
           LOG_FILE: ${{ matrix.log_file }}
+          DURATION_SECONDS: ${{ matrix.duration_seconds }}
+          CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
         run: |
           set -euo pipefail
           {
-            echo "## $DISPLAY_NAME 60s run"
+            echo "## $DISPLAY_NAME ${DURATION_SECONDS}s run"
             echo ""
-            if [[ -n "$IMAGE_URL" ]]; then
-              echo "Final screenshot (full set in the \`kittytoy-60s-screenshots-$LABEL\` artifact):"
+            if [[ "$CAPTURE_SCREENSHOTS" == "true" ]]; then
+              if [[ -n "$IMAGE_URL" ]]; then
+                echo "Final screenshot (full set in the \`kittytoy-60s-screenshots-$LABEL\` artifact):"
+                echo ""
+                echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
+              else
+                echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots-$LABEL\` artifact and \`$LOG_FILE\`."
+              fi
               echo ""
-              echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
-            else
-              echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots-$LABEL\` artifact and \`$LOG_FILE\`."
             fi
-            echo ""
             echo "### Wine log"
             echo ""
             if [[ -s "$LOG_FILE" ]]; then
