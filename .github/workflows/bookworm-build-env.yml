@@ -1,0 +1,395 @@
+name: Bookworm Build Environment Bundle
+
+# Builds cross86 (arm64ec + wow64 + cross86-cache-service) natively inside a
+# Debian 12 (bookworm) x86-64 container and packages a minimal, self-contained
+# airgapped build environment into a maximum-compression (-9) `.tar.xz` bundle.
+#
+# Everything in the bundle is staged for Debian Bookworm (GLIBC 2.36) so it can
+# be extracted and sourced inside an offline Bookworm sandbox without network
+# access or extra apt packages.
+#
+# Included components:
+#   * rust/         : Minimal Rust toolchain (rustc, cargo, host + Windows ARM64/ARM64EC targets)
+#   * llvm-mingw/   : Pruned LLVM-MinGW toolchain (arm64ec + aarch64 only)
+#   * vendor/       : Vendored Cargo crates from Cargo.lock for --offline builds
+#   * tools/bin/    : zstd binary + host CC/linker wrappers (if host-sysroot is bundled)
+#   * host-sysroot/ : (optional, default true) Minimal Bookworm glibc/libgcc dev files
+#                     so host build.rs / proc-macros compile even without system gcc
+#   * env.sh        : Sourceable environment setup script for offline sandboxes
+
+on:
+  # Auto-run only on pushes to this branch (not other branches or tags).
+  # On push, `inputs.*` are empty, so each `inputs.*` use below falls back
+  # to the workflow_dispatch defaults defined under workflow_dispatch.
+  push:
+    branches:
+      - rustc-bookworm-package
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Build profile for cross86 verification build'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - release-dev
+          - dev
+      rust_version:
+        description: 'Rust toolchain version (must satisfy Cargo.toml rust-version >= 1.93)'
+        required: false
+        default: '1.93.1'
+        type: string
+      llvm_mingw_tag:
+        description: 'LLVM-MinGW release tag'
+        required: false
+        default: '20261117'
+        type: string
+      include_host_sysroot:
+        description: 'Include minimal Bookworm glibc/libgcc dev files for host CC fallback'
+        required: false
+        default: true
+        type: boolean
+      include_clippy:
+        description: 'Include clippy component in the bundled Rust toolchain'
+        required: false
+        default: false
+        type: boolean
+      upload_cross86_winemu:
+        description: 'Also upload the cross86 WinEmu .tzst built on Bookworm'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-bookworm-env:
+    name: Build cross86 & Package Bookworm Env (-9 .tar.xz)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+
+    steps:
+      - name: Install Bookworm base packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl xz-utils tar zstd git \
+            gcc libc6-dev binutils file
+          # Ensure actions/checkout has git and clean environment
+          git --version
+          zstd --version
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install minimal Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTUP_HOME=/opt/rust/rustup
+          export CARGO_HOME=/opt/rust/cargo
+          mkdir -p /opt/rust
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y \
+            --no-modify-path \
+            --profile minimal \
+            --default-toolchain "${{ inputs.rust_version || '1.93.1' }}"
+          export PATH="${CARGO_HOME}/bin:${PATH}"
+          rustup target add \
+            arm64ec-pc-windows-msvc \
+            aarch64-pc-windows-msvc \
+            aarch64-pc-windows-gnullvm
+          if [[ "${{ github.event_name == 'workflow_dispatch' && inputs.include_clippy }}" == "true" ]]; then
+            rustup component add clippy
+          fi
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Download & prune LLVM-MinGW (arm64ec + aarch64 only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.llvm_mingw_tag || '20261117' }}"
+          DIR="llvm-mingw-${TAG}-ucrt-ubuntu-22.04-x86_64"
+          URL="https://github.com/mstorsjo/llvm-mingw/releases/download/${TAG}/${DIR}.tar.xz"
+          mkdir -p /opt/llvm-mingw
+          curl -fsSL "$URL" | tar -xJ --strip-components=1 -C /opt/llvm-mingw
+
+          # Prune unused architectures and non-build tools to minimize bundle size
+          rm -rf \
+            /opt/llvm-mingw/i686-w64-mingw32 \
+            /opt/llvm-mingw/armv7-w64-mingw32 \
+            /opt/llvm-mingw/x86_64-w64-mingw32 \
+            /opt/llvm-mingw/share \
+            /opt/llvm-mingw/python \
+            /opt/llvm-mingw/lib/liblldb* \
+            /opt/llvm-mingw/bin/i686-w64-mingw32-* \
+            /opt/llvm-mingw/bin/armv7-w64-mingw32-* \
+            /opt/llvm-mingw/bin/x86_64-w64-mingw32-* \
+            /opt/llvm-mingw/bin/lldb* \
+            /opt/llvm-mingw/bin/clangd* \
+            /opt/llvm-mingw/bin/clang-tidy* \
+            /opt/llvm-mingw/bin/clang-format* \
+            /opt/llvm-mingw/bin/clang-scan-deps* \
+            /opt/llvm-mingw/bin/scan-* \
+            /opt/llvm-mingw/bin/git-clang-format*
+
+          /opt/llvm-mingw/bin/arm64ec-w64-mingw32-clang --version
+          /opt/llvm-mingw/bin/aarch64-w64-mingw32-clang --version
+          /opt/llvm-mingw/bin/lld-link --version
+
+      - name: Build cross86 (arm64ec + wow64) on Bookworm
+        shell: bash
+        env:
+          RUSTUP_HOME: /opt/rust/rustup
+          CARGO_HOME: /opt/rust/cargo
+          LLVM_MINGW_ROOT: /opt/llvm-mingw
+          PROFILE: ${{ inputs.profile || 'release' }}
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME}/bin:${LLVM_MINGW_ROOT}/bin:${PATH}"
+
+          export CC_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/arm64ec-w64-mingw32-clang"
+          export AR_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+          export ARFLAGS_arm64ec_pc_windows_msvc="/machine:arm64ec"
+          export CC_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/aarch64-w64-mingw32-clang"
+          export AR_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+          export ARFLAGS_aarch64_pc_windows_msvc="/machine:arm64"
+
+          cargo check -p frontend-arm64ec --target arm64ec-pc-windows-msvc --lib --tests
+          cargo check -p frontend-wow64 --target aarch64-pc-windows-msvc --lib --tests
+
+          rev="${GITHUB_SHA:0:8}"
+          export CROSS86_PACKAGE_VERSION="$rev"
+          bash scripts/package-winemu-tzst.sh
+
+          archive="target/packages/cross86-${rev}.tzst"
+          listing="$(tar --zstd -tf "$archive")"
+          printf '%s\n' "$listing"
+          grep -qx 'cross86-arm64ec.dll' <<<"$listing"
+          grep -qx 'cross86-wow64.dll' <<<"$listing"
+          grep -qx 'cross86-cache-service.exe' <<<"$listing"
+          (cd target/packages && sha256sum "cross86-${rev}.tzst" > "cross86-${rev}.tzst.sha256")
+          ls -lh "$archive"
+
+      - name: Stage minimal self-contained Bookworm bundle
+        shell: bash
+        env:
+          RUSTUP_HOME: /opt/rust/rustup
+          CARGO_HOME: /opt/rust/cargo
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME}/bin:${PATH}"
+
+          rm -rf stage
+          mkdir -p stage/rust stage/llvm-mingw stage/tools/bin stage/cargo
+
+          # 1. Stage standalone Rust toolchain (no rustup proxy, no docs/man)
+          SYSROOT="$(rustc --print sysroot)"
+          cp -a "${SYSROOT}/." stage/rust/
+          rm -rf stage/rust/share/doc stage/rust/share/man stage/rust/etc
+
+          # 2. Stage pruned LLVM-MinGW
+          cp -a /opt/llvm-mingw/. stage/llvm-mingw/
+
+          # 3. Vendor all Cargo dependencies from Cargo.lock for offline builds
+          cargo vendor --locked stage/vendor >/dev/null
+
+          # 4. Stage zstd binary for scripts/package-winemu-tzst.sh
+          cp -L /usr/bin/zstd stage/tools/bin/zstd
+          chmod +x stage/tools/bin/zstd
+
+          # 5. Optionally stage minimal Bookworm host sysroot (glibc + libgcc)
+          #    so clang+lld from llvm-mingw can compile host build.rs & proc-macros
+          #    even if the target Bookworm sandbox lacks gcc/libc6-dev.
+          if [[ "${{ github.event_name == 'push' || inputs.include_host_sysroot }}" == "true" ]]; then
+            mkdir -p stage/host-sysroot/usr/include stage/host-sysroot/usr/lib/x86_64-linux-gnu stage/host-sysroot/lib/x86_64-linux-gnu
+            cp -a /usr/include/. stage/host-sysroot/usr/include/
+            # Remove C++ / Python / unused headers if present to keep sysroot lean
+            rm -rf stage/host-sysroot/usr/include/c++
+            # Copy CRT objects, linker scripts (.so), static archives needed by libc/libgcc
+            # ('crt*.o' misses Scrt1.o -- capital S, required for -pie -- and rcrt1.o;
+            #  libmvec is referenced by the libm.so script via an absolute /lib/...
+            #  path, so it must also be staged into sysroot/lib/ by the /lib loop)
+            for pat in 'crt*.o' 'Scrt1.o' 'rcrt1.o' 'libc.so*' 'libc_nonshared.a' 'libm.so*' 'libm-*.a' 'libmvec*' 'libpthread*' 'libdl*' 'librt*' 'libutil*' 'libresolv*'; do
+              find /usr/lib/x86_64-linux-gnu -maxdepth 1 -name "$pat" -exec cp -a {} stage/host-sysroot/usr/lib/x86_64-linux-gnu/ \;
+            done
+            for pat in 'libc.so*' 'libm.so*' 'libmvec*' 'libpthread*' 'libdl*' 'librt*' 'libutil*' 'libresolv*' 'libgcc_s.so*' 'ld-linux-x86-64.so*'; do
+              find /lib/x86_64-linux-gnu -maxdepth 1 -name "$pat" -exec cp -a {} stage/host-sysroot/lib/x86_64-linux-gnu/ \;
+            done
+            mkdir -p stage/host-sysroot/lib64
+            cp -aL /lib64/ld-linux-x86-64.so.2 stage/host-sysroot/lib64/
+
+            GCC_LIBDIR="$(dirname "$(gcc -print-libgcc-file-name)")"
+            mkdir -p "stage/host-sysroot${GCC_LIBDIR}"
+            cp -a "${GCC_LIBDIR}"/{crtbegin*.o,crtend*.o,libgcc.a,libgcc_eh.a,libgcc_s.so} "stage/host-sysroot${GCC_LIBDIR}/"
+            if [[ -d "${GCC_LIBDIR}/include" ]]; then
+              cp -a "${GCC_LIBDIR}/include" "stage/host-sysroot${GCC_LIBDIR}/"
+            fi
+
+            # -lgcc_s needs an unversioned libgcc_s.so: Debian ships only
+            # libgcc_s.so.1 (copied above) plus the GCC-libdir linker script.
+            # Add the usual dev symlink in the multiarch lib dir as well.
+            if [[ -e stage/host-sysroot/lib/x86_64-linux-gnu/libgcc_s.so.1 ]]; then
+              ln -sf ../../../lib/x86_64-linux-gnu/libgcc_s.so.1 \
+                stage/host-sysroot/usr/lib/x86_64-linux-gnu/libgcc_s.so
+            fi
+
+            cat > stage/tools/bin/host-cc <<'EOF'
+          #!/usr/bin/env bash
+          _BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          _BUNDLE_DIR="$(cd "${_BIN_DIR}/../.." && pwd)"
+          exec "${_BUNDLE_DIR}/llvm-mingw/bin/clang" \
+            --target=x86_64-unknown-linux-gnu \
+            --sysroot="${_BUNDLE_DIR}/host-sysroot" \
+            -fuse-ld=lld \
+            "$@"
+          EOF
+            chmod +x stage/tools/bin/host-cc
+          fi
+
+          # 6. Generate sourceable env.sh and README.md
+          cat > stage/env.sh <<'EOF'
+          #!/usr/bin/env bash
+          # Source inside the airgapped Debian Bookworm sandbox after `tar -m`:
+          #   source /path/to/bundle/env.sh
+          _BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+          export PATH="${_BUNDLE_DIR}/rust/bin:${_BUNDLE_DIR}/llvm-mingw/bin:${_BUNDLE_DIR}/tools/bin:${PATH}"
+          export LLVM_MINGW_ROOT="${_BUNDLE_DIR}/llvm-mingw"
+          export CARGO_HOME="${_BUNDLE_DIR}/cargo"
+          export CARGO_NET_OFFLINE=true
+
+          # Point Cargo to the bundled vendored crates regardless of extraction path
+          mkdir -p "${CARGO_HOME}"
+          cat > "${CARGO_HOME}/config.toml" <<CARGO_EOF
+          [source.crates-io]
+          replace-with = "vendored-sources"
+
+          [source.vendored-sources]
+          directory = "${_BUNDLE_DIR}/vendor"
+          CARGO_EOF
+
+          # If system cc is absent (or forced), use bundled clang + Bookworm sysroot
+          if [[ "${CROSS86_USE_BUNDLED_HOST_CC:-0}" == "1" ]] || ! command -v cc >/dev/null 2>&1; then
+            if [[ -x "${_BUNDLE_DIR}/tools/bin/host-cc" ]]; then
+              export CC_x86_64_unknown_linux_gnu="${_BUNDLE_DIR}/tools/bin/host-cc"
+              export AR_x86_64_unknown_linux_gnu="${_BUNDLE_DIR}/llvm-mingw/bin/llvm-ar"
+              export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${_BUNDLE_DIR}/tools/bin/host-cc"
+            fi
+          fi
+          EOF
+          chmod +x stage/env.sh
+
+          cat > stage/README.md <<'EOF'
+          # cross86 Debian Bookworm Airgapped Build Bundle
+
+          ## 1. Extract (pass `-m` for `vmaas_tiered_fs` TTL safety)
+          ```bash
+          mkdir -p build_env
+          xz -dc -T0 cross86-bookworm-build-env.tar.xz | tar -m -xf - -C build_env
+          ```
+
+          ## 2. Activate & Build Offline
+          ```bash
+          source build_env/env.sh
+          PROFILE=release bash scripts/package-winemu-tzst.sh
+          ```
+          Or build frontends individually:
+          ```bash
+          PROFILE=release bash frontends/frontend-wow64/build-wow64.sh
+          PROFILE=release bash frontends/frontend-arm64ec/build-arm64ec.sh
+          ```
+          EOF
+
+          du -sh stage/*
+
+      - name: Package -9 .tar.xz bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          find stage -exec touch {} +
+          tar -cf - -C stage . | xz -9 -T0 -c > cross86-bookworm-build-env.tar.xz
+          sha256sum cross86-bookworm-build-env.tar.xz > cross86-bookworm-build-env.tar.xz.sha256
+          ls -lh cross86-bookworm-build-env.tar.xz
+          cat cross86-bookworm-build-env.tar.xz.sha256
+
+      - name: Verify extracted bundle & offline Bookworm build
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p verify_extract
+          xz -dc -T0 cross86-bookworm-build-env.tar.xz | tar -m -xf - -C verify_extract
+
+          # Verify ELF shared-library compatibility on Bookworm
+          for bin in \
+            verify_extract/rust/bin/rustc \
+            verify_extract/rust/bin/cargo \
+            verify_extract/llvm-mingw/bin/clang \
+            verify_extract/llvm-mingw/bin/lld-link \
+            verify_extract/tools/bin/zstd; do
+            if ldd "$bin" 2>/dev/null | grep -q "not found"; then
+              echo "ERROR: unresolved shared library dependency in $bin" >&2
+              ldd "$bin" >&2
+              exit 1
+            fi
+          done
+
+          # Run an offline build in a clean target-dir using the extracted bundle
+          # (force bundled host-cc if included to prove zero reliance on system gcc)
+          bash -c '
+            set -euo pipefail
+            if [[ -x verify_extract/tools/bin/host-cc ]]; then
+              export CROSS86_USE_BUNDLED_HOST_CC=1
+            fi
+            source verify_extract/env.sh
+            rustc --version
+            cargo --version
+            arm64ec-w64-mingw32-clang --version
+            aarch64-w64-mingw32-clang --version
+            zstd --version
+
+            export CARGO_TARGET_DIR="$(pwd)/verify_target"
+            export CC_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/arm64ec-w64-mingw32-clang"
+            export AR_arm64ec_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+            export ARFLAGS_arm64ec_pc_windows_msvc="/machine:arm64ec"
+            export CC_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/aarch64-w64-mingw32-clang"
+            export AR_aarch64_pc_windows_msvc="$LLVM_MINGW_ROOT/bin/llvm-lib"
+            export ARFLAGS_aarch64_pc_windows_msvc="/machine:arm64"
+            export CC_aarch64_pc_windows_gnullvm="$LLVM_MINGW_ROOT/bin/aarch64-w64-mingw32-clang"
+            export AR_aarch64_pc_windows_gnullvm="$LLVM_MINGW_ROOT/bin/llvm-ar"
+            export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER="$LLVM_MINGW_ROOT/bin/aarch64-w64-mingw32-clang"
+
+            cargo build --offline --profile dev -p frontend-wow64 --target aarch64-pc-windows-msvc
+            cargo build --offline --profile dev -p frontend-arm64ec --target arm64ec-pc-windows-msvc
+            cargo build --offline --profile dev -p code-cache --bin cross86-cache-service --target aarch64-pc-windows-gnullvm
+          '
+
+      - name: Upload cross86-bookworm-build-env.tar.xz
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross86-bookworm-build-env
+          path: |
+            cross86-bookworm-build-env.tar.xz
+            cross86-bookworm-build-env.tar.xz.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload cross86 WinEmu Bookworm build
+        if: ${{ github.event_name == 'push' || inputs.upload_cross86_winemu }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cross86-winemu-bookworm
+          path: |
+            target/packages/cross86-*.tzst
+            target/packages/cross86-*.tzst.sha256
+          retention-days: 14
+          if-no-files-found: error
