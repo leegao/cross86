@@ -1,8 +1,11 @@
 name: KittyToy 60s Game Bring-Up CI (cross86)
 
 # Adapted from the FEX-based KittyToy bring-up workflow:
-#   * KittyToy.exe/.pck are downloaded from the
-#     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo.
+#   * Matrix over test exes downloaded from the
+#     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo:
+#     KittyToy (.exe + .pck data) and AIO-Graphics-Test-64bit (.exe only).
+#     Each matrix job runs its exe for 60s under cross86 and captures
+#     periodic screenshots.
 #   * No FEX build and no AOT compile: this workflow waits for the CI
 #     (ci.yml) run for the same commit to complete, then takes the cross86
 #     ARM64EC plugin DLL from its cross86-winemu artifact instead of
@@ -29,9 +32,30 @@ permissions:
 
 jobs:
   test-kittytoy-60s:
+    name: ${{ matrix.display_name }} 60s (cross86)
     runs-on: ubuntu-24.04-arm
     # Generous timeout: the job first waits for CI to complete (see below).
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: kittytoy
+            display_name: KittyToy
+            exe_name: KittyToy.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.exe
+            data_name: KittyToy.pck
+            data_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.pck
+            screenshot_prefix: kittytoy
+            log_file: kittytoy_run.log
+          - label: aio-graphics-test
+            display_name: AIO Graphics Test (64-bit)
+            exe_name: AIO-Graphics-Test-64bit.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/AIO-Graphics-Test-64bit.exe
+            data_name: ""
+            data_url: ""
+            screenshot_prefix: aio-graphics-test
+            log_file: aio-graphics-test_run.log
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,12 +70,20 @@ jobs:
             libxinerama1 libxxf86vm1 libfreetype6 fontconfig \
             imagemagick x11-utils procps
 
-      - name: Download KittyToy binaries
+      - name: Download ${{ matrix.display_name }} binaries
+        env:
+          EXE_NAME: ${{ matrix.exe_name }}
+          EXE_URL: ${{ matrix.exe_url }}
+          DATA_NAME: ${{ matrix.data_name }}
+          DATA_URL: ${{ matrix.data_url }}
         run: |
-          mkdir -p kittytoy
-          curl -fSL -o kittytoy/KittyToy.exe "https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.exe"
-          curl -fSL -o kittytoy/KittyToy.pck "https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.pck"
-          ls -lh kittytoy/
+          set -euo pipefail
+          mkdir -p game
+          curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          if [[ -n "$DATA_NAME" ]]; then
+            curl -fSL -o "game/$DATA_NAME" "$DATA_URL"
+          fi
+          ls -lh game/
 
       - name: Fetch and unpack DroidDeck-Proton 11-11.9
         run: |
@@ -127,11 +159,15 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run KittyToy for 60 seconds with 5-second periodic screenshot capture
+      - name: Run ${{ matrix.display_name }} for 60 seconds with 5-second periodic screenshot capture
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+          DISPLAY_NAME: ${{ matrix.display_name }}
+          EXE_NAME: ${{ matrix.exe_name }}
+          SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
+          LOG_FILE: ${{ matrix.log_file }}
         run: |
           mkdir -p screenshots
 
@@ -169,25 +205,25 @@ jobs:
               sleep 5
               SEC=$((i * 5))
               SEC_STR=$(printf "%02d" $SEC)
-              echo "[KittyToy Runner] Capturing screenshot at ${SEC}s..."
-              import -window root "screenshots/kittytoy_${SEC_STR}s.png" 2>/dev/null || \
-                xwd -root -silent -out "screenshots/kittytoy_${SEC_STR}s.xwd" 2>/dev/null || true
-              if [ -f "screenshots/kittytoy_${SEC_STR}s.xwd" ] && [ ! -f "screenshots/kittytoy_${SEC_STR}s.png" ]; then
-                convert "screenshots/kittytoy_${SEC_STR}s.xwd" "screenshots/kittytoy_${SEC_STR}s.png" 2>/dev/null || true
+              echo "[${DISPLAY_NAME} Runner] Capturing screenshot at ${SEC}s..."
+              import -window root "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" 2>/dev/null || \
+                xwd -root -silent -out "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" 2>/dev/null || true
+              if [ -f "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" ] && [ ! -f "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" ]; then
+                convert "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.xwd" "screenshots/${SCREENSHOT_PREFIX}_${SEC_STR}s.png" 2>/dev/null || true
               fi
             done
-            echo "[KittyToy Runner] 60-second execution complete! Shutting down KittyToy..."
-            pkill -f "KittyToy.exe" 2>/dev/null || true
+            echo "[${DISPLAY_NAME} Runner] 60-second execution complete! Shutting down $EXE_NAME..."
+            pkill -f "$EXE_NAME" 2>/dev/null || true
             sleep 2
-            pkill -9 -f "KittyToy.exe" 2>/dev/null || true
+            pkill -9 -f "$EXE_NAME" 2>/dev/null || true
             wineserver -k 2>/dev/null || true
           ) &
           SHOT_PID=$!
 
-          # Execute KittyToy with its data pack in kittytoy/
+          # Execute the test exe (plus its data pack, if any) in game/
           (
-            cd kittytoy
-            wine KittyToy.exe 2>&1 | tee ../kittytoy_run.log || true
+            cd game
+            wine "$EXE_NAME" 2>&1 | tee "../$LOG_FILE" || true
           )
 
           wait $SHOT_PID 2>/dev/null || true
@@ -196,15 +232,15 @@ jobs:
           echo "=== Captured Screenshots ==="
           ls -la screenshots/
 
-      - name: Upload KittyToy 60s screenshots and execution logs
+      - name: Upload ${{ matrix.display_name }} 60s screenshots and execution logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kittytoy-60s-screenshots
+          name: kittytoy-60s-screenshots-${{ matrix.label }}
           path: |
-            screenshots/kittytoy_*.png
-            screenshots/kittytoy_*.xwd
-            kittytoy_run.log
+            screenshots/${{ matrix.screenshot_prefix }}_*.png
+            screenshots/${{ matrix.screenshot_prefix }}_*.xwd
+            ${{ matrix.log_file }}
           if-no-files-found: ignore
           retention-days: 60
 
@@ -212,6 +248,10 @@ jobs:
         id: screenshot
         if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         continue-on-error: true
+        env:
+          DISPLAY_NAME: ${{ matrix.display_name }}
+          LABEL: ${{ matrix.label }}
+          SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
         run: |
           set -euo pipefail
           # Job summaries cannot reference runner-local files or
@@ -220,13 +260,13 @@ jobs:
           # to a dedicated branch and embed its raw URL in the summary.
           # Filenames are zero-padded (05s..60s), so the lexicographically
           # last PNG is the final capture.
-          latest="$(ls screenshots/kittytoy_*.png 2>/dev/null | sort | tail -n 1 || true)"
+          latest="$(ls screenshots/${SCREENSHOT_PREFIX}_*.png 2>/dev/null | sort | tail -n 1 || true)"
           if [[ -z "$latest" ]]; then
             echo "No PNG screenshot to publish."
             exit 0
           fi
           branch="kittytoy-screenshots"
-          dest_file="${GITHUB_RUN_ID}/$(basename "$latest")"
+          dest_file="${GITHUB_RUN_ID}-${LABEL}/$(basename "$latest")"
           url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
           echo "Publishing $latest to $url"
 
@@ -245,7 +285,7 @@ jobs:
           if git -C "$worktree" diff --cached --quiet; then
             echo "Screenshot unchanged (re-run); already published."
           else
-            git -C "$worktree" commit -m "KittyToy screenshot from run $GITHUB_RUN_ID"
+            git -C "$worktree" commit -m "$DISPLAY_NAME screenshot from run $GITHUB_RUN_ID"
             for attempt in 1 2 3; do
               if git -C "$worktree" push origin "HEAD:$branch"; then
                 break
@@ -257,20 +297,35 @@ jobs:
           fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      - name: Add final screenshot to run summary
+      - name: Add final screenshot and wine log to run summary
         if: always()
         env:
           IMAGE_URL: ${{ steps.screenshot.outputs.url }}
+          DISPLAY_NAME: ${{ matrix.display_name }}
+          LABEL: ${{ matrix.label }}
+          LOG_FILE: ${{ matrix.log_file }}
         run: |
           set -euo pipefail
           {
-            echo "## KittyToy 60s run"
+            echo "## $DISPLAY_NAME 60s run"
             echo ""
             if [[ -n "$IMAGE_URL" ]]; then
-              echo "Final screenshot (full set in the \`kittytoy-60s-screenshots\` artifact):"
+              echo "Final screenshot (full set in the \`kittytoy-60s-screenshots-$LABEL\` artifact):"
               echo ""
-              echo "![KittyToy final screenshot]($IMAGE_URL)"
+              echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
             else
-              echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots\` artifact and \`kittytoy_run.log\`."
+              echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots-$LABEL\` artifact and \`$LOG_FILE\`."
+            fi
+            echo ""
+            echo "### Wine log"
+            echo ""
+            if [[ -s "$LOG_FILE" ]]; then
+              echo "Last 500 lines of \`$LOG_FILE\` (full log in the artifact):"
+              echo ""
+              echo '```log'
+              tail -n 500 "$LOG_FILE" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' || true
+              echo '```'
+            else
+              echo "No wine log captured (\`$LOG_FILE\` missing or empty)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
