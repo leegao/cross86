@@ -1,4 +1,4 @@
-name: KittyToy 60s Game Bring-Up CI (cross86)
+name: KittyToy 60s Game Bring-Up CI (cross86 + FEX counterfactual)
 
 # Adapted from the FEX-based KittyToy bring-up workflow:
 #   * Matrix over test exes downloaded from the
@@ -6,16 +6,34 @@ name: KittyToy 60s Game Bring-Up CI (cross86)
 #     KittyToy (.exe + .pck data), AIO-Graphics-Test-64bit (.exe only),
 #     PolyTrack (.zip archive), and coremark (.exe only, CLI-only: 120s
 #     run, no screenshots, log only).
-#     GUI exes run for 60s under cross86 with periodic screenshots.
-#   * No FEX build and no AOT compile: this workflow waits for the CI
-#     (ci.yml) run for the same commit to complete, then takes the cross86
-#     ARM64EC plugin DLL from its cross86-winemu artifact instead of
-#     building cross86 here.
-#   * The plugin is installed into DroidDeck-Proton like the FEX plugins
-#     were: cross86-arm64ec.dll as itself and as wow64cpu.dll (it implements
-#     the wow64cpu interface), with cross86-cache-service.exe alongside it
-#     (the DLL launches the cache service by path relative to its own
-#     module path).
+#     GUI exes run for 60s with periodic screenshots.
+#   * Every game runs twice, under both x86 translators, via the
+#     `use_fex` matrix axis (counterfactual control for translator bugs,
+#     e.g. PolyTrack's black screenshot / TextScaleFactor stack overflow
+#     under cross86):
+#       - use_fex=false (cross86): wait for the CI (ci.yml) run for the
+#         same commit, take the cross86 ARM64EC plugin DLL from its
+#         cross86-winemu artifact, and install it into DroidDeck-Proton
+#         like the FEX plugins were: cross86-arm64ec.dll as itself and as
+#         wow64cpu.dll (it implements the wow64cpu interface), with
+#         cross86-cache-service.exe alongside it (the DLL launches the
+#         cache service by path relative to its own module path).
+#       - use_fex=true (FEX default): install nothing. DroidDeck-Proton
+#         ships FEX as its default plugin (libarm64ecfex.dll /
+#         libwow64fex.dll in aarch64-windows, loaded by Wine's ARM64
+#         ntdll when no wow64cpu.dll override is present), so the same
+#         Proton + game run under FEX isolates cross86 vs FEX vs Proton.
+#         The Run step mirrors Proton's own FEX env setup
+#         (FEX_APP_CONFIG_LOCATION, FEX_DISKCACHE=1) and verifies that
+#         no cross86 file leaked into the prefix.
+#     To onboard a new game/sample app automatically under both
+#     translators: add its label to the `label` axis and one `include`
+#     entry with its exe/data/screenshot properties below. GitHub merges
+#     each include entry into both use_fex combinations for that label,
+#     so no per-plugin duplication is needed.
+#   * Artifact names and screenshot-branch paths include the plugin
+#     (cross86/fex) so the two variants of a game in the same run do
+#     not collide.
 #   * The final screenshot is published to the kittytoy-screenshots branch
 #     and embedded in the run summary via its raw URL (job summaries cannot
 #     reference runner-local or artifact-relative image paths).
@@ -33,13 +51,20 @@ permissions:
 
 jobs:
   test-kittytoy-60s:
-    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86)
+    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (${{ matrix.use_fex && 'fex-default' || 'cross86' }})
     runs-on: ubuntu-24.04-arm
-    # Generous timeout: the job first waits for CI to complete (see below).
+    # Generous timeout: cross86 jobs first wait for CI to complete (see
+    # below); FEX jobs skip that wait and finish much sooner.
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
+        # Cross product of game label x translator. Each `include` entry
+        # below carries only its game's properties (no use_fex key), so
+        # GitHub merges it into both use_fex combinations for that label:
+        # adding a game = one new label here + one new include entry.
+        label: [kittytoy, aio-graphics-test, coremark, polytrack]
+        use_fex: [false, true]
         include:
           - label: kittytoy
             display_name: KittyToy
@@ -127,7 +152,37 @@ jobs:
           mkdir -p /opt/droiddeck-proton
           curl -fsSL "$PROTON_URL" | tar -xz -C /opt/droiddeck-proton --strip-components=1
 
+      # Counterfactual control: prove this job really runs FEX, not
+      # cross86. DroidDeck-Proton ships no wow64cpu.dll in
+      # aarch64-windows by default; Wine's ARM64 ntdll loads
+      # libarm64ecfex.dll (x86-64/ARM64EC) / libwow64fex.dll (i386 WOW64)
+      # by name. The cross86 jobs below override that by installing
+      # cross86-arm64ec.dll as wow64cpu.dll; FEX jobs must not.
+      - name: Verify FEX default plugin (no cross86)
+        if: ${{ matrix.use_fex }}
+        run: |
+          set -euo pipefail
+          WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
+          UNIX_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-unix"
+          echo "=== DroidDeck-Proton default (FEX) plugin files ==="
+          ls -lh "$WIN_DIR/libarm64ecfex.dll" "$WIN_DIR/libwow64fex.dll" \
+                 "$WIN_DIR/wow64.dll" "$WIN_DIR/wow64win.dll" \
+                 "$UNIX_DIR/libarm64ecfex.so" "$UNIX_DIR/libwow64fex.so"
+          sha256sum "$WIN_DIR/libarm64ecfex.dll" "$WIN_DIR/libwow64fex.dll"
+          ls -lh "$WIN_DIR/wow64cpu.dll" 2>/dev/null || \
+            echo "(no wow64cpu.dll in Proton lib dir -- expected: FEX is loaded by name, cross86 would install one here)"
+          echo "=== FEX config (files/share/fex-emu/Config.json) ==="
+          cat /opt/droiddeck-proton/files/share/fex-emu/Config.json
+          if ls "$WIN_DIR"/cross86* >/dev/null 2>&1; then
+            echo "ERROR: cross86 files present in $WIN_DIR; FEX counterfactual invalid!" >&2
+            ls -lh "$WIN_DIR"/cross86* >&2
+            exit 1
+          fi
+          echo "OK: no cross86 plugin in Proton lib dir; FEX default will be used."
+          echo "FEX_APP_CONFIG_LOCATION=/opt/droiddeck-proton/files/share/fex-emu/ (set in Run step, mirrors Proton's proton script)"
+
       - name: Wait for CI run for this commit to complete
+        if: ${{ !matrix.use_fex }}
         id: ci
         env:
           GH_TOKEN: ${{ github.token }}
@@ -172,6 +227,7 @@ jobs:
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
 
       - name: Download WinEmu package from CI run
+        if: ${{ !matrix.use_fex }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.ci.outputs.run_id }}
@@ -182,6 +238,7 @@ jobs:
           ls -lh cross86-winemu
 
       - name: Install cross86 ARM64EC plugin into DroidDeck-Proton
+        if: ${{ !matrix.use_fex }}
         run: |
           set -euo pipefail
           cd cross86-winemu
@@ -206,8 +263,19 @@ jobs:
           LOG_FILE: ${{ matrix.log_file }}
           DURATION_SECONDS: ${{ matrix.duration_seconds }}
           CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
+          USE_FEX: ${{ matrix.use_fex }}
         run: |
           mkdir -p screenshots
+
+          # FEX counterfactual: mirror the FEX env Proton's own `proton`
+          # script sets up (this workflow calls `wine` directly, bypassing
+          # that script): point the FEX plugin at Proton's shipped
+          # Config.json and enable its disk cache. cross86 ignores these.
+          if [[ "$USE_FEX" == "true" ]]; then
+            export FEX_APP_CONFIG_LOCATION="/opt/droiddeck-proton/files/share/fex-emu/"
+            export FEX_DISKCACHE="${FEX_DISKCACHE:-1}"
+            echo "[${DISPLAY_NAME} Runner] FEX counterfactual: FEX_APP_CONFIG_LOCATION=$FEX_APP_CONFIG_LOCATION FEX_DISKCACHE=$FEX_DISKCACHE"
+          fi
 
           # Clean any stale X11 locks/sockets and launch persistent Xvfb BEFORE wineboot
           # (Avoid running xvfb-run -a prior to Xvfb :99, as xvfb-run's async SIGTERM cleanup
@@ -225,17 +293,35 @@ jobs:
           wine wineboot -u || true
           wineserver -w || true
 
-          # Install the cross86 plugin into the prefix too (mirrors cross86's own
-          # Wine test scripts): builtin/override rules may otherwise select a
-          # stale prefix copy. Stop wineserver first so no stale module is loaded;
-          # the next wine invocation restarts it. The cache service exe must sit
-          # next to the DLL; the DLL launches it by module-relative path.
-          wineserver -k || true
           SYS32="$WINEPREFIX/drive_c/windows/system32"
-          mkdir -p "$SYS32"
-          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
-          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
-          cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
+          if [[ "$USE_FEX" == "true" ]]; then
+            # FEX counterfactual: install nothing. wineboot above already
+            # ran under Proton's default FEX plugin. Verify no cross86
+            # file leaked into the prefix and log which FEX plugin files
+            # the prefix actually resolved to (usually symlinks into the
+            # Proton lib dir), so the log proves FEX ran the game.
+            echo "[${DISPLAY_NAME} Runner] FEX counterfactual: verifying prefix plugin files in $SYS32 ..."
+            ls -l "$SYS32"/libarm64ecfex.dll "$SYS32"/libwow64fex.dll 2>&1 || true
+            ls -l "$SYS32"/wow64cpu.dll 2>&1 || true
+            sha256sum "$SYS32"/libarm64ecfex.dll "$SYS32"/libwow64fex.dll 2>/dev/null || true
+            if ls "$SYS32"/cross86* >/dev/null 2>&1; then
+              echo "ERROR: cross86 files present in prefix ($SYS32/cross86*); FEX counterfactual invalid!" >&2
+              ls -lh "$SYS32"/cross86* >&2
+              exit 1
+            fi
+            echo "[${DISPLAY_NAME} Runner] FEX counterfactual: OK, no cross86 files in prefix."
+          else
+            # Install the cross86 plugin into the prefix too (mirrors cross86's own
+            # Wine test scripts): builtin/override rules may otherwise select a
+            # stale prefix copy. Stop wineserver first so no stale module is loaded;
+            # the next wine invocation restarts it. The cache service exe must sit
+            # next to the DLL; the DLL launches it by module-relative path.
+            wineserver -k || true
+            mkdir -p "$SYS32"
+            cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+            cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
+            cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
+          fi
 
           # Background timer: periodic screenshots every 5s (GUI exes only),
           # then shut the exe down after DURATION_SECONDS.
@@ -278,7 +364,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kittytoy-60s-screenshots-${{ matrix.label }}
+          name: kittytoy-60s-screenshots-${{ matrix.label }}-${{ matrix.use_fex && 'fex' || 'cross86' }}
           path: |
             screenshots/${{ matrix.screenshot_prefix }}_*.png
             screenshots/${{ matrix.screenshot_prefix }}_*.xwd
@@ -293,6 +379,7 @@ jobs:
         env:
           DISPLAY_NAME: ${{ matrix.display_name }}
           LABEL: ${{ matrix.label }}
+          PLUGIN: ${{ matrix.use_fex && 'fex' || 'cross86' }}
           SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
           CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
         run: |
@@ -313,7 +400,7 @@ jobs:
             exit 0
           fi
           branch="kittytoy-screenshots"
-          dest_file="${GITHUB_RUN_ID}-${LABEL}/$(basename "$latest")"
+          dest_file="${GITHUB_RUN_ID}-${LABEL}-${PLUGIN}/$(basename "$latest")"
           url="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/refs/heads/${branch}/${dest_file}"
           echo "Publishing $latest to $url"
 
@@ -350,21 +437,22 @@ jobs:
           IMAGE_URL: ${{ steps.screenshot.outputs.url }}
           DISPLAY_NAME: ${{ matrix.display_name }}
           LABEL: ${{ matrix.label }}
+          PLUGIN: ${{ matrix.use_fex && 'fex' || 'cross86' }}
           LOG_FILE: ${{ matrix.log_file }}
           DURATION_SECONDS: ${{ matrix.duration_seconds }}
           CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
         run: |
           set -euo pipefail
           {
-            echo "## $DISPLAY_NAME ${DURATION_SECONDS}s run"
+            echo "## $DISPLAY_NAME ${DURATION_SECONDS}s run ($PLUGIN)"
             echo ""
             if [[ "$CAPTURE_SCREENSHOTS" == "true" ]]; then
               if [[ -n "$IMAGE_URL" ]]; then
-                echo "Final screenshot (full set in the \`kittytoy-60s-screenshots-$LABEL\` artifact):"
+                echo "Final screenshot (full set in the \`kittytoy-60s-screenshots-$LABEL-$PLUGIN\` artifact):"
                 echo ""
                 echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
               else
-                echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots-$LABEL\` artifact and \`$LOG_FILE\`."
+                echo "No screenshot available to embed. See the \`kittytoy-60s-screenshots-$LABEL-$PLUGIN\` artifact and \`$LOG_FILE\`."
               fi
               echo ""
             fi
