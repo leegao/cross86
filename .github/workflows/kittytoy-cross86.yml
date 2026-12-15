@@ -5,8 +5,10 @@ name: KittyToy 60s Game Bring-Up CI (cross86 + FEX counterfactual)
 #     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo:
 #     KittyToy (.exe + .pck data), AIO-Graphics-Test-64bit (.exe only),
 #     Minato and Zombotron Reboot (.zip archives; Zombotron's nests its
-#     exe in a top-level folder, flattened on download), and coremark
-#     (.exe only, CLI-only: 120s run, no screenshots, log only).
+#     exe in a top-level folder, flattened on download), coremark and
+#     cpu_fidelity_suite (.exe only, CLI-only: 120s run, no screenshots,
+#     log only; cpu_fidelity_suite with no args autoruns its 100 tasks +
+#     1,000 random basic blocks and prints summary digests).
 #     GUI exes run for 60s with periodic screenshots.
 #   * Every game runs twice, under both x86 translators, via the
 #     `use_fex` matrix axis (counterfactual control for translator bugs):
@@ -62,7 +64,7 @@ jobs:
         # below carries only its game's properties (no use_fex key), so
         # GitHub merges it into both use_fex combinations for that label:
         # adding a game = one new label here + one new include entry.
-        label: [kittytoy, aio-graphics-test, coremark, minato, zombotron-reboot]
+        label: [kittytoy, aio-graphics-test, coremark, cpu-fidelity-suite, minato, zombotron-reboot]
         use_fex: [false, true]
         include:
           - label: kittytoy
@@ -96,6 +98,17 @@ jobs:
             archive: ""
             screenshot_prefix: coremark
             log_file: coremark_run.log
+            duration_seconds: 60
+            capture_screenshots: false
+          - label: cpu-fidelity-suite
+            display_name: CPU Fidelity Suite
+            exe_name: cpu_fidelity_suite.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/cpu_fidelity_suite.exe
+            data_name: ""
+            data_url: ""
+            archive: ""
+            screenshot_prefix: cpu-fidelity-suite
+            log_file: cpu-fidelity-suite_run.log
             duration_seconds: 120
             capture_screenshots: false
           - label: minato
