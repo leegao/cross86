@@ -4,13 +4,12 @@ name: KittyToy 60s Game Bring-Up CI (cross86 + FEX counterfactual)
 #   * Matrix over test exes downloaded from the
 #     hangover-wine-on-qemu-on-proot-on-gvisor release instead of the repo:
 #     KittyToy (.exe + .pck data), AIO-Graphics-Test-64bit (.exe only),
-#     PolyTrack (.zip archive), and coremark (.exe only, CLI-only: 120s
-#     run, no screenshots, log only).
+#     Minato and Zombotron Reboot (.zip archives; Zombotron's nests its
+#     exe in a top-level folder, flattened on download), and coremark
+#     (.exe only, CLI-only: 120s run, no screenshots, log only).
 #     GUI exes run for 60s with periodic screenshots.
 #   * Every game runs twice, under both x86 translators, via the
-#     `use_fex` matrix axis (counterfactual control for translator bugs,
-#     e.g. PolyTrack's black screenshot / TextScaleFactor stack overflow
-#     under cross86):
+#     `use_fex` matrix axis (counterfactual control for translator bugs):
 #       - use_fex=false (cross86): wait for the CI (ci.yml) run for the
 #         same commit, take the cross86 ARM64EC plugin DLL from its
 #         cross86-winemu artifact, and install it into DroidDeck-Proton
@@ -63,7 +62,7 @@ jobs:
         # below carries only its game's properties (no use_fex key), so
         # GitHub merges it into both use_fex combinations for that label:
         # adding a game = one new label here + one new include entry.
-        label: [kittytoy, aio-graphics-test, coremark, polytrack]
+        label: [kittytoy, aio-graphics-test, coremark, minato, zombotron-reboot]
         use_fex: [false, true]
         include:
           - label: kittytoy
@@ -99,16 +98,27 @@ jobs:
             log_file: coremark_run.log
             duration_seconds: 120
             capture_screenshots: false
-          - label: polytrack
-            display_name: PolyTrack
-            exe_name: PolyTrack.exe
-            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/PolyTrack-v0.6.3-win32-x64.zip
+          - label: minato
+            display_name: Minato
+            exe_name: Minato.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/minato-win.zip
             data_name: ""
             data_url: ""
             archive: zip
-            screenshot_prefix: polytrack
-            log_file: polytrack_run.log
-            duration_seconds: 60
+            screenshot_prefix: minato
+            log_file: minato_run.log
+            duration_seconds: 120
+            capture_screenshots: true
+          - label: zombotron-reboot
+            display_name: Zombotron Reboot
+            exe_name: Zombotron.exe
+            exe_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/Zombotron-Reboot-v1.4.9.135-Win64.zip
+            data_name: ""
+            data_url: ""
+            archive: zip
+            screenshot_prefix: zombotron-reboot
+            log_file: zombotron-reboot_run.log
+            duration_seconds: 120
             capture_screenshots: true
     steps:
       - name: Checkout repository
@@ -138,6 +148,22 @@ jobs:
             curl -fSL -o game/download.zip "$EXE_URL"
             unzip -o game/download.zip -d game
             rm game/download.zip
+            rm -rf game/__MACOSX
+            # Some zips put the exe at the archive root (e.g. Minato.exe);
+            # others nest the game in a top-level folder (e.g.
+            # Zombotron-Reboot/Zombotron.exe). Flatten the latter so
+            # $EXE_NAME sits directly in game/ as the Run step expects
+            # (its _Data folder moves along with it).
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                echo "Flattening nested game directory $EXE_DIR into game/ ..."
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
           else
             curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
             if [[ -n "$DATA_NAME" ]]; then
