@@ -18,11 +18,12 @@ on:
   workflow_dispatch:
     inputs:
       backend:
-        description: AOT compiler backend (aot-jit = fast aarch64-codegen, llvm = LLVM 21)
+        description: AOT compiler backend (both = llvm + aot-jit, aot-jit = fast aarch64-codegen, llvm = LLVM 21)
         required: false
-        default: llvm
+        default: both
         type: choice
         options:
+          - both
           - llvm
           - aot-jit
 
@@ -81,12 +82,13 @@ jobs:
           retention-days: 7
 
   aot-compile:
-    name: AOT compile ${{ matrix.display_name }}
+    name: AOT compile ${{ matrix.display_name }} (${{ matrix.backend }})
     needs: [build-aot-compiler]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        backend: ${{ fromJSON((inputs.backend || 'both') == 'both' && '["llvm", "aot-jit"]' || format('["{0}"]', inputs.backend)) }}
         label: [kittytoy, aio-graphics-test, coremark, cpu-fidelity-suite, minato, zombotron-reboot]
         include:
           - label: kittytoy
@@ -202,11 +204,11 @@ jobs:
           fi
           ls -lh game/
 
-      - name: AOT-compile ${{ matrix.exe_name }} (${{ inputs.backend || 'aot-jit' }}, O${{ matrix.opt_level }})
+      - name: AOT-compile ${{ matrix.exe_name }} (${{ matrix.backend }}, O${{ matrix.opt_level }})
         env:
           CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
           EXE_NAME: ${{ matrix.exe_name }}
-          AOT_BACKEND: ${{ inputs.backend || 'aot-jit' }}
+          AOT_BACKEND: ${{ matrix.backend }}
           OPT_LEVEL: ${{ matrix.opt_level }}
         run: |
           set -euo pipefail
@@ -219,28 +221,29 @@ jobs:
       - name: Upload ${{ matrix.exe_name }}.aot.dll
         uses: actions/upload-artifact@v4
         with:
-          name: aot-dll-${{ matrix.label }}
+          name: aot-dll-${{ matrix.backend }}-${{ matrix.label }}
           path: game/${{ matrix.exe_name }}.aot.dll
           if-no-files-found: error
           retention-days: 7
 
       - name: Upload ${{ matrix.exe_name }} LLVM IR (.ll) files
-        if: ${{ always() && (inputs.backend || 'aot-jit') == 'llvm' }}
+        if: ${{ always() && matrix.backend == 'llvm' }}
         uses: actions/upload-artifact@v4
         with:
-          name: aot-ll-${{ matrix.label }}
+          name: aot-ll-${{ matrix.backend }}-${{ matrix.label }}
           path: game/*.ll
           if-no-files-found: ignore
           retention-days: 7
 
   test-aot:
-    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86 AOT-${{ inputs.backend || 'aot-jit' }})
+    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86 AOT-${{ matrix.backend }})
     needs: [aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
+        backend: ${{ fromJSON((inputs.backend || 'both') == 'both' && '["llvm", "aot-jit"]' || format('["{0}"]', inputs.backend)) }}
         label: [kittytoy, aio-graphics-test, coremark, cpu-fidelity-suite, minato, zombotron-reboot]
         include:
           - label: kittytoy
@@ -358,7 +361,7 @@ jobs:
       - name: Download companion .aot.dll
         uses: actions/download-artifact@v4
         with:
-          name: aot-dll-${{ matrix.label }}
+          name: aot-dll-${{ matrix.backend }}-${{ matrix.label }}
           path: game
 
       - name: Verify game directory contents
@@ -439,7 +442,7 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run ${{ matrix.display_name }} for ${{ matrix.duration_seconds }} seconds (AOT-${{ inputs.backend || 'aot-jit' }})
+      - name: Run ${{ matrix.display_name }} for ${{ matrix.duration_seconds }} seconds (AOT-${{ matrix.backend }})
         id: run_test
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
@@ -527,7 +530,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aot-screenshots-${{ matrix.label }}
+          name: aot-screenshots-${{ matrix.backend }}-${{ matrix.label }}
           path: |
             screenshots/${{ matrix.screenshot_prefix }}_*.png
             screenshots/${{ matrix.screenshot_prefix }}_*.xwd
@@ -542,7 +545,8 @@ jobs:
         env:
           DISPLAY_NAME: ${{ matrix.display_name }}
           LABEL: ${{ matrix.label }}
-          PLUGIN: aot
+          AOT_BACKEND: ${{ matrix.backend }}
+          PLUGIN: aot-${{ matrix.backend }}
           SCREENSHOT_PREFIX: ${{ matrix.screenshot_prefix }}
           CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
         run: |
@@ -576,7 +580,7 @@ jobs:
           if git -C "$worktree" diff --cached --quiet; then
             echo "Screenshot unchanged (re-run); already published."
           else
-            git -C "$worktree" commit -m "$DISPLAY_NAME AOT screenshot from run $GITHUB_RUN_ID"
+            git -C "$worktree" commit -m "$DISPLAY_NAME AOT-${AOT_BACKEND} screenshot from run $GITHUB_RUN_ID"
             for attempt in 1 2 3; do
               if git -C "$worktree" push origin "HEAD:$branch"; then
                 break
@@ -597,7 +601,7 @@ jobs:
           LOG_FILE: ${{ matrix.log_file }}
           DURATION_SECONDS: ${{ matrix.duration_seconds }}
           CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
-          AOT_BACKEND: ${{ inputs.backend || 'aot-jit' }}
+          AOT_BACKEND: ${{ matrix.backend }}
           ELAPSED_SECONDS: ${{ steps.run_test.outputs.elapsed_seconds }}
         run: |
           set -euo pipefail
@@ -606,11 +610,11 @@ jobs:
             echo ""
             if [[ "$CAPTURE_SCREENSHOTS" == "true" ]]; then
               if [[ -n "$IMAGE_URL" ]]; then
-                echo "Final screenshot (full set in the \`aot-screenshots-$LABEL\` artifact):"
+                echo "Final screenshot (full set in the \`aot-screenshots-${AOT_BACKEND}-$LABEL\` artifact):"
                 echo ""
                 echo "![$DISPLAY_NAME final screenshot]($IMAGE_URL)"
               else
-                echo "No screenshot available to embed. See the \`aot-screenshots-$LABEL\` artifact and \`$LOG_FILE\`."
+                echo "No screenshot available to embed. See the \`aot-screenshots-${AOT_BACKEND}-$LABEL\` artifact and \`$LOG_FILE\`."
               fi
               echo ""
             else
