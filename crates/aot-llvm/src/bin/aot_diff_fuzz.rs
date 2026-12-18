@@ -536,7 +536,9 @@ fn main() {
     let mut seed: u64 = 0xC86_2026_0001;
     let mut random_cases: usize = 300;
     let mut inject_bug_demo = false;
+    let mut prepare_only = false;
     let mut fail_dump_dir: Option<PathBuf> = None;
+    let mut work_dir = PathBuf::from("/working_dir/c_633e1271e30ad33e/artifacts/phase2_harness/diff_fuzz");
 
     for a in args.iter().skip(1) {
         if let Some(v) = a.strip_prefix("--seed=") {
@@ -545,8 +547,12 @@ fn main() {
             random_cases = v.parse().expect("invalid --random-cases");
         } else if a == "--inject-bug-demo" {
             inject_bug_demo = true;
+        } else if a == "--prepare-only" {
+            prepare_only = true;
         } else if let Some(v) = a.strip_prefix("--fail-dump-dir=") {
             fail_dump_dir = Some(PathBuf::from(v));
+        } else if let Some(v) = a.strip_prefix("--work-dir=") {
+            work_dir = PathBuf::from(v);
         }
     }
 
@@ -559,7 +565,6 @@ fn main() {
         cases[0].inject_bug = true;
     }
 
-    let work_dir = PathBuf::from("/working_dir/c_633e1271e30ad33e/artifacts/phase2_harness/diff_fuzz");
     fs::create_dir_all(&work_dir).unwrap();
 
     // Step 1: Run Native x86-64 Oracle in-process + lift & translate every case to LLVM IR!
@@ -785,6 +790,47 @@ int main(void) {{
         "Link failed:\n{}",
         String::from_utf8_lossy(&link.stderr)
     );
+
+    if prepare_only {
+        let mut oracle_json = String::with_capacity(active_indices.len() * 512);
+        writeln!(oracle_json, "{{").unwrap();
+        writeln!(oracle_json, "  \"seed\": {seed},").unwrap();
+        writeln!(oracle_json, "  \"targeted\": {n_targeted},").unwrap();
+        writeln!(oracle_json, "  \"random\": {random_cases},").unwrap();
+        writeln!(oracle_json, "  \"x86_insns\": {total_insns},").unwrap();
+        writeln!(oracle_json, "  \"cases\": [").unwrap();
+        for (slot, &ci) in active_indices.iter().enumerate() {
+            let c = &cases[ci];
+            let (ref nst, nat_mh) = native_results[slot];
+            let hex_bytes: String = c.code.iter().map(|b| format!("{b:02x}")).collect();
+            let rva = 0x2000_0000u64 + (ci as u64) * 0x100;
+            let comma = if slot + 1 < active_indices.len() { "," } else { "" };
+            write!(
+                oracle_json,
+                "    {{\"slot\":{slot},\"ci\":{ci},\"name\":\"{}\",\"category\":\"{}\",\"rva\":\"0x{rva:x}\",\"x86_hex\":\"{hex_bytes}\",\"check_flags_mask\":{},\"uses_scratch_mem\":{},\"rflags\":{},\"mem_hash\":\"0x{nat_mh:016x}\",\"gpr\":[",
+                c.name, c.category, c.check_flags_mask, c.uses_scratch_mem, nst.rflags
+            )
+            .unwrap();
+            for r in 0..15 {
+                let rc = if r + 1 < 15 { "," } else { "" };
+                write!(oracle_json, "\"0x{:016x}\"{rc}", nst.gpr[r]).unwrap();
+            }
+            write!(oracle_json, "],\"xmm\":[").unwrap();
+            for r in 0..16 {
+                let xc = if r + 1 < 16 { "," } else { "" };
+                write!(oracle_json, "[\"0x{:016x}\",\"0x{:016x}\"]{xc}", nst.xmm[r][0], nst.xmm[r][1]).unwrap();
+            }
+            writeln!(oracle_json, "]}}{comma}").unwrap();
+        }
+        writeln!(oracle_json, "  ]\n}}").unwrap();
+        fs::write(work_dir.join("oracle.json"), oracle_json).unwrap();
+        eprintln!(
+            "AOT_DIFF_FUZZ PREPARED: cases={} dir={}",
+            active_indices.len(),
+            work_dir.display()
+        );
+        return;
+    }
 
     // Step 4: Execute live under Wine Hangover 11.16!
     let runner = std::env::var("CROSS86_HANGOVER_RUNNER")

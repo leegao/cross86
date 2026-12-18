@@ -1,0 +1,352 @@
+name: AOT Differential Fuzz 50k Soak
+
+# Runs the 50,000-sequence aot_diff_fuzz soak (50 batches x 1,000 random cases
+# plus targeted edge-case checks per seed) using native hardware on both sides:
+#   1. build-diff-fuzz (ubuntu-latest): builds `aot_diff_fuzz` against LLVM 21.
+#   2. prepare-batches (ubuntu-latest, 5-way shard matrix): executes the native
+#      x86-64 oracle in-process, compiles LLVM 21 -O2 ARM64EC objects, and links
+#      `fuzz_aot_runner.exe` via llvm-mingw (`--prepare-only`).
+#   3. verify-arm64 (ubuntu-24.04-arm, 5-way shard matrix): executes each
+#      `fuzz_aot_runner.exe` natively on ARM64 under DroidDeck-Proton Wine (no
+#      QEMU), verifies bit-for-bit against `oracle.json`, and runs auto-triage
+#      on any failure.
+#   4. soak-summary: confirms all 5 shards passed.
+
+on:
+  push:
+    paths:
+      - 'crates/aot-llvm/**'
+      - 'crates/aot-llvm-sys/**'
+      - 'crates/x86-lifter/**'
+      - 'scripts/triage_aot_failure.py'
+      - 'scripts/verify_aot_diff_fuzz.py'
+      - '.github/workflows/aot-diff-fuzz-soak.yml'
+  pull_request:
+    paths:
+      - 'crates/aot-llvm/**'
+      - 'crates/aot-llvm-sys/**'
+      - 'crates/x86-lifter/**'
+      - 'scripts/triage_aot_failure.py'
+      - 'scripts/verify_aot_diff_fuzz.py'
+      - '.github/workflows/aot-diff-fuzz-soak.yml'
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      random_cases:
+        description: Random cases per seed (50 seeds total -> 50 * N sequences)
+        required: false
+        default: '1000'
+        type: string
+      run_sanity_check:
+        description: Run --inject-bug-demo triage sanity check on shard 1
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LLVM_MINGW_TAG: "20261117"
+
+jobs:
+  build-diff-fuzz:
+    name: Build aot_diff_fuzz (LLVM 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aot-diff-fuzz
+
+      - name: Install LLVM 21 development packages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            wget gnupg ca-certificates g++ gcc zlib1g-dev libzstd-dev
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends llvm-21-dev
+          ls -d /usr/lib/llvm-21/include /usr/lib/llvm-21/lib
+
+      - name: Build aot_diff_fuzz
+        env:
+          CROSS86_LLVM21_DIR: /usr/lib/llvm-21
+        run: |
+          set -euo pipefail
+          cargo build --release -p aot-llvm --bin aot_diff_fuzz
+          ls -lh target/release/aot_diff_fuzz
+
+      - name: Upload aot_diff_fuzz binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: aot-diff-fuzz-bin
+          path: target/release/aot_diff_fuzz
+          if-no-files-found: error
+          retention-days: 7
+
+  prepare-batches:
+    name: x86-64 oracle & AOT compile (seeds ${{ matrix.seed_start }}-${{ matrix.seed_end }})
+    needs: [build-diff-fuzz]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            seed_start: 1
+            seed_end: 10
+          - shard: 2
+            seed_start: 11
+            seed_end: 20
+          - shard: 3
+            seed_start: 21
+            seed_end: 30
+          - shard: 4
+            seed_start: 31
+            seed_end: 40
+          - shard: 5
+            seed_start: 41
+            seed_end: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            python3 curl xz-utils libzstd1 zlib1g
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dir="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${dir}.tar.xz"
+          mkdir -p "${RUNNER_TEMP}/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/llvm-mingw"
+
+      - name: Download aot_diff_fuzz binary
+        uses: actions/download-artifact@v4
+        with:
+          name: aot-diff-fuzz-bin
+          path: .
+
+      - name: Prepare sanity check batch (--inject-bug-demo)
+        if: matrix.shard == 1 && (github.event_name != 'workflow_dispatch' || inputs.run_sanity_check == true || inputs.run_sanity_check == 'true')
+        env:
+          CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+        run: |
+          set -euo pipefail
+          chmod +x ./aot_diff_fuzz
+          export PATH="${CROSS86_LLVM_MINGW}/bin:${PATH}"
+          ./aot_diff_fuzz \
+            --seed=1 \
+            --random-cases=10 \
+            --inject-bug-demo \
+            --prepare-only \
+            --work-dir=soak_batches/sanity_bug
+          rm -f soak_batches/sanity_bug/fuzz_runner.c
+
+      - name: Prepare soak seeds ${{ matrix.seed_start }}..${{ matrix.seed_end }}
+        env:
+          CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+          SEED_START: ${{ matrix.seed_start }}
+          SEED_END: ${{ matrix.seed_end }}
+          RANDOM_CASES: ${{ inputs.random_cases || '1000' }}
+        run: |
+          set -euo pipefail
+          chmod +x ./aot_diff_fuzz
+          export PATH="${CROSS86_LLVM_MINGW}/bin:${PATH}"
+          for s in $(seq "$SEED_START" "$SEED_END"); do
+            echo "=== Preparing batch $s (seed=$s, ${RANDOM_CASES} random cases) ==="
+            ./aot_diff_fuzz \
+              --seed="$s" \
+              --random-cases="$RANDOM_CASES" \
+              --prepare-only \
+              --work-dir="soak_batches/seed_${s}"
+            rm -f "soak_batches/seed_${s}/fuzz_runner.c"
+          done
+
+      - name: Upload prepared batches (shard ${{ matrix.shard }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-batches-shard-${{ matrix.shard }}
+          path: soak_batches/
+          if-no-files-found: error
+          retention-days: 3
+
+  verify-arm64:
+    name: Native ARM64 Wine verify (seeds ${{ matrix.seed_start }}-${{ matrix.seed_end }})
+    needs: [prepare-batches]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            seed_start: 1
+            seed_end: 10
+          - shard: 2
+            seed_start: 11
+            seed_end: 20
+          - shard: 3
+            seed_start: 21
+            seed_end: 30
+          - shard: 4
+            seed_start: 31
+            seed_end: 40
+          - shard: 5
+            seed_start: 41
+            seed_end: 50
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime tools
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            python3 curl tar binutils llvm
+
+      - name: Cache DroidDeck-Proton 11-11.9 (aarch64)
+        id: cache-proton
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/droiddeck-proton
+          key: droiddeck-proton-11-11.9-aarch64
+
+      - name: Fetch DroidDeck-Proton 11-11.9 (aarch64)
+        if: steps.cache-proton.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
+          mkdir -p "${RUNNER_TEMP}/droiddeck-proton"
+          curl -fsSL "$PROTON_URL" | tar -xz -C "${RUNNER_TEMP}/droiddeck-proton" --strip-components=1
+
+      - name: Download prepared batches (shard ${{ matrix.shard }})
+        uses: actions/download-artifact@v4
+        with:
+          name: soak-batches-shard-${{ matrix.shard }}
+          path: soak_batches
+
+      - name: Initialize native ARM64 Wineprefix
+        env:
+          WINEPREFIX: ${{ runner.temp }}/wineprefix
+          WINEDEBUG: -all
+        run: |
+          set -euo pipefail
+          PROTON_DIR="${RUNNER_TEMP}/droiddeck-proton"
+          export PATH="${PROTON_DIR}/files/bin:${PATH}"
+          export LD_LIBRARY_PATH="${PROTON_DIR}/files/lib/aarch64-linux-gnu:${PROTON_DIR}/files/lib/wine/aarch64-unix"
+          mkdir -p "$WINEPREFIX"
+          wine --version
+          wine wineboot -u || true
+          wineserver -w || true
+          wineserver -p || true
+
+      - name: Sanity check failure triage (--inject-bug-demo)
+        if: matrix.shard == 1 && (github.event_name != 'workflow_dispatch' || inputs.run_sanity_check == true || inputs.run_sanity_check == 'true')
+        env:
+          WINEPREFIX: ${{ runner.temp }}/wineprefix
+          WINEDEBUG: -all
+        run: |
+          set -euo pipefail
+          PROTON_DIR="${RUNNER_TEMP}/droiddeck-proton"
+          export PATH="${PROTON_DIR}/files/bin:${PATH}"
+          export LD_LIBRARY_PATH="${PROTON_DIR}/files/lib/aarch64-linux-gnu:${PROTON_DIR}/files/lib/wine/aarch64-unix"
+
+          mkdir -p ./soak_sanity_bug
+          timeout 120 wine soak_batches/sanity_bug/fuzz_aot_runner.exe > ./soak_sanity_bug/runner.stdout
+          if python3 scripts/verify_aot_diff_fuzz.py \
+              --work-dir=soak_batches/sanity_bug \
+              --stdout-file=./soak_sanity_bug/runner.stdout \
+              --fail-dump-dir=./soak_sanity_bug; then
+            echo "ERROR: --inject-bug-demo unexpectedly passed!" >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          jsons=(./soak_sanity_bug/fail_*.json)
+          if [[ ${#jsons[@]} -eq 0 ]]; then
+            echo "ERROR: --inject-bug-demo produced no fail_*.json!" >&2
+            exit 1
+          fi
+          for f in "${jsons[@]}"; do
+            python3 scripts/triage_aot_failure.py "$f" --out-root=./soak_sanity_bug/triage
+          done
+          rm -rf ./soak_sanity_bug
+
+      - name: Verify soak seeds ${{ matrix.seed_start }}..${{ matrix.seed_end }}
+        env:
+          WINEPREFIX: ${{ runner.temp }}/wineprefix
+          WINEDEBUG: -all
+          SEED_START: ${{ matrix.seed_start }}
+          SEED_END: ${{ matrix.seed_end }}
+        run: |
+          set -euo pipefail
+          PROTON_DIR="${RUNNER_TEMP}/droiddeck-proton"
+          export PATH="${PROTON_DIR}/files/bin:${PATH}"
+          export LD_LIBRARY_PATH="${PROTON_DIR}/files/lib/aarch64-linux-gnu:${PROTON_DIR}/files/lib/wine/aarch64-unix"
+
+          mkdir -p ./soak_50k
+          for s in $(seq "$SEED_START" "$SEED_END"); do
+            echo "=== Native ARM64 verify batch $s (seed=$s) ==="
+            DUMP_DIR="./soak_50k/seed_${s}"
+            WORK_DIR="soak_batches/seed_${s}"
+            mkdir -p "$DUMP_DIR"
+            timeout 120 wine "$WORK_DIR/fuzz_aot_runner.exe" > "$DUMP_DIR/runner.stdout"
+            if ! python3 scripts/verify_aot_diff_fuzz.py \
+                --work-dir="$WORK_DIR" \
+                --stdout-file="$DUMP_DIR/runner.stdout" \
+                --fail-dump-dir="$DUMP_DIR" \
+                2>&1 | tee "$DUMP_DIR/run.log"; then
+              echo "FAILURE on seed=$s — running auto-triage..."
+              shopt -s nullglob
+              for f in "$DUMP_DIR"/fail_*.json; do
+                python3 scripts/triage_aot_failure.py "$f" --out-root="$DUMP_DIR/triage" || true
+              done
+              exit 1
+            fi
+          done
+
+      - name: Upload failure dumps and triage bundles
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aot-diff-fuzz-failures-shard-${{ matrix.shard }}
+          path: |
+            soak_50k/
+            soak_batches/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  soak-summary:
+    name: 50k Soak Summary
+    needs: [verify-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm all 50 soak batches passed
+        run: |
+          echo "ALL 50,000 RANDOM SEQUENCES (50 SEEDS x ${{ inputs.random_cases || '1000' }} CASES) PASSED WITH 0 UNEXPECTED DIFFS."
