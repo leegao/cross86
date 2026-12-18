@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       backend:
-        description: AOT compiler backend (llvm = LLVM 21 -O2, aot-jit = fast aarch64-codegen)
+        description: AOT compiler backend (aot-jit = fast aarch64-codegen, llvm = LLVM 21)
         required: false
         default: llvm
         type: choice
@@ -96,6 +96,7 @@ jobs:
             data_name: KittyToy.pck
             data_url: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/KittyToy.pck
             archive: ""
+            opt_level: 1
           - label: aio-graphics-test
             display_name: AIO Graphics Test (64-bit)
             exe_name: AIO-Graphics-Test-64bit.exe
@@ -103,6 +104,7 @@ jobs:
             data_name: ""
             data_url: ""
             archive: ""
+            opt_level: 2
           - label: coremark
             display_name: CoreMark
             exe_name: coremark.exe
@@ -110,6 +112,7 @@ jobs:
             data_name: ""
             data_url: ""
             archive: ""
+            opt_level: 2
           - label: cpu-fidelity-suite
             display_name: CPU Fidelity Suite
             exe_name: cpu_fidelity_suite.exe
@@ -117,6 +120,7 @@ jobs:
             data_name: ""
             data_url: ""
             archive: ""
+            opt_level: 2
           - label: minato
             display_name: Minato
             exe_name: Minato.exe
@@ -124,6 +128,7 @@ jobs:
             data_name: ""
             data_url: ""
             archive: zip
+            opt_level: 2
           - label: zombotron-reboot
             display_name: Zombotron Reboot
             exe_name: Zombotron.exe
@@ -131,6 +136,7 @@ jobs:
             data_name: ""
             data_url: ""
             archive: zip
+            opt_level: 2
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -196,15 +202,16 @@ jobs:
           fi
           ls -lh game/
 
-      - name: AOT-compile ${{ matrix.exe_name }} (${{ inputs.backend || 'llvm' }})
+      - name: AOT-compile ${{ matrix.exe_name }} (${{ inputs.backend || 'aot-jit' }}, O${{ matrix.opt_level }})
         env:
           CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
           EXE_NAME: ${{ matrix.exe_name }}
-          AOT_BACKEND: ${{ inputs.backend || 'llvm' }}
+          AOT_BACKEND: ${{ inputs.backend || 'aot-jit' }}
+          OPT_LEVEL: ${{ matrix.opt_level }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
-          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           ls -lh "game/${EXE_NAME}.aot.dll"
           python3 scripts/check_arm64ec_regs.py game/*.obj
           rm -f game/*.obj game/*.rsp game/*.o
@@ -217,8 +224,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload ${{ matrix.exe_name }} LLVM IR (.ll) files
+        if: ${{ always() && (inputs.backend || 'aot-jit') == 'llvm' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: aot-ll-${{ matrix.label }}
+          path: game/*.ll
+          if-no-files-found: ignore
+          retention-days: 7
+
   test-aot:
-    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86 AOT-${{ inputs.backend || 'llvm' }})
+    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86 AOT-${{ inputs.backend || 'aot-jit' }})
     needs: [aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
@@ -423,7 +439,8 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run ${{ matrix.display_name }} for ${{ matrix.duration_seconds }} seconds (AOT)
+      - name: Run ${{ matrix.display_name }} for ${{ matrix.duration_seconds }} seconds (AOT-${{ inputs.backend || 'aot-jit' }})
+        id: run_test
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -485,11 +502,21 @@ jobs:
           SHOT_PID=$!
 
           # Execute the test exe (plus its data pack and .aot.dll) in game/
+          START_NS=$(date +%s%N)
           (
             cd game
             wine "$EXE_NAME" 2>&1 | tee "../$LOG_FILE" || true
           )
+          END_NS=$(date +%s%N)
+          ELAPSED_MS=$(( (END_NS - START_NS) / 1000000 ))
+          ELAPSED_SECONDS=$(awk "BEGIN {printf \"%.3f\", $ELAPSED_MS / 1000}")
+          echo "elapsed_seconds=$ELAPSED_SECONDS" >> "$GITHUB_OUTPUT"
+          echo "[${DISPLAY_NAME} Runner] Execution finished in ${ELAPSED_SECONDS}s."
 
+          if [[ "$CAPTURE_SCREENSHOTS" != "true" ]]; then
+            pkill -P "$SHOT_PID" 2>/dev/null || true
+            kill "$SHOT_PID" 2>/dev/null || true
+          fi
           wait $SHOT_PID 2>/dev/null || true
           kill $XVFB_PID 2>/dev/null || true
 
@@ -570,10 +597,12 @@ jobs:
           LOG_FILE: ${{ matrix.log_file }}
           DURATION_SECONDS: ${{ matrix.duration_seconds }}
           CAPTURE_SCREENSHOTS: ${{ matrix.capture_screenshots }}
+          AOT_BACKEND: ${{ inputs.backend || 'aot-jit' }}
+          ELAPSED_SECONDS: ${{ steps.run_test.outputs.elapsed_seconds }}
         run: |
           set -euo pipefail
           {
-            echo "## $DISPLAY_NAME ${DURATION_SECONDS}s run (cross86 AOT)"
+            echo "## $DISPLAY_NAME ${DURATION_SECONDS}s run (cross86 AOT-${AOT_BACKEND})"
             echo ""
             if [[ "$CAPTURE_SCREENSHOTS" == "true" ]]; then
               if [[ -n "$IMAGE_URL" ]]; then
@@ -583,6 +612,10 @@ jobs:
               else
                 echo "No screenshot available to embed. See the \`aot-screenshots-$LABEL\` artifact and \`$LOG_FILE\`."
               fi
+              echo ""
+            else
+              echo "- **Backend:** \`${AOT_BACKEND}\`"
+              echo "- **Execution time:** \`${ELAPSED_SECONDS:-unknown}s\` (timeout limit: \`${DURATION_SECONDS}s\`)"
               echo ""
             fi
             echo "### Wine log"
