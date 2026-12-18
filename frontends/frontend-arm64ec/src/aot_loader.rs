@@ -25,6 +25,8 @@ use crate::ntdll;
 const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x0000_0001;
 const C86_META_MAGIC: u32 = 0x4d36_3843; // "C86M"
 const C86_META_VERSION: u32 = 1;
+const C86_META_VERSION_V2: u32 = 2;
+const SHAPE_TRAMPOLINE_COUNT: usize = 32;
 const AOT_FLAG_NATIVE_BODY: u32 = 1 << 0;
 const C86_GLOBAL_FLAG_REQUIRES_RCPC2: u32 = 1 << 1;
 const STATUS_AOT_STRICT_FAILURE: i32 = 0xC000_0001u32 as i32; // STATUS_UNSUCCESSFUL
@@ -131,6 +133,29 @@ struct C86MetaEntry {
     aot_fn: u64,
 }
 
+/// Phase 3.3 compact 12-byte `.c86meta` v2 entry (dispatches via `shape_trampolines[shape_id]`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct C86MetaEntryV2 {
+    guest_rva: u32,
+    aot_body_rva: u32,
+    shape_id: u8,
+    flags: u8,
+    param_ret_desc: u16,
+}
+
+#[derive(Clone, Copy)]
+enum C86MetaTable {
+    V1 {
+        entries_ptr: *const C86MetaEntry,
+    },
+    V2 {
+        dll_base: u64,
+        shape_trampolines: *const u64,
+        entries_ptr: *const C86MetaEntryV2,
+    },
+}
+
 /// Shared state layout passed to M1/M3 AOT functions via `__cross86_jit_to_aot_thunk`.
 /// v2.1 (448 bytes, 16-byte aligned): repurposes index 23 (`_pad0`) as `smc_epoch_ptr`.
 #[repr(C, align(16))]
@@ -152,7 +177,7 @@ struct AotModuleState {
     guest_base: u64,
     guest_size: u64,
     image_slide: u64,
-    entries_ptr: *const C86MetaEntry,
+    table: C86MetaTable,
     entry_count: usize,
     native_count: usize,
     /// Monotonically incremented on any SMC invalidation overlapping this module (M3.3c).
@@ -185,6 +210,8 @@ static AOT_SMC_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 unsafe extern "C" {
     #[link_name = "#__cross86_jit_to_aot_thunk"]
     fn jit_to_aot_thunk(aot_fn: u64, state: *mut MiniGuestState);
+    #[link_name = "#__cross86_jit_to_aot_shape_thunk"]
+    fn jit_to_aot_shape_thunk(trampoline: u64, state: *mut MiniGuestState, body_fn: u64);
 }
 
 #[inline]
@@ -363,13 +390,15 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         return None;
     }
     let hdr = unsafe { meta_ptr.read() };
-    if hdr.magic != C86_META_MAGIC || hdr.version != C86_META_VERSION {
+    if hdr.magic != C86_META_MAGIC
+        || (hdr.version != C86_META_VERSION && hdr.version != C86_META_VERSION_V2)
+    {
         let mut msg = String::new();
         // INTENTIONAL: core::fmt::Write on String is infallible
         let _ = write!(
             &mut msg,
-            "AOT DLL .c86meta magic/version mismatch: expected magic={:#x} ver={}, got magic={:#x} ver={}",
-            C86_META_MAGIC, C86_META_VERSION, hdr.magic, hdr.version
+            "AOT DLL .c86meta magic/version mismatch: expected magic={:#x} ver={}..={}, got magic={:#x} ver={}",
+            C86_META_MAGIC, C86_META_VERSION, C86_META_VERSION_V2, hdr.magic, hdr.version
         );
         if is_aot_strict() {
             strict_abort(&msg);
@@ -400,20 +429,69 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         return None;
     }
 
-    let entries_ptr = unsafe {
-        meta_ptr
-            .cast::<u8>()
-            .add(core::mem::size_of::<C86MetaHeader>())
-            .cast::<C86MetaEntry>()
-    };
     let entry_count = hdr.entry_count as usize;
     let mut native_cnt = 0usize;
-    for i in 0..entry_count {
-        let e = unsafe { entries_ptr.add(i).read() };
-        if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
-            native_cnt += 1;
+    let table = if hdr.version == C86_META_VERSION_V2 {
+        let tramp_ptr = unsafe {
+            meta_ptr
+                .cast::<u8>()
+                .add(core::mem::size_of::<C86MetaHeader>())
+                .cast::<u64>()
+        };
+        let v2_ptr = unsafe {
+            tramp_ptr
+                .add(SHAPE_TRAMPOLINE_COUNT)
+                .cast::<C86MetaEntryV2>()
+        };
+        for i in 0..entry_count {
+            let e = unsafe { v2_ptr.add(i).read() };
+            if (e.shape_id as usize) >= SHAPE_TRAMPOLINE_COUNT {
+                if is_aot_strict() {
+                    let mut msg = String::new();
+                    // INTENTIONAL: core::fmt::Write on String is infallible
+                    let _ = write!(
+                        &mut msg,
+                        "AOT DLL .c86meta v2 entry {} (rva={:#x}) has out-of-range shape_id={} (max {})",
+                        i, e.guest_rva, e.shape_id, SHAPE_TRAMPOLINE_COUNT - 1
+                    );
+                    strict_abort(&msg);
+                }
+                continue;
+            }
+            let tramp = unsafe { tramp_ptr.add(e.shape_id as usize).read() };
+            if e.aot_body_rva != 0 && tramp != 0 {
+                native_cnt += 1;
+            } else if is_aot_strict() && e.aot_body_rva != 0 && tramp == 0 {
+                let mut msg = String::new();
+                // INTENTIONAL: core::fmt::Write on String is infallible
+                let _ = write!(
+                    &mut msg,
+                    "AOT DLL .c86meta v2 entry {} (rva={:#x}) references null SHAPE_TRAMPOLINES[{}]",
+                    i, e.guest_rva, e.shape_id
+                );
+                strict_abort(&msg);
+            }
         }
-    }
+        C86MetaTable::V2 {
+            dll_base,
+            shape_trampolines: tramp_ptr,
+            entries_ptr: v2_ptr,
+        }
+    } else {
+        let entries_ptr = unsafe {
+            meta_ptr
+                .cast::<u8>()
+                .add(core::mem::size_of::<C86MetaHeader>())
+                .cast::<C86MetaEntry>()
+        };
+        for i in 0..entry_count {
+            let e = unsafe { entries_ptr.add(i).read() };
+            if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
+                native_cnt += 1;
+            }
+        }
+        C86MetaTable::V1 { entries_ptr }
+    };
 
     let image_slide = guest_base.wrapping_sub(hdr.guest_image_base);
     let bit_words = (entry_count + 63) / 64;
@@ -432,10 +510,19 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         type RtlLookupFn = unsafe extern "system" fn(u64, *mut u64, *mut c_void) -> *const c_void;
         let rtl_lookup: RtlLookupFn = unsafe { core::mem::transmute(rtl_lookup_addr) };
         for i in 0..entry_count {
-            let e = unsafe { entries_ptr.add(i).read() };
-            if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
+            let target_pc = match table {
+                C86MetaTable::V1 { entries_ptr } => {
+                    let e = unsafe { entries_ptr.add(i).read() };
+                    if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 { e.aot_fn } else { 0 }
+                }
+                C86MetaTable::V2 { dll_base, entries_ptr, .. } => {
+                    let e = unsafe { entries_ptr.add(i).read() };
+                    if e.aot_body_rva != 0 { dll_base.wrapping_add(e.aot_body_rva as u64) } else { 0 }
+                }
+            };
+            if target_pc != 0 {
                 let mut base_out: u64 = 0;
-                let rf = unsafe { rtl_lookup(e.aot_fn, &mut base_out, core::ptr::null_mut()) };
+                let rf = unsafe { rtl_lookup(target_pc, &mut base_out, core::ptr::null_mut()) };
                 if !rf.is_null() {
                     pdata_hits += 1;
                     if sample_rf == 0 {
@@ -469,7 +556,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         guest_base,
         guest_size: hdr.guest_image_size,
         image_slide,
-        entries_ptr,
+        table,
         entry_count,
         native_count: native_cnt,
         smc_epoch: AtomicU64::new(0),
@@ -541,7 +628,6 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
         let Some(ref m) = slot.aot else {
             continue;
         };
-        let entries = unsafe { core::slice::from_raw_parts(m.entries_ptr, m.entry_count) };
         let mut newly_invalidated: u64 = 0;
         let module_touched;
         match range {
@@ -564,9 +650,23 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
                 module_touched = true;
                 let rva_start = start.saturating_sub(mod_start) as u32;
                 let rva_end = end.min(mod_end).saturating_sub(mod_start) as u32;
-                for (idx, e) in entries.iter().enumerate() {
-                    let e_start = e.guest_rva;
-                    let e_end = e.guest_rva.saturating_add(e.guest_size.max(1));
+                for idx in 0..m.entry_count {
+                    let (e_start, e_end) = match m.table {
+                        C86MetaTable::V1 { entries_ptr } => {
+                            let e = unsafe { entries_ptr.add(idx).read() };
+                            (e.guest_rva, e.guest_rva.saturating_add(e.guest_size.max(1)))
+                        }
+                        C86MetaTable::V2 { entries_ptr, .. } => {
+                            let e = unsafe { entries_ptr.add(idx).read() };
+                            // V2 entries are sorted by guest_rva; bound conservatively by next entry or page
+                            let next_rva = if idx + 1 < m.entry_count {
+                                unsafe { entries_ptr.add(idx + 1).read().guest_rva }
+                            } else {
+                                m.guest_size as u32
+                            };
+                            (e.guest_rva, next_rva.max(e.guest_rva.saturating_add(1)))
+                        }
+                    };
                     if e_end > rva_start && e_start < rva_end {
                         let word = idx >> 6;
                         let mask = 1u64 << (idx & 63);
@@ -574,7 +674,7 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
                         if (prev & mask) == 0 {
                             newly_invalidated += 1;
                         }
-                        let cslot_idx = ((e.guest_rva >> 2) as usize) & (FAST_CACHE_SIZE - 1);
+                        let cslot_idx = ((e_start >> 2) as usize) & (FAST_CACHE_SIZE - 1);
                         m.fast_cache[cslot_idx].store(0, Ordering::Release);
                     }
                 }
@@ -604,9 +704,17 @@ fn is_entry_invalid(m: &AotModuleState, idx: usize) -> bool {
     (m.invalid_bits[word].load(Ordering::Acquire) & mask) != 0
 }
 
+#[derive(Clone, Copy)]
+enum DispatchTarget {
+    /// v1 bespoke outer thunk (`jit_to_aot_thunk(aot_fn, state)`).
+    V1Direct(u64),
+    /// Phase 3.3 shared signature-shape trampoline (`jit_to_aot_shape_thunk(trampoline, state, body_fn)`).
+    V2Shape { trampoline: u64, body_fn: u64 },
+}
+
 enum LookupResult {
     Hit {
-        aot_fn: u64,
+        target: DispatchTarget,
         image_slide: u64,
         smc_epoch_ptr: u64,
     },
@@ -617,12 +725,43 @@ enum LookupResult {
 }
 
 #[inline]
-fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(u64, u64, u64)> {
+fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<DispatchTarget> {
+    match m.table {
+        C86MetaTable::V1 { entries_ptr } => {
+            let e = unsafe { entries_ptr.add(idx).read() };
+            if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
+                Some(DispatchTarget::V1Direct(e.aot_fn))
+            } else {
+                None
+            }
+        }
+        C86MetaTable::V2 {
+            dll_base,
+            shape_trampolines,
+            entries_ptr,
+        } => {
+            let e = unsafe { entries_ptr.add(idx).read() };
+            if e.aot_body_rva == 0 || (e.shape_id as usize) >= SHAPE_TRAMPOLINE_COUNT {
+                return None;
+            }
+            let tramp = unsafe { shape_trampolines.add(e.shape_id as usize).read() };
+            if tramp == 0 {
+                return None;
+            }
+            Some(DispatchTarget::V2Shape {
+                trampoline: tramp,
+                body_fn: dll_base.wrapping_add(e.aot_body_rva as u64),
+            })
+        }
+    }
+}
+
+#[inline]
+fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(DispatchTarget, u64, u64)> {
     if guest_rip < m.guest_base || guest_rip >= m.guest_base.saturating_add(m.guest_size) {
         return None;
     }
     let rva = (guest_rip - m.guest_base) as u32;
-    let entries = unsafe { core::slice::from_raw_parts(m.entries_ptr, m.entry_count) };
     let smc_epoch_ptr = (&m.smc_epoch as *const AtomicU64) as u64;
 
     // O(1) lock-free direct-mapped fast-path lookup cache
@@ -631,26 +770,31 @@ fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(u64, u64, u64
     if cached != 0 && (cached as u32) == rva {
         let idx = ((cached >> 32) as usize).wrapping_sub(1);
         if idx < m.entry_count && !is_entry_invalid(m, idx) {
-            let e = entries[idx];
-            if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
+            if let Some(target) = resolve_entry(m, idx) {
                 AOT_FAST_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-                return Some((e.aot_fn, m.image_slide, smc_epoch_ptr));
+                return Some((target, m.image_slide, smc_epoch_ptr));
             }
         }
     }
 
-    // INTENTIONAL: RVA not present in sorted .c86meta table -> normal JIT lookup miss
-    let idx = entries.binary_search_by_key(&rva, |e| e.guest_rva).ok()?; // INTENTIONAL: non-entry RVAs legitimately miss sorted AOT table
+    // INTENTIONAL: non-entry RVAs legitimately miss sorted .c86meta table -> normal JIT lookup miss
+    let idx = match m.table {
+        C86MetaTable::V1 { entries_ptr } => {
+            let entries = unsafe { core::slice::from_raw_parts(entries_ptr, m.entry_count) };
+            entries.binary_search_by_key(&rva, |e| e.guest_rva).ok()?
+        }
+        C86MetaTable::V2 { entries_ptr, .. } => {
+            let entries = unsafe { core::slice::from_raw_parts(entries_ptr, m.entry_count) };
+            entries.binary_search_by_key(&rva, |e| e.guest_rva).ok()?
+        }
+    };
     if is_entry_invalid(m, idx) {
         return None;
     }
-    let e = entries[idx];
-    if (e.flags & AOT_FLAG_NATIVE_BODY) == 0 || e.aot_fn == 0 {
-        return None;
-    }
+    let target = resolve_entry(m, idx)?;
     let packed = (rva as u64) | (((idx + 1) as u64) << 32);
     m.fast_cache[slot_idx].store(packed, Ordering::Release);
-    Some((e.aot_fn, m.image_slide, smc_epoch_ptr))
+    Some((target, m.image_slide, smc_epoch_ptr))
 }
 
 #[inline]
@@ -665,8 +809,8 @@ fn lookup_aot_fn(guest_rip: u64) -> LookupResult {
         if guest_rip >= slot.guest_base && guest_rip < slot.guest_end {
             return match slot.aot {
                 Some(ref m) => match lookup_in_module(m, guest_rip) {
-                    Some((aot_fn, image_slide, smc_epoch_ptr)) => LookupResult::Hit {
-                        aot_fn,
+                    Some((target, image_slide, smc_epoch_ptr)) => LookupResult::Hit {
+                        target,
                         image_slide,
                         smc_epoch_ptr,
                     },
@@ -698,21 +842,21 @@ pub fn has_aot_entry(guest_rip: u64) -> bool {
 /// Attempt to execute `context.rip` via any loaded companion `.aot.dll` and `__cross86_jit_to_aot_thunk`.
 /// Returns `true` if handled by AOT (with `context` updated to the return address).
 pub fn try_execute_aot(context: &mut GuestContext) -> bool {
-    let (aot_fn, image_slide, smc_epoch_ptr) = match lookup_aot_fn(context.rip) {
+    let (target, image_slide, smc_epoch_ptr) = match lookup_aot_fn(context.rip) {
         LookupResult::Hit {
-            aot_fn,
+            target,
             image_slide,
             smc_epoch_ptr,
-        } => (aot_fn, image_slide, smc_epoch_ptr),
+        } => (target, image_slide, smc_epoch_ptr),
         LookupResult::MissInKnownModule => return false,
         LookupResult::UnknownModule => {
             probe_and_register_module(context.rip);
             match lookup_aot_fn(context.rip) {
                 LookupResult::Hit {
-                    aot_fn,
+                    target,
                     image_slide,
                     smc_epoch_ptr,
-                } => (aot_fn, image_slide, smc_epoch_ptr),
+                } => (target, image_slide, smc_epoch_ptr),
                 _ => return false,
             }
         }
@@ -740,9 +884,16 @@ pub fn try_execute_aot(context: &mut GuestContext) -> bool {
         smc_epoch_ptr,
         xmm: context.xmm,
     };
-    unsafe {
-        jit_to_aot_thunk(aot_fn, &mut st);
-    }
+    let aot_fn = match target {
+        DispatchTarget::V1Direct(fn_ptr) => {
+            unsafe { jit_to_aot_thunk(fn_ptr, &mut st) };
+            fn_ptr
+        }
+        DispatchTarget::V2Shape { trampoline, body_fn } => {
+            unsafe { jit_to_aot_shape_thunk(trampoline, &mut st, body_fn) };
+            body_fn
+        }
+    };
     if st.next_rip == 0 || st.next_rip == entry_rip {
         // Cold fault/deopt at function entry (e.g., #DE on first instruction):
         // fall through to JIT without updating context or looping in prepare_dispatch.

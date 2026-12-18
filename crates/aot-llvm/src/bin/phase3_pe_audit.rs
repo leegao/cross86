@@ -139,7 +139,7 @@ fn main() -> Result<(), String> {
     let work_dir = PathBuf::from(
         args.iter()
             .find_map(|a| a.strip_prefix("--work-dir="))
-            .unwrap_or("/working_dir/c_633e1271e30ad33e/artifacts/phase3_audit"),
+            .map(String::from).unwrap_or_else(|| std::env::var("CROSS86_ARTIFACTS_DIR").map(|d| format!("{d}/phase3_audit")).unwrap_or_else(|_| "artifacts/phase3_audit".to_string())),
     );
     fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
 
@@ -245,8 +245,8 @@ fn main() -> Result<(), String> {
         let gate_msg = run_forbidden_reg_gate(&tramp_obj)?;
         let tramp_insns = count_obj_instructions(&llvm_objdump, &tramp_obj)?;
 
-        let pdata_pct = if pdata_stats.total_entries > 0 {
-            (pdata_stats.verified_ok as f64) * 100.0 / (pdata_stats.total_entries as f64)
+        let pdata_pct = if pdata_stats.root_entries > 0 {
+            (pdata_stats.verified_ok as f64) * 100.0 / (pdata_stats.root_entries as f64)
         } else {
             100.0
         };
@@ -258,10 +258,11 @@ fn main() -> Result<(), String> {
 
         println!("\n=== {fname} ===");
         println!(
-            "  Phase 3.2 .pdata CFG-verify : {}/{} ({:.2}%) verified OK ({} with saves, {} mismatches)",
+            "  Phase 3.2 .pdata CFG-verify : {}/{} root ({:.2}%) verified OK ({} chained skipped, {} with saves, {} mismatches)",
             pdata_stats.verified_ok,
-            pdata_stats.total_entries,
+            pdata_stats.root_entries,
             pdata_pct,
+            pdata_stats.chained_subregions,
             pdata_stats.verified_with_saves,
             pdata_stats.mismatches.len(),
         );

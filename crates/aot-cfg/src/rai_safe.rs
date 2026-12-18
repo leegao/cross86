@@ -43,6 +43,8 @@ struct FrameState {
     rbp_is_frame_ptr: bool,
     rbp_delta: i64,
     escaped_stack_ptr_reg_mask: u16,
+    /// Constant immediate loaded into EAX/RAX right before `call __chkstk; sub rsp, rax`.
+    last_rax_imm: Option<i64>,
 }
 
 fn mem_write_size_bytes(inst: &Instruction) -> i64 {
@@ -116,6 +118,7 @@ pub fn analyze_rai_safe(code: &[u8], image_base: u64, func_rva: u32) -> RaiSafeR
         rbp_is_frame_ptr: false,
         rbp_delta: 0,
         escaped_stack_ptr_reg_mask: 0,
+        last_rax_imm: None,
     };
 
     let mut visited: Vec<Option<FrameState>> = vec![None; insns.len()];
@@ -145,6 +148,11 @@ pub fn analyze_rai_safe(code: &[u8], image_base: u64, func_rva: u32) -> RaiSafeR
                 rbp_delta: prev.rbp_delta,
                 escaped_stack_ptr_reg_mask: prev.escaped_stack_ptr_reg_mask
                     | st.escaped_stack_ptr_reg_mask,
+                last_rax_imm: if prev.last_rax_imm == st.last_rax_imm {
+                    prev.last_rax_imm
+                } else {
+                    None
+                },
             };
             if merged == prev {
                 continue;
@@ -267,6 +275,19 @@ pub fn analyze_rai_safe(code: &[u8], image_base: u64, func_rva: u32) -> RaiSafeR
                 }
                 st.rsp_delta += 8;
             }
+            Mnemonic::Mov
+                if ins.op0_kind() == OpKind::Register
+                    && matches!(ins.op0_register(), Register::EAX | Register::RAX) =>
+            {
+                if matches!(
+                    ins.op1_kind(),
+                    OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
+                ) {
+                    st.last_rax_imm = Some(ins.immediate64() as i64);
+                } else {
+                    st.last_rax_imm = None;
+                }
+            }
             Mnemonic::Sub if ins.op0_kind() == OpKind::Register && ins.op0_register() == Register::RSP => {
                 if matches!(
                     ins.op1_kind(),
@@ -274,6 +295,14 @@ pub fn analyze_rai_safe(code: &[u8], image_base: u64, func_rva: u32) -> RaiSafeR
                 ) {
                     st.rsp_delta -= ins.immediate64() as i64;
                     min_rsp_delta = min_rsp_delta.min(st.rsp_delta);
+                } else if ins.op1_kind() == OpKind::Register && ins.op1_register() == Register::RAX {
+                    if let Some(imm) = st.last_rax_imm {
+                        st.rsp_delta -= imm;
+                        min_rsp_delta = min_rsp_delta.min(st.rsp_delta);
+                        st.last_rax_imm = None;
+                    } else {
+                        st.rsp_unknown = true;
+                    }
                 } else {
                     st.rsp_unknown = true;
                 }

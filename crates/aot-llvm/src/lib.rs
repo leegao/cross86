@@ -88,6 +88,9 @@ pub struct TranslateOptions {
     pub stress_deopt_rate: u8,
     /// Phase 2.2: force deoptimization bailout at a specific guest RVA.
     pub stress_deopt_rva: Option<u32>,
+    /// Phase 3.5: Emit bare native `bl`/`ret` for `bare_ret_safe` callees (eliding `cmp got_rip, exp_rip`,
+    /// `l_mis`, and `l_ee` on transitively RAI-Safe normal-returning callees).
+    pub v2_rai_bare_ret: bool,
 }
 
 impl TranslateOptions {
@@ -120,6 +123,7 @@ impl Default for TranslateOptions {
             external_fast_abi: false,
             stress_deopt_rate: 0,
             stress_deopt_rva: None,
+            v2_rai_bare_ret: false,
         }
     }
 }

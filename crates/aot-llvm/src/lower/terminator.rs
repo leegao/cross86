@@ -364,10 +364,23 @@ pub(crate) fn lower_terminator(
                                     let l_ee = format!("bb{}_fcall_ee", bb_id.index());
                                     let l_mis = format!("bb{}_fcall_mis", bb_id.index());
                                     if let Some(ret_bb) = static_ret_ip.and_then(|rip| ctx.ip_to_bb_idx.get(&rip).copied()) {
-                                        let exp_rip = ctx.load_val(return_address);
-                                        let eq_ret = ctx.next_tmp();
-                                        writeln!(ctx.ir, "  {eq_ret} = icmp eq i64 {got_rip}, {exp_rip}").unwrap();
-                                        writeln!(ctx.ir, "  br i1 {eq_ret}, label %{l_cont}, label %{l_slow}, !prof !0").unwrap();
+                                        let is_v2_bare_ret = ctx.opts.v2_rai_bare_ret && callee_spec.bare_ret_safe;
+                                        let is_v2_rai_only = ctx.opts.v2_rai_bare_ret && callee_spec.rai_safe && !is_v2_bare_ret;
+                                        if is_v2_bare_ret {
+                                            // Phase 3.5: Callee is transitively RAI-Safe with zero early exits ->
+                                            // bare native `bl` with ZERO `cmp got_rip, exp_rip` and ZERO `l_slow`/`l_mis`!
+                                            writeln!(ctx.ir, "  br label %{l_cont}").unwrap();
+                                        } else if is_v2_rai_only {
+                                            // Phase 3.5: Callee is RAI-Safe but may early-exit -> check only `wmask < 0` (0 `l_mis`).
+                                            let is_ee = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {is_ee} = icmp slt i64 {got_wmask}, 0").unwrap();
+                                            writeln!(ctx.ir, "  br i1 {is_ee}, label %{l_slow}, label %{l_cont}, !prof !0").unwrap();
+                                        } else {
+                                            let exp_rip = ctx.load_val(return_address);
+                                            let eq_ret = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {eq_ret} = icmp eq i64 {got_rip}, {exp_rip}").unwrap();
+                                            writeln!(ctx.ir, "  br i1 {eq_ret}, label %{l_cont}, label %{l_slow}, !prof !0").unwrap();
+                                        }
                                         // Hot path: copy returned registers into local allocas (0 AotContext memory ops!)
                                         writeln!(ctx.ir, "{l_cont}:").unwrap();
                                         let mut fidx = 2usize;
@@ -441,6 +454,7 @@ pub(crate) fn lower_terminator(
                                             writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
                                         }
                                         writeln!(ctx.ir, "  br label %bb{ret_bb}").unwrap();
+                                        if !is_v2_bare_ret {
                                         // Cold path: EARLY_EXIT (got_rip == 0) vs mismatched RET (longjmp/ROP)
                                         writeln!(ctx.ir, "{l_slow}:").unwrap();
                                         if callee_spec.may_early_exit || callee_spec.has_intra_calls {
@@ -488,6 +502,7 @@ pub(crate) fn lower_terminator(
                                         writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
                                         writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
                                         writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                                        } // !is_v2_bare_ret
                                     } else {
                                         // Tail-like call outside SuperBlock: unwind via epilogue
                                         let is_ee = ctx.next_tmp();

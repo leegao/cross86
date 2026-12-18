@@ -26,6 +26,11 @@ pub struct PdataSummary {
     pub has_eh: bool,
     pub chain_depth: u8,
     pub has_pdata: bool,
+    /// True when this `.pdata` entry is a `UNW_FLAG_CHAININFO` sub-region (e.g., shrink-wrapped
+    /// epilogue or cold handler fragment) rather than a standalone callable function entry point.
+    pub is_chained_subregion: bool,
+    /// Root function BeginAddress RVA if `is_chained_subregion == true`.
+    pub parent_func_rva: Option<u32>,
 }
 
 /// Verified ABI summary safe to trust for `CC_Cross86_Aot` register allocation.
@@ -140,6 +145,7 @@ pub fn verify_pdata_against_code(
 
     let mut dec = Decoder::with_ip(64, code, func_va, DecoderOptions::NONE);
     let mut rsp_delta: i64 = 0; // current RSP - rsp_entry (negative after push/sub)
+    let mut last_rax_imm: Option<i64> = None; // tracks `mov eax/rax, IMM; call __chkstk; sub rsp, rax`
     let mut prolog_saved_gprs: BTreeSet<u8> = BTreeSet::new();
     let mut prolog_saved_xmms: BTreeSet<u8> = BTreeSet::new();
     let mut restored_gprs: BTreeSet<u8> = BTreeSet::new();
@@ -202,6 +208,10 @@ pub fn verify_pdata_against_code(
                 ) {
                     let imm = insn.immediate64() as i64;
                     rsp_delta -= imm;
+                } else if insn.op1_kind() == OpKind::Register && insn.op1_register() == Register::RAX {
+                    if let Some(imm) = last_rax_imm {
+                        rsp_delta -= imm;
+                    }
                 }
             }
             Mnemonic::Add if insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RSP => {
@@ -214,6 +224,19 @@ pub fn verify_pdata_against_code(
                 }
             }
             Mnemonic::Mov => {
+                // Track `mov eax, IMM` / `mov rax, IMM` for Windows >=4KB stack-probe `__chkstk` prologues.
+                if insn.op0_kind() == OpKind::Register
+                    && matches!(insn.op0_register(), Register::EAX | Register::RAX)
+                {
+                    if matches!(
+                        insn.op1_kind(),
+                        OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
+                    ) {
+                        last_rax_imm = Some(insn.immediate64() as i64);
+                    } else {
+                        last_rax_imm = None;
+                    }
+                }
                 // Memory write `[rsp + disp], reg/imm`
                 if insn.op0_kind() == OpKind::Memory && insn.memory_base() == Register::RSP {
                     let eff_off = rsp_delta + insn.memory_displacement64() as i64;

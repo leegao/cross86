@@ -560,6 +560,7 @@ struct CliOpts {
     separate_thunks: bool,
     bloat_breakdown: bool,
     relax_tso: bool,
+    v2_rai_bare_ret: bool,
     target_features: &'static str,
     opt_level: i32,
     max_funcs: Option<usize>,
@@ -667,7 +668,22 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
 
     let sb_refs: BTreeMap<u64, &aarch64_ir::SuperBlock> =
         lifted_sbs.iter().map(|(&k, v)| (k, v)).collect();
-    let fast_specs = aot_cfg::compute_module_fast_abi(&sb_refs);
+    let (verified_pdata, _) = aot_cfg::verify_all_pe_pdata(&pe);
+    let mut fast_specs = aot_cfg::compute_module_fast_abi_with_pdata(
+        &sb_refs,
+        pe.image_base,
+        Some(&verified_pdata),
+    );
+    if cli.v2_rai_bare_ret {
+        aot_cfg::propagate_rai_bare_ret(&pe, &sb_refs, &mut fast_specs);
+        let rai_cnt = fast_specs.values().filter(|s| s.rai_safe).count();
+        let bare_cnt = fast_specs.values().filter(|s| s.bare_ret_safe).count();
+        eprintln!(
+            "Phase 3.5 v2_rai_bare_ret: {rai_cnt}/{} rai_safe, {bare_cnt}/{} bare_ret_safe",
+            fast_specs.len(),
+            fast_specs.len()
+        );
+    }
     let fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = fast_specs
         .iter()
         .filter_map(|(&va, spec)| {
@@ -723,6 +739,7 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
                 omit_declarations: true,
                 noinline_thunk_call: cli.separate_thunks,
                 cold_thunks: false,
+                v2_rai_bare_ret: cli.v2_rai_bare_ret,
                 ..Default::default()
             },
             self_fast,
@@ -1029,6 +1046,7 @@ fn main() {
         separate_thunks: false,
         bloat_breakdown: false,
         relax_tso: false,
+        v2_rai_bare_ret: false,
         target_features: "",
         opt_level: 2,
         max_funcs: None,
@@ -1054,6 +1072,7 @@ fn main() {
                 "--separate-thunks" => cli.separate_thunks = true,
                 "--bloat-breakdown" => cli.bloat_breakdown = true,
                 "--relax-tso" => cli.relax_tso = true,
+                "--v2-rai-bare-ret" => cli.v2_rai_bare_ret = true,
                 "--rcpc" => cli.target_features = "+rcpc",
                 "--rcpc2" => cli.target_features = "+rcpc-immo",
                 "--opt" => {

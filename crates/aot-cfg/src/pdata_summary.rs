@@ -67,6 +67,8 @@ pub fn parse_unwind_info_chain(
         has_eh: false,
         chain_depth: 0,
         has_pdata: true,
+        is_chained_subregion: false,
+        parent_func_rva: None,
     };
 
     // Walk chain from leaf to root (max 16 to prevent cycles in malformed PEs).
@@ -94,7 +96,12 @@ pub fn parse_unwind_info_chain(
             let aligned_codes = (count_of_codes + 1) & !1;
             let chain_off = 4 + aligned_codes * 2;
             let chain_bytes = pe.read_bytes_rva(cur_rva + chain_off as u32, 12)?;
+            let parent_begin = read_u32_le(chain_bytes, 0)?;
             let parent_unwind = read_u32_le(chain_bytes, 8)?;
+            summary.is_chained_subregion = true;
+            if parent_begin != 0 {
+                summary.parent_func_rva = Some(parent_begin);
+            }
             if parent_unwind == 0 || chain_rvas.contains(&parent_unwind) {
                 break;
             }
@@ -267,6 +274,8 @@ pub fn verify_pe_function_pdata(
 #[derive(Clone, Debug, Default)]
 pub struct PePdataVerifyStats {
     pub total_entries: usize,
+    pub chained_subregions: usize,
+    pub root_entries: usize,
     pub verified_ok: usize,
     pub verified_with_saves: usize,
     pub mismatches: Vec<PdataVerifyError>,
@@ -281,6 +290,11 @@ pub fn verify_all_pe_pdata(pe: &PeImage) -> (HashMap<u32, VerifiedAbiSummary>, P
         ..Default::default()
     };
     for (rva, sum) in &summaries {
+        if sum.is_chained_subregion {
+            stats.chained_subregions += 1;
+            continue;
+        }
+        stats.root_entries += 1;
         match verify_pe_function_pdata(pe, sum) {
             Ok(v) => {
                 stats.verified_ok += 1;

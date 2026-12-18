@@ -761,3 +761,33 @@ native_func __cross86_jit_to_aot_thunk
   ldp x21, x22, [sp, #16]
   ldp x19, x20, [sp], #208
   ret
+
+// Phase 3.3 Shared Signature-Shape JIT -> AOT bridge thunk.
+// ARM64EC-strict: uses ZERO disallowed registers (no x13, x14, x23, x24, x28).
+// Signature: void __cross86_jit_to_aot_shape_thunk(
+//     uint64_t shape_trampoline /*x0*/, void* state /*x1*/, uint64_t body_fn /*x2*/)
+.p2align 4
+native_func __cross86_jit_to_aot_shape_thunk
+  stp x19, x20, [sp, #-208]!
+  stp x21, x22, [sp, #16]
+  stp x25, x26, [sp, #32]
+  stp x27, x29, [sp, #48]
+  str x30,      [sp, #64]
+  stp q8,  q9,  [sp, #80]
+  stp q10, q11, [sp, #112]
+  stp q12, q13, [sp, #144]
+  stp q14, q15, [sp, #176]
+  mov x16, x0
+  mov x0,  x1
+  mov x1,  x2
+  blr x16
+  ldp q14, q15, [sp, #176]
+  ldp q12, q13, [sp, #144]
+  ldp q10, q11, [sp, #112]
+  ldp q8,  q9,  [sp, #80]
+  ldr x30,      [sp, #64]
+  ldp x27, x29, [sp, #48]
+  ldp x25, x26, [sp, #32]
+  ldp x21, x22, [sp, #16]
+  ldp x19, x20, [sp], #208
+  ret

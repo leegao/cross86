@@ -188,6 +188,7 @@ fn run() -> Result<(), String> {
     let mut enable_continuations = true;
     let mut cold_thunks = true;
     let mut enable_rcpc2 = false;
+    let mut v2_rai_bare_ret = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
     let mut fallback_manifest_path: Option<String> = None;
@@ -215,6 +216,8 @@ fn run() -> Result<(), String> {
             cold_thunks = false;
         } else if a == "--rcpc2" {
             enable_rcpc2 = true;
+        } else if a == "--v2-rai-bare-ret" {
+            v2_rai_bare_ret = true;
         } else if a == "--strict-no-fallback" {
             strict_no_fallback = true;
         } else if let Some(v) = a.strip_prefix("--max-fallbacks=") {
@@ -350,6 +353,7 @@ fn run() -> Result<(), String> {
                             external_fast_abi: sharded,
                             stress_deopt_rate,
                             stress_deopt_rva,
+                            v2_rai_bare_ret: false,
                         },
                         &single_spec,
                         None,
@@ -372,20 +376,31 @@ fn run() -> Result<(), String> {
     // wherever .pdata is present and verified. Log any mismatch with exact RVA (never silently guess).
     let (verified_pdata, pdata_stats) = aot_cfg::verify_all_pe_pdata(&pe);
     eprintln!(
-        "Phase 3.2 .pdata CFG-verify: {}/{} verified ({} with callee-saved restores, {} mismatches)",
+        "Phase 3.2 .pdata CFG-verify: {}/{} root verified ({} chained skipped, {} with callee-saved restores, {} mismatches)",
         pdata_stats.verified_ok,
-        pdata_stats.total_entries,
+        pdata_stats.root_entries,
+        pdata_stats.chained_subregions,
         pdata_stats.verified_with_saves,
         pdata_stats.mismatches.len(),
     );
     for err in pdata_stats.mismatches.iter().take(5) {
         eprintln!("  .pdata mismatch (falling back safely): {:?}", err);
     }
-    let fast_specs = aot_cfg::compute_module_fast_abi_with_pdata(
+    let mut fast_specs = aot_cfg::compute_module_fast_abi_with_pdata(
         &sb_refs,
         pe.image_base,
         Some(&verified_pdata),
     );
+    if v2_rai_bare_ret {
+        aot_cfg::propagate_rai_bare_ret(&pe, &sb_refs, &mut fast_specs);
+        let rai_cnt = fast_specs.values().filter(|s| s.rai_safe).count();
+        let bare_cnt = fast_specs.values().filter(|s| s.bare_ret_safe).count();
+        eprintln!(
+            "Phase 3.5 v2_rai_bare_ret: {rai_cnt}/{} rai_safe, {bare_cnt}/{} bare_ret_safe",
+            fast_specs.len(),
+            fast_specs.len()
+        );
+    }
     let fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = fast_specs
         .iter()
         .filter_map(|(&va, spec)| {
@@ -513,6 +528,7 @@ fn run() -> Result<(), String> {
                                 external_fast_abi: sharded,
                                 stress_deopt_rate,
                                 stress_deopt_rva,
+                                v2_rai_bare_ret,
                             },
                             self_fast,
                             fast_callees_opt,

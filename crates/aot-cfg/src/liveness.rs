@@ -68,6 +68,28 @@ pub const MAX_FAST_PARAM_GPRS_WITH_CTX: usize = 7; // x1..x7 (x0 = %state)
 pub const MAX_FAST_PARAM_GPRS_NO_CTX: usize = 8; // x0..x7
 pub const MAX_FAST_PARAM_XMMS: usize = 8; // v0..v7
 
+/// Configurable register-passing budget for Phase 3.7 Pareto sweep (`6..8` GPRs, `4..8` XMMs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastAbiBudget {
+    pub max_param_gprs_with_ctx: usize,
+    pub max_param_gprs_no_ctx: usize,
+    pub max_param_xmms: usize,
+    pub max_ret_gprs: usize,
+    pub max_ret_xmms: usize,
+}
+
+impl Default for FastAbiBudget {
+    fn default() -> Self {
+        Self {
+            max_param_gprs_with_ctx: MAX_FAST_PARAM_GPRS_WITH_CTX,
+            max_param_gprs_no_ctx: MAX_FAST_PARAM_GPRS_NO_CTX,
+            max_param_xmms: MAX_FAST_PARAM_XMMS,
+            max_ret_gprs: MAX_FAST_RET_GPRS,
+            max_ret_xmms: MAX_FAST_RET_XMMS,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FastAbiSpec {
     /// Whether `%state` (`ptr`) is passed as parameter 0 (`x0`).
@@ -133,6 +155,11 @@ pub struct FastAbiSpec {
     pub touches_df: bool,
     /// True if this function touches cold state (`%gs_base`, MXCSR, etc., requires `needs_ctx_ptr = true`).
     pub touches_cold_state: bool,
+    /// Phase 3.5: Proven statically Return-Address-Integrity safe (`[rsp_entry+0..8)` unmodified).
+    pub rai_safe: bool,
+    /// Phase 3.5: Transitively `rai_safe && !may_early_exit && has_normal_return` across all
+    /// direct intra-module callees — allows bare native `bl`/`ret` with zero `ret_rip`/`wmask` check.
+    pub bare_ret_safe: bool,
 }
 
 fn is_flag_reading_op(op: Opcode) -> bool {
@@ -1165,6 +1192,15 @@ pub fn compute_module_fast_abi_with_pdata(
     image_base: u64,
     verified_pdata: Option<&std::collections::HashMap<u32, crate::pdata_verify::VerifiedAbiSummary>>,
 ) -> BTreeMap<u64, FastAbiSpec> {
+    compute_module_fast_abi_with_budget(module_sbs, image_base, verified_pdata, FastAbiBudget::default())
+}
+
+pub fn compute_module_fast_abi_with_budget(
+    module_sbs: &BTreeMap<u64, &SuperBlock>,
+    image_base: u64,
+    verified_pdata: Option<&std::collections::HashMap<u32, crate::pdata_verify::VerifiedAbiSummary>>,
+    budget: FastAbiBudget,
+) -> BTreeMap<u64, FastAbiSpec> {
     let mut summaries: BTreeMap<u64, FnRegSummary> = module_sbs
         .iter()
         .map(|(&va, sb)| {
@@ -1309,22 +1345,22 @@ pub fn compute_module_fast_abi_with_pdata(
             || has_intra_calls
             || s.touches_df
             || s.touches_cold_state
-            || (raw_rg.count_ones() as usize) > MAX_FAST_RET_GPRS
-            || (raw_rx.count_ones() as usize) > MAX_FAST_RET_XMMS
-            || (raw_pg.count_ones() as usize) > MAX_FAST_PARAM_GPRS_NO_CTX
-            || (raw_px.count_ones() as usize) > MAX_FAST_PARAM_XMMS;
+            || (raw_rg.count_ones() as usize) > budget.max_ret_gprs
+            || (raw_rx.count_ones() as usize) > budget.max_ret_xmms
+            || (raw_pg.count_ones() as usize) > budget.max_param_gprs_no_ctx
+            || (raw_px.count_ones() as usize) > budget.max_param_xmms;
         let param_gpr_cap = if needs_ctx_ptr {
-            MAX_FAST_PARAM_GPRS_WITH_CTX
+            budget.max_param_gprs_with_ctx
         } else {
-            MAX_FAST_PARAM_GPRS_NO_CTX
+            budget.max_param_gprs_no_ctx
         };
         if (raw_pg.count_ones() as usize) > param_gpr_cap {
             needs_ctx_ptr = true;
         }
         let param_gpr_cap = if needs_ctx_ptr {
-            MAX_FAST_PARAM_GPRS_WITH_CTX
+            budget.max_param_gprs_with_ctx
         } else {
-            MAX_FAST_PARAM_GPRS_NO_CTX
+            budget.max_param_gprs_no_ctx
         };
 
         let local_pg = s.live_in_gprs | (s.write_gprs & !s.must_def_gprs_on_ret);
@@ -1332,13 +1368,13 @@ pub fn compute_module_fast_abi_with_pdata(
         let (param_gprs, ctx_param_gprs) =
             select_hot_regs(raw_pg, local_pg, &PARAM_GPR_PRIORITY, param_gpr_cap);
         let (param_xmms, ctx_param_xmms) =
-            select_hot_regs(raw_px, local_px, &XMM_PRIORITY, MAX_FAST_PARAM_XMMS);
+            select_hot_regs(raw_px, local_px, &XMM_PRIORITY, budget.max_param_xmms);
         let local_ret_g = s.write_gprs & !s.restored_callee_saved_gprs;
         let local_ret_x = s.write_xmms & !s.restored_callee_saved_xmms;
         let (ret_gprs, ctx_ret_gprs) =
-            select_hot_regs(raw_rg, local_ret_g, &RET_GPR_PRIORITY, MAX_FAST_RET_GPRS);
+            select_hot_regs(raw_rg, local_ret_g, &RET_GPR_PRIORITY, budget.max_ret_gprs);
         let (ret_xmms, ctx_ret_xmms) =
-            select_hot_regs(raw_rx, local_ret_x, &XMM_PRIORITY, MAX_FAST_RET_XMMS);
+            select_hot_regs(raw_rx, local_ret_x, &XMM_PRIORITY, budget.max_ret_xmms);
 
         if (ctx_param_gprs | ctx_param_xmms | ctx_ret_gprs | ctx_ret_xmms) != 0 {
             needs_ctx_ptr = true;
@@ -1373,6 +1409,8 @@ pub fn compute_module_fast_abi_with_pdata(
                 clobbers_flags_on_ret: s.must_def_flags_on_ret,
                 touches_df: s.touches_df,
                 touches_cold_state: s.touches_cold_state,
+                rai_safe: false,
+                bare_ret_safe: false,
             },
         );
     }
@@ -1538,6 +1576,76 @@ pub fn compute_single_fn_fast_abi(sb: &SuperBlock) -> FastAbiSpec {
     let mut map = BTreeMap::new();
     map.insert(0u64, sb);
     compute_module_fast_abi(&map).remove(&0u64).unwrap()
+}
+
+
+/// Phase 3.5: Populate `rai_safe` from static CFG-worklist analysis (`analyze_rai_safe`) and
+/// compute transitive `bare_ret_safe` via a sound monotone fixed-point over direct intra-module calls.
+pub fn propagate_rai_bare_ret(
+    pe: &crate::PeImage,
+    module_sbs: &BTreeMap<u64, &SuperBlock>,
+    specs: &mut BTreeMap<u64, FastAbiSpec>,
+) {
+    // 1. Compute local `rai_safe` for each lifted function from its PE machine-code span.
+    let pdata_map = crate::pdata_summary::parse_pe_pdata_summaries(pe);
+    for (&va, spec) in specs.iter_mut() {
+        let rva = va.saturating_sub(pe.image_base) as u32;
+        if let Some(sum) = pdata_map.get(&rva) {
+            if !sum.is_chained_subregion && sum.end_rva > sum.func_rva {
+                let len = (sum.end_rva - sum.func_rva) as usize;
+                if let Some(bytes) = pe.read_bytes_rva(sum.func_rva, len) {
+                    let rep = crate::rai_safe::analyze_rai_safe(bytes, pe.image_base, sum.func_rva);
+                    spec.rai_safe = rep.rai_safe;
+                }
+            }
+        }
+        spec.bare_ret_safe = spec.rai_safe && !spec.may_early_exit && spec.has_normal_return;
+    }
+
+    // 2. Collect direct intra-module call edges per function.
+    let mut call_edges: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (&va, sb) in module_sbs {
+        let mut callees = Vec::new();
+        for (_, blk) in sb.blocks() {
+            if let Some(term) = blk.terminator() {
+                if let aarch64_ir::TerminatorKind::Call {
+                    target: aarch64_ir::ExitTarget::Guest(target_va),
+                    ..
+                } = term.kind()
+                {
+                    callees.push(target_va);
+                }
+            }
+        }
+        call_edges.insert(va, callees);
+    }
+
+    // 3. Monotone fixed-point: if any direct callee is not `bare_ret_safe` (or outside module),
+    //    caller cannot be `bare_ret_safe`.
+    loop {
+        let mut changed = false;
+        let vas: Vec<u64> = specs.keys().copied().collect();
+        for va in vas {
+            if !specs[&va].bare_ret_safe {
+                continue;
+            }
+            if let Some(callees) = call_edges.get(&va) {
+                for &cva in callees {
+                    let ok = specs.get(&cva).map(|cs| cs.bare_ret_safe).unwrap_or(false);
+                    if !ok {
+                        if let Some(sp) = specs.get_mut(&va) {
+                            sp.bare_ret_safe = false;
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
