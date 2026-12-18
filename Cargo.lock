@@ -122,6 +122,14 @@ name = "aot-llvm-sys"
 version = "0.1.0"
 
 [[package]]
+name = "aot-llvm-v2"
+version = "0.1.0"
+dependencies = [
+ "aot-llvm-sys",
+ "aot-x86-ir",
+]
+
+[[package]]
 name = "aot-x86-ir"
 version = "0.1.0"
 dependencies = [

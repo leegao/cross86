@@ -57,12 +57,26 @@ impl Gpr {
     ];
 }
 
+/// Architectural x86-64 128-bit XMM vector registers (`xmm0..xmm15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Xmm(pub u8);
+
+impl Xmm {
+    pub const ALL: [Xmm; 16] = [
+        Xmm(0), Xmm(1), Xmm(2), Xmm(3),
+        Xmm(4), Xmm(5), Xmm(6), Xmm(7),
+        Xmm(8), Xmm(9), Xmm(10), Xmm(11),
+        Xmm(12), Xmm(13), Xmm(14), Xmm(15),
+    ];
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
     W8,
     W16,
     W32,
     W64,
+    W128,
 }
 
 impl Width {
@@ -72,6 +86,7 @@ impl Width {
             Width::W16 => 16,
             Width::W32 => 32,
             Width::W64 => 64,
+            Width::W128 => 128,
         }
     }
 
@@ -80,7 +95,7 @@ impl Width {
             Width::W8 => 0xff,
             Width::W16 => 0xffff,
             Width::W32 => 0xffff_ffff,
-            Width::W64 => u64::MAX,
+            Width::W64 | Width::W128 => u64::MAX,
         }
     }
 }
@@ -154,6 +169,43 @@ impl AluKind {
 }
 
 /// x86-64 condition codes (`Jcc`, `CMOVcc`, `SETcc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BitOpKind {
+    Bsf,
+    Bsr,
+    Tzcnt,
+    Lzcnt,
+    Popcnt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FenceKind {
+    Mfence,
+    Lfence,
+    Sfence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpWidth {
+    F32,
+    F64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VecBitOp {
+    Xor,
+    And,
+    Or,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CondCode {
     O,
@@ -353,6 +405,87 @@ pub enum X86Op {
         prov: MemProvenance,
         order: MemOrder,
     },
+    /// Bit manipulation (`BSF`/`BSR`/`TZCNT`/`LZCNT`/`POPCNT`).
+    BitOp {
+        kind: BitOpKind,
+        width: Width,
+        src: ValueId,
+    },
+    /// Signed/unsigned integer division (`DIV`/`IDIV`) with cold `#DE` deopt guard.
+    Div {
+        signed: bool,
+        width: Width,
+        hi: ValueId,
+        lo: ValueId,
+        divisor: ValueId,
+        deopt: DeoptState,
+    },
+    /// Memory fence (`MFENCE`/`LFENCE`/`SFENCE`).
+    Fence(FenceKind),
+    /// `LOCK CMPXCHG` atomic compare-and-swap (returns old value; sets ZF via flag_def).
+    AtomicCmpxchg {
+        width: Width,
+        addr: AddrExpr,
+        expected: ValueId,
+        desired: ValueId,
+    },
+    /// `LOCK XADD` atomic fetch-add (returns old value).
+    AtomicXadd {
+        width: Width,
+        addr: AddrExpr,
+        delta: ValueId,
+    },
+    /// Architectural XMM entry value (`W128`).
+    EntryXmm(Xmm),
+    /// Canonical zero vector (`xorps xmm, xmm` / `xorpd` / `pxor`).
+    ZeroXmm,
+    /// SSE2 scalar FP op on lane 0, preserving upper lanes of `dst_vec`.
+    ScalarFp {
+        op: FpBinOp,
+        fp_w: FpWidth,
+        dst_vec: ValueId,
+        src_vec: ValueId,
+    },
+    /// SSE2 packed FP op on `<4 x float>` or `<2 x double>`.
+    PackedFp {
+        op: FpBinOp,
+        fp_w: FpWidth,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// SSE2 128-bit bitwise op (`XORPS`/`ANDPS`/`ORPS`/`PXOR`/`PAND`/`POR`).
+    VecBitwise {
+        op: VecBitOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// SSE2 scalar FP unordered compare (`UCOMISS`/`UCOMISD`) producing `FlagTokenId`.
+    FpCmp {
+        fp_w: FpWidth,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// SSE2 scalar FP load (`MOVSS`/`MOVSD xmm, [mem]`) zero-extending upper lanes to 128-bit.
+    LoadScalarFp {
+        fp_w: FpWidth,
+        addr: AddrExpr,
+        prov: MemProvenance,
+        order: MemOrder,
+    },
+    /// SSE2 scalar FP store (`MOVSS`/`MOVSD [mem], xmm`) writing lane 0.
+    StoreScalarFp {
+        fp_w: FpWidth,
+        addr: AddrExpr,
+        val: ValueId,
+        prov: MemProvenance,
+        order: MemOrder,
+    },
+    /// SSE2 scalar reg-to-reg move (`MOVSS`/`MOVSD xmm1, xmm2`) preserving upper lanes of `dst_vec`.
+    MergeScalarFp {
+        fp_w: FpWidth,
+        dst_vec: ValueId,
+        src_vec: ValueId,
+    },
     /// Direct Win64 / `Cross86Aot` SSA call (clobbers volatile EFLAGS!).
     CallDirect {
         target: FuncId,
@@ -384,7 +517,29 @@ impl X86Inst {
     pub fn used_values(&self) -> Vec<ValueId> {
         let mut out = Vec::new();
         match &self.op {
-            X86Op::Const(_, _) | X86Op::EntryGpr(_) | X86Op::EntryFlags => {}
+            X86Op::Const(_, _)
+            | X86Op::EntryGpr(_)
+            | X86Op::EntryFlags
+            | X86Op::EntryXmm(_)
+            | X86Op::ZeroXmm => {}
+            X86Op::ScalarFp { dst_vec, src_vec, .. }
+            | X86Op::MergeScalarFp { dst_vec, src_vec, .. } => {
+                out.push(*dst_vec);
+                out.push(*src_vec);
+            }
+            X86Op::PackedFp { lhs, rhs, .. }
+            | X86Op::VecBitwise { lhs, rhs, .. }
+            | X86Op::FpCmp { lhs, rhs, .. } => {
+                out.push(*lhs);
+                out.push(*rhs);
+            }
+            X86Op::LoadScalarFp { addr, .. } => {
+                out.extend(addr.used_values());
+            }
+            X86Op::StoreScalarFp { addr, val, .. } => {
+                out.extend(addr.used_values());
+                out.push(*val);
+            }
             X86Op::Copy(_, v)
             | X86Op::Zext(_, v)
             | X86Op::Sext(_, v)
@@ -425,6 +580,34 @@ impl X86Inst {
                 out.extend(addr.used_values());
                 out.push(*val);
             }
+            X86Op::BitOp { src, .. } => out.push(*src),
+            X86Op::Div {
+                hi,
+                lo,
+                divisor,
+                deopt,
+                ..
+            } => {
+                out.push(*hi);
+                out.push(*lo);
+                out.push(*divisor);
+                out.extend(deopt.live_gprs.iter().map(|(_, v)| *v));
+            }
+            X86Op::Fence(_) => {}
+            X86Op::AtomicCmpxchg {
+                addr,
+                expected,
+                desired,
+                ..
+            } => {
+                out.extend(addr.used_values());
+                out.push(*expected);
+                out.push(*desired);
+            }
+            X86Op::AtomicXadd { addr, delta, .. } => {
+                out.extend(addr.used_values());
+                out.push(*delta);
+            }
             X86Op::CallDirect { args, .. } => out.extend(args.iter().copied()),
             X86Op::CallExternal { target, deopt } => {
                 out.push(*target);
@@ -450,7 +633,7 @@ impl X86Inst {
                 ..
             } => out.push(*f),
             X86Op::EvalCond { flags, .. } | X86Op::EvalFlag { flags, .. } => out.push(*flags),
-            X86Op::CallExternal { deopt, .. } | X86Op::DeoptExit { deopt, .. } => {
+            X86Op::CallExternal { deopt, .. } | X86Op::DeoptExit { deopt, .. } | X86Op::Div { deopt, .. } => {
                 if let Some(f) = deopt.live_flags {
                     out.push(f);
                 }

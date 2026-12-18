@@ -249,3 +249,68 @@ fn test_unknown52_4fn_state_coherence_pass4_required_and_compiles() {
         "compiled COFF object must be non-empty"
     );
 }
+
+#[test]
+fn test_unknown52_4fn_v2_deopt_compiles_clean_and_uses_cold_deopt() {
+    let sbs = build_unknown52_chain();
+    let sb_refs: BTreeMap<u64, &SuperBlock> = sbs.iter().map(|(&k, v)| (k, v)).collect();
+    let fast_specs = aot_cfg::compute_module_fast_abi(&sb_refs);
+    let fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = [
+        (CALLER_VA, ("c86_aot_fn_caller".to_string(), fast_specs[&CALLER_VA].clone())),
+        (FN_F_VA, ("c86_aot_fn_f".to_string(), fast_specs[&FN_F_VA].clone())),
+        (FN_C_VA, ("c86_aot_fn_c".to_string(), fast_specs[&FN_C_VA].clone())),
+        (FN_D_VA, ("c86_aot_fn_d".to_string(), fast_specs[&FN_D_VA].clone())),
+    ]
+    .into_iter()
+    .collect();
+
+    let meta = SuperBlockMetadata::default();
+    let opts = TranslateOptions {
+        has_volatile_metadata: false,
+        linkage: EmitLinkage::ExternalArm64ec,
+        omit_declarations: true,
+        noinline_thunk_call: true,
+        v2_deopt: true,
+        ..Default::default()
+    };
+
+    let mut module_ir = String::from("target triple = \"arm64ec-pc-windows-msvc\"\n\n");
+    for (va, name) in [
+        (CALLER_VA, "c86_aot_fn_caller"),
+        (FN_F_VA, "c86_aot_fn_f"),
+        (FN_C_VA, "c86_aot_fn_c"),
+        (FN_D_VA, "c86_aot_fn_d"),
+    ] {
+        let mut spec = fast_specs[&va].clone();
+        spec.restored_state_wb_gprs = 0;
+        let fn_ir = translate_superblock_with_meta(
+            name,
+            &sbs[&va],
+            opts,
+            &spec,
+            Some(&fast_callees),
+            &meta,
+        )
+        .expect("translate module fn under --v2-deopt");
+        module_ir.push_str(&fn_ir);
+        module_ir.push('\n');
+    }
+    emit_llvm_declarations(&mut module_ir);
+    assert!(
+        module_ir.contains("\"deopt\""),
+        "expected --v2-deopt to emit cold deopt operand bundles"
+    );
+
+    aot_llvm_sys::init_aarch64();
+    let obj = aot_llvm_sys::compile_ir_ex(
+        &module_ir,
+        "arm64ec-pc-windows-msvc",
+        "generic",
+        "",
+        2,
+        false,
+        true,
+    )
+    .expect("LLVM 21 -O2 compile of Unknown #52 4-fn module under --v2-deopt must succeed");
+    assert!(!obj.object_bytes.is_empty());
+}

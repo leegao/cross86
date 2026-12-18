@@ -44,8 +44,12 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
     for b in &mut func.blocks {
         for inst in &mut b.insts {
             let (prov, order, is_store) = match &mut inst.op {
-                X86Op::Load { prov, order, .. } => (*prov, order, false),
-                X86Op::Store { prov, order, .. } => (*prov, order, true),
+                X86Op::Load { prov, order, .. } | X86Op::LoadScalarFp { prov, order, .. } => {
+                    (*prov, order, false)
+                }
+                X86Op::Store { prov, order, .. } | X86Op::StoreScalarFp { prov, order, .. } => {
+                    (*prov, order, true)
+                }
                 _ => continue,
             };
 

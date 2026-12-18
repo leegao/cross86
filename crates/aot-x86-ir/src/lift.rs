@@ -13,9 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
 use crate::ir::{
-    AddrExpr, AluKind, BasicBlock, BlockId, CondCode, DeoptState, FlagPhiNode, FlagTokenId, Gpr,
-    MemOrder, MemProvenance, MemType, PhiNode, Terminator, ValueId, Width, X86Function, X86Inst,
-    X86Op,
+    AddrExpr, AluKind, BasicBlock, BitOpKind, BlockId, CondCode, DeoptState, FenceKind,
+    FlagPhiNode, FlagTokenId, FpBinOp, FpWidth, Gpr, MemOrder, MemProvenance, MemType, PhiNode,
+    Terminator, ValueId, VecBitOp, Width, X86Function, X86Inst, X86Op, Xmm,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +138,29 @@ fn decode_gpr(reg: Register) -> Option<(Gpr, Width, bool)> {
     Some((gpr, w, hi))
 }
 
+fn decode_xmm(reg: Register) -> Option<Xmm> {
+    use Register::*;
+    Some(match reg {
+        XMM0 => Xmm(0),
+        XMM1 => Xmm(1),
+        XMM2 => Xmm(2),
+        XMM3 => Xmm(3),
+        XMM4 => Xmm(4),
+        XMM5 => Xmm(5),
+        XMM6 => Xmm(6),
+        XMM7 => Xmm(7),
+        XMM8 => Xmm(8),
+        XMM9 => Xmm(9),
+        XMM10 => Xmm(10),
+        XMM11 => Xmm(11),
+        XMM12 => Xmm(12),
+        XMM13 => Xmm(13),
+        XMM14 => Xmm(14),
+        XMM15 => Xmm(15),
+        _ => return Option::None,
+    })
+}
+
 fn jcc_to_cond(m: Mnemonic) -> Option<CondCode> {
     use Mnemonic::*;
     Some(match m {
@@ -213,6 +236,7 @@ fn width_to_mem_type(w: Width) -> MemType {
         Width::W16 => MemType::I16,
         Width::W32 => MemType::I32,
         Width::W64 => MemType::I64,
+        Width::W128 => MemType::V128,
     }
 }
 
@@ -231,12 +255,15 @@ struct SsaBuilder<'a> {
     cfg: &'a LiftConfig,
     /// Per-block end-of-block GPR values (used to wire phis after all blocks are lifted).
     block_out_gpr: BTreeMap<BlockId, BTreeMap<Gpr, ValueId>>,
+    block_out_xmm: BTreeMap<BlockId, BTreeMap<Xmm, ValueId>>,
     block_out_flags: BTreeMap<BlockId, FlagTokenId>,
     /// Per-block entry placeholder phis (pruned if trivial/unused).
     block_in_gpr: BTreeMap<BlockId, BTreeMap<Gpr, ValueId>>,
+    block_in_xmm: BTreeMap<BlockId, BTreeMap<Xmm, ValueId>>,
     block_in_flags: BTreeMap<BlockId, FlagTokenId>,
     /// Current block state during lifting.
     cur_gpr: BTreeMap<Gpr, ValueId>,
+    cur_xmm: BTreeMap<Xmm, ValueId>,
     cur_flags: FlagTokenId,
     cur_insts: Vec<X86Inst>,
 }
@@ -345,7 +372,7 @@ impl<'a> SsaBuilder<'a> {
             });
         };
         let new_full = match w {
-            Width::W64 => val,
+            Width::W64 | Width::W128 => val,
             Width::W32 => {
                 let z = self.func.alloc_value();
                 self.cur_insts.push(X86Inst {
@@ -538,6 +565,91 @@ impl<'a> SsaBuilder<'a> {
         }
     }
 
+    fn read_xmm(&self, x: Xmm) -> ValueId {
+        self.cur_xmm[&x]
+    }
+
+    fn write_xmm(&mut self, x: Xmm, v: ValueId) {
+        self.cur_xmm.insert(x, v);
+    }
+
+    fn read_xmm_or_mem_v128(
+        &mut self,
+        inst: &Instruction,
+        op_idx: u32,
+    ) -> Result<ValueId, LiftError> {
+        let rip = inst.ip();
+        match inst.op_kind(op_idx) {
+            OpKind::Register => {
+                let x = decode_xmm(inst.op_register(op_idx)).ok_or_else(|| {
+                    LiftError::UnsupportedOperand {
+                        rip,
+                        detail: format!("expected XMM register, got {:?}", inst.op_register(op_idx)),
+                    }
+                })?;
+                Ok(self.read_xmm(x))
+            }
+            OpKind::Memory => {
+                let (addr, prov) = self.build_mem_addr(inst)?;
+                let (v, _) = self.emit(
+                    Some(Width::W128),
+                    false,
+                    X86Op::Load {
+                        ty: MemType::V128,
+                        addr,
+                        prov,
+                        order: MemOrder::TsoAcquire,
+                    },
+                    rip,
+                );
+                Ok(v.expect("load produces value"))
+            }
+            other => Err(LiftError::UnsupportedOperand {
+                rip,
+                detail: format!("unsupported V128 operand {other:?}"),
+            }),
+        }
+    }
+
+    fn read_xmm_or_mem_scalar_fp(
+        &mut self,
+        inst: &Instruction,
+        op_idx: u32,
+        fp_w: FpWidth,
+    ) -> Result<ValueId, LiftError> {
+        let rip = inst.ip();
+        match inst.op_kind(op_idx) {
+            OpKind::Register => {
+                let x = decode_xmm(inst.op_register(op_idx)).ok_or_else(|| {
+                    LiftError::UnsupportedOperand {
+                        rip,
+                        detail: format!("expected XMM register, got {:?}", inst.op_register(op_idx)),
+                    }
+                })?;
+                Ok(self.read_xmm(x))
+            }
+            OpKind::Memory => {
+                let (addr, prov) = self.build_mem_addr(inst)?;
+                let (v, _) = self.emit(
+                    Some(Width::W128),
+                    false,
+                    X86Op::LoadScalarFp {
+                        fp_w,
+                        addr,
+                        prov,
+                        order: MemOrder::TsoAcquire,
+                    },
+                    rip,
+                );
+                Ok(v.expect("scalar fp load produces value"))
+            }
+            other => Err(LiftError::UnsupportedOperand {
+                rip,
+                detail: format!("unsupported scalar FP operand {other:?}"),
+            }),
+        }
+    }
+
     fn snapshot_deopt(&self, guest_rip: u64) -> DeoptState {
         let live_gprs = Gpr::ALL.iter().map(|&g| (g, self.cur_gpr[&g])).collect();
         DeoptState {
@@ -604,10 +716,12 @@ pub fn lift_function(
     let rip_to_bb: BTreeMap<u64, BlockId> = leader_list
         .iter()
         .enumerate()
-        .map(|(i, &rip)| (rip, BlockId(i as u32)))
+        .map(|(i, &rip)| (rip, BlockId((i + 1) as u32)))
         .collect();
 
-    let mut bb_insts: Vec<(BlockId, u64, Vec<Instruction>)> = Vec::new();
+    // BlockId(0) is always a dedicated entry preheader (no predecessors, holds EntryGpr/EntryFlags)
+    // so functions whose entry_rip is a loop header (e.g. AIO 0x26590) have valid SSA phis.
+    let mut bb_insts: Vec<(BlockId, u64, Vec<Instruction>)> = vec![(BlockId(0), entry_rip, Vec::new())];
     for (idx, &leader_rip) in leader_list.iter().enumerate() {
         let next_leader = leader_list.get(idx + 1).copied().unwrap_or(end_rip);
         let slice: Vec<Instruction> = decoded
@@ -616,7 +730,7 @@ pub fn lift_function(
             .filter(|i| i.ip() >= leader_rip && i.ip() < next_leader)
             .collect();
         if !slice.is_empty() {
-            bb_insts.push((BlockId(idx as u32), leader_rip, slice));
+            bb_insts.push((BlockId((idx + 1) as u32), leader_rip, slice));
         }
     }
 
@@ -625,10 +739,13 @@ pub fn lift_function(
         func: X86Function::new(name, entry_rip),
         cfg,
         block_out_gpr: BTreeMap::new(),
+        block_out_xmm: BTreeMap::new(),
         block_out_flags: BTreeMap::new(),
         block_in_gpr: BTreeMap::new(),
+        block_in_xmm: BTreeMap::new(),
         block_in_flags: BTreeMap::new(),
         cur_gpr: BTreeMap::new(),
+        cur_xmm: BTreeMap::new(),
         cur_flags: FlagTokenId(0),
         cur_insts: Vec::new(),
     };
@@ -638,8 +755,13 @@ pub fn lift_function(
         for g in Gpr::ALL {
             in_gprs.insert(g, builder.func.alloc_value());
         }
+        let mut in_xmms = BTreeMap::new();
+        for x in Xmm::ALL {
+            in_xmms.insert(x, builder.func.alloc_value());
+        }
         let in_fl = builder.func.alloc_flag();
         builder.block_in_gpr.insert(*bb_id, in_gprs);
+        builder.block_in_xmm.insert(*bb_id, in_xmms);
         builder.block_in_flags.insert(*bb_id, in_fl);
     }
 
@@ -647,9 +769,10 @@ pub fn lift_function(
     for (bb_pos, (bb_id, bb_rip, insts)) in bb_insts.iter().enumerate() {
         builder.cur_insts.clear();
         builder.cur_gpr = builder.block_in_gpr[bb_id].clone();
+        builder.cur_xmm = builder.block_in_xmm[bb_id].clone();
         builder.cur_flags = builder.block_in_flags[bb_id];
 
-        // Entry block defines architectural entry GPRs & EntryFlags.
+        // Entry block defines architectural entry GPRs, XMMs & EntryFlags.
         if *bb_id == BlockId(0) {
             for g in Gpr::ALL {
                 let v = builder.cur_gpr[&g];
@@ -658,6 +781,16 @@ pub fn lift_function(
                     dst_width: Some(Width::W64),
                     flag_def: None,
                     op: X86Op::EntryGpr(g),
+                    guest_rip: *bb_rip,
+                });
+            }
+            for x in Xmm::ALL {
+                let v = builder.cur_xmm[&x];
+                builder.cur_insts.push(X86Inst {
+                    dst: Some(v),
+                    dst_width: Some(Width::W128),
+                    flag_def: None,
+                    op: X86Op::EntryXmm(x),
                     guest_rip: *bb_rip,
                 });
             }
@@ -875,6 +1008,173 @@ pub fn lift_function(
                     );
                     builder.write_operand(inst, 0, w, res.unwrap_or(val))?;
                 }
+                Mnemonic::Imul if inst.op_count() == 2 => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let lhs = builder.read_operand(inst, 0, w)?;
+                    let rhs = builder.read_operand(inst, 1, w)?;
+                    let (res, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Alu {
+                            kind: AluKind::Imul,
+                            width: w,
+                            lhs,
+                            rhs: Some(rhs),
+                            carry_in: None,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                    builder.write_operand(inst, 0, w, res.unwrap_or(lhs))?;
+                }
+                Mnemonic::Imul if inst.op_count() == 3 => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let lhs = builder.read_operand(inst, 1, w)?;
+                    let rhs = builder.read_operand(inst, 2, w)?;
+                    let (res, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Alu {
+                            kind: AluKind::Imul,
+                            width: w,
+                            lhs,
+                            rhs: Some(rhs),
+                            carry_in: None,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                    builder.write_operand(inst, 0, w, res.unwrap_or(lhs))?;
+                }
+                Mnemonic::Cdqe => {
+                    let (eax, _) = builder.read_reg(Register::EAX, rip)?;
+                    let (rax, _) = builder.emit(Some(Width::W64), false, X86Op::Sext(Width::W64, eax), rip);
+                    builder.write_reg(Register::RAX, rax.unwrap_or(eax), rip)?;
+                }
+                Mnemonic::Cdq => {
+                    let (eax, _) = builder.read_reg(Register::EAX, rip)?;
+                    let c31 = builder.emit_const(Width::W8, 31, rip);
+                    let (edx, _) = builder.emit(
+                        Some(Width::W32),
+                        false,
+                        X86Op::Shift {
+                            kind: AluKind::Sar,
+                            width: Width::W32,
+                            val: eax,
+                            count: c31,
+                            prev_flags: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.write_reg(Register::EDX, edx.unwrap_or(eax), rip)?;
+                }
+                Mnemonic::Cqo => {
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let c63 = builder.emit_const(Width::W8, 63, rip);
+                    let (rdx, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Shift {
+                            kind: AluKind::Sar,
+                            width: Width::W64,
+                            val: rax,
+                            count: c63,
+                            prev_flags: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.write_reg(Register::RDX, rdx.unwrap_or(rax), rip)?;
+                }
+                Mnemonic::Div | Mnemonic::Idiv => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let divisor = builder.read_operand(inst, 0, w)?;
+                    let (lo_reg, hi_reg) = match w {
+                        Width::W64 => (Register::RAX, Register::RDX),
+                        Width::W32 => (Register::EAX, Register::EDX),
+                        Width::W16 => (Register::AX, Register::DX),
+                        Width::W8 => (Register::AL, Register::AH),
+                        Width::W128 => return Err(LiftError::UnsupportedOperand { rip, detail: "W128 div".into() }),
+                    };
+                    let (lo, _) = builder.read_reg(lo_reg, rip)?;
+                    let (hi, _) = builder.read_reg(hi_reg, rip)?;
+                    let deopt = builder.snapshot_deopt(rip);
+                    let (q, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Div {
+                            signed: m == Mnemonic::Idiv,
+                            width: w,
+                            hi,
+                            lo,
+                            divisor,
+                            deopt,
+                        },
+                        rip,
+                    );
+                    builder.write_reg(lo_reg, q.unwrap_or(lo), rip)?;
+                }
+                Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Tzcnt | Mnemonic::Lzcnt | Mnemonic::Popcnt => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let src = builder.read_operand(inst, 1, w)?;
+                    let kind = match m {
+                        Mnemonic::Bsf => BitOpKind::Bsf,
+                        Mnemonic::Bsr => BitOpKind::Bsr,
+                        Mnemonic::Tzcnt => BitOpKind::Tzcnt,
+                        Mnemonic::Lzcnt => BitOpKind::Lzcnt,
+                        Mnemonic::Popcnt => BitOpKind::Popcnt,
+                        _ => unreachable!(),
+                    };
+                    let (res, _) = builder.emit(Some(w), true, X86Op::BitOp { kind, width: w, src }, rip);
+                    builder.write_operand(inst, 0, w, res.unwrap_or(src))?;
+                }
+                Mnemonic::Mfence | Mnemonic::Lfence | Mnemonic::Sfence => {
+                    let fk = match m {
+                        Mnemonic::Mfence => FenceKind::Mfence,
+                        Mnemonic::Lfence => FenceKind::Lfence,
+                        Mnemonic::Sfence => FenceKind::Sfence,
+                        _ => unreachable!(),
+                    };
+                    builder.emit(None, false, X86Op::Fence(fk), rip);
+                }
+                Mnemonic::Cmpxchg => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let (addr, _) = builder.build_mem_addr(inst)?;
+                    let exp_reg = match w {
+                        Width::W64 => Register::RAX,
+                        Width::W32 => Register::EAX,
+                        Width::W16 => Register::AX,
+                        Width::W8 => Register::AL,
+                        Width::W128 => return Err(LiftError::UnsupportedOperand { rip, detail: "W128 cmpxchg".into() }),
+                    };
+                    let (expected, _) = builder.read_reg(exp_reg, rip)?;
+                    let desired = builder.read_operand(inst, 1, w)?;
+                    let (old, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::AtomicCmpxchg {
+                            width: w,
+                            addr,
+                            expected,
+                            desired,
+                        },
+                        rip,
+                    );
+                    builder.write_reg(exp_reg, old.unwrap_or(expected), rip)?;
+                }
+                Mnemonic::Xadd => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let (addr, _) = builder.build_mem_addr(inst)?;
+                    let delta = builder.read_operand(inst, 1, w)?;
+                    let (old, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::AtomicXadd { width: w, addr, delta },
+                        rip,
+                    );
+                    builder.write_operand(inst, 1, w, old.unwrap_or(delta))?;
+                }
                 Mnemonic::Cmp => {
                     let w = builder.operand_width(inst, 0)?;
                     let lhs = builder.read_operand(inst, 0, w)?;
@@ -998,6 +1298,224 @@ pub fn lift_function(
                     });
                     break;
                 }
+                // Stage D Core: SSE2 128-bit packed & scalar FP moves, arithmetic, bitwise, UCOMISS/UCOMISD
+                Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu => {
+                    if inst.op_kind(0) == OpKind::Memory {
+                        let (addr, prov) = builder.build_mem_addr(&inst)?;
+                        let src_x = decode_xmm(inst.op_register(1)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM src, got {:?}", inst.op_register(1)),
+                            }
+                        })?;
+                        let val = builder.read_xmm(src_x);
+                        builder.emit(
+                            None,
+                            false,
+                            X86Op::Store {
+                                ty: MemType::V128,
+                                addr,
+                                val,
+                                prov,
+                                order: MemOrder::TsoRelease,
+                            },
+                            rip,
+                        );
+                    } else {
+                        let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                            }
+                        })?;
+                        let val = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                        builder.write_xmm(dst_x, val);
+                    }
+                }
+                Mnemonic::Movss | Mnemonic::Movsd => {
+                    let fp_w = if m == Mnemonic::Movss {
+                        FpWidth::F32
+                    } else {
+                        FpWidth::F64
+                    };
+                    if inst.op_kind(0) == OpKind::Memory {
+                        let (addr, prov) = builder.build_mem_addr(&inst)?;
+                        let src_x = decode_xmm(inst.op_register(1)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM src, got {:?}", inst.op_register(1)),
+                            }
+                        })?;
+                        let val = builder.read_xmm(src_x);
+                        builder.emit(
+                            None,
+                            false,
+                            X86Op::StoreScalarFp {
+                                fp_w,
+                                addr,
+                                val,
+                                prov,
+                                order: MemOrder::TsoRelease,
+                            },
+                            rip,
+                        );
+                    } else {
+                        let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                            }
+                        })?;
+                        if inst.op_kind(1) == OpKind::Memory {
+                            let val = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                            builder.write_xmm(dst_x, val);
+                        } else {
+                            let dst_v = builder.read_xmm(dst_x);
+                            let src_v = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                            let (res, _) = builder.emit(
+                                Some(Width::W128),
+                                false,
+                                X86Op::MergeScalarFp {
+                                    fp_w,
+                                    dst_vec: dst_v,
+                                    src_vec: src_v,
+                                },
+                                rip,
+                            );
+                            builder.write_xmm(dst_x, res.expect("merge scalar fp"));
+                        }
+                    }
+                }
+                Mnemonic::Addss
+                | Mnemonic::Subss
+                | Mnemonic::Mulss
+                | Mnemonic::Divss
+                | Mnemonic::Addsd
+                | Mnemonic::Subsd
+                | Mnemonic::Mulsd
+                | Mnemonic::Divsd => {
+                    let (op, fp_w) = match m {
+                        Mnemonic::Addss => (FpBinOp::Add, FpWidth::F32),
+                        Mnemonic::Subss => (FpBinOp::Sub, FpWidth::F32),
+                        Mnemonic::Mulss => (FpBinOp::Mul, FpWidth::F32),
+                        Mnemonic::Divss => (FpBinOp::Div, FpWidth::F32),
+                        Mnemonic::Addsd => (FpBinOp::Add, FpWidth::F64),
+                        Mnemonic::Subsd => (FpBinOp::Sub, FpWidth::F64),
+                        Mnemonic::Mulsd => (FpBinOp::Mul, FpWidth::F64),
+                        Mnemonic::Divsd => (FpBinOp::Div, FpWidth::F64),
+                        _ => unreachable!(),
+                    };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let dst_v = builder.read_xmm(dst_x);
+                    let src_v = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::ScalarFp {
+                            op,
+                            fp_w,
+                            dst_vec: dst_v,
+                            src_vec: src_v,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("scalar fp"));
+                }
+                Mnemonic::Addps
+                | Mnemonic::Subps
+                | Mnemonic::Mulps
+                | Mnemonic::Divps
+                | Mnemonic::Addpd
+                | Mnemonic::Subpd
+                | Mnemonic::Mulpd
+                | Mnemonic::Divpd => {
+                    let (op, fp_w) = match m {
+                        Mnemonic::Addps => (FpBinOp::Add, FpWidth::F32),
+                        Mnemonic::Subps => (FpBinOp::Sub, FpWidth::F32),
+                        Mnemonic::Mulps => (FpBinOp::Mul, FpWidth::F32),
+                        Mnemonic::Divps => (FpBinOp::Div, FpWidth::F32),
+                        Mnemonic::Addpd => (FpBinOp::Add, FpWidth::F64),
+                        Mnemonic::Subpd => (FpBinOp::Sub, FpWidth::F64),
+                        Mnemonic::Mulpd => (FpBinOp::Mul, FpWidth::F64),
+                        Mnemonic::Divpd => (FpBinOp::Div, FpWidth::F64),
+                        _ => unreachable!(),
+                    };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let lhs = builder.read_xmm(dst_x);
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::PackedFp { op, fp_w, lhs, rhs },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("packed fp"));
+                }
+                Mnemonic::Xorps
+                | Mnemonic::Xorpd
+                | Mnemonic::Pxor
+                | Mnemonic::Andps
+                | Mnemonic::Andpd
+                | Mnemonic::Pand
+                | Mnemonic::Orps
+                | Mnemonic::Orpd
+                | Mnemonic::Por => {
+                    let op = match m {
+                        Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => VecBitOp::Xor,
+                        Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Pand => VecBitOp::And,
+                        Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Por => VecBitOp::Or,
+                        _ => unreachable!(),
+                    };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let self_xor = op == VecBitOp::Xor
+                        && inst.op_kind(1) == OpKind::Register
+                        && inst.op_register(0) == inst.op_register(1);
+                    if self_xor {
+                        let (res, _) = builder.emit(Some(Width::W128), false, X86Op::ZeroXmm, rip);
+                        builder.write_xmm(dst_x, res.expect("zero xmm"));
+                    } else {
+                        let lhs = builder.read_xmm(dst_x);
+                        let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                        let (res, _) = builder.emit(
+                            Some(Width::W128),
+                            false,
+                            X86Op::VecBitwise { op, lhs, rhs },
+                            rip,
+                        );
+                        builder.write_xmm(dst_x, res.expect("vec bitwise"));
+                    }
+                }
+                Mnemonic::Ucomiss | Mnemonic::Ucomisd | Mnemonic::Comiss | Mnemonic::Comisd => {
+                    let fp_w = if matches!(m, Mnemonic::Ucomiss | Mnemonic::Comiss) {
+                        FpWidth::F32
+                    } else {
+                        FpWidth::F64
+                    };
+                    let lhs_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM lhs, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let lhs = builder.read_xmm(lhs_x);
+                    let rhs = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                    builder.emit(None, true, X86Op::FpCmp { fp_w, lhs, rhs }, rip);
+                }
                 _ => {
                     return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
                 }
@@ -1021,6 +1539,7 @@ pub fn lift_function(
         };
 
         builder.block_out_gpr.insert(*bb_id, builder.cur_gpr.clone());
+        builder.block_out_xmm.insert(*bb_id, builder.cur_xmm.clone());
         builder.block_out_flags.insert(*bb_id, builder.cur_flags);
 
         builder.func.blocks.push(BasicBlock {
@@ -1059,6 +1578,18 @@ pub fn lift_function(
             b.phis.push(PhiNode {
                 dst,
                 width: Width::W64,
+                incoming,
+            });
+        }
+        for x in Xmm::ALL {
+            let dst = builder.block_in_xmm[&b.id][&x];
+            let incoming: Vec<(BlockId, ValueId)> = r_preds
+                .iter()
+                .map(|&p| (p, builder.block_out_xmm[&p][&x]))
+                .collect();
+            b.phis.push(PhiNode {
+                dst,
+                width: Width::W128,
                 incoming,
             });
         }
@@ -1106,6 +1637,15 @@ fn prune_unused_phis(func: &mut X86Function) {
             removed += before - b.phis.len();
         }
         if removed == 0 {
+            if let Some(entry) = func.blocks.first_mut() {
+                entry.insts.retain(|inst| {
+                    if let (Some(d), X86Op::EntryXmm(_)) = (inst.dst, &inst.op) {
+                        used.contains(&d)
+                    } else {
+                        true
+                    }
+                });
+            }
             break;
         }
     }
@@ -1183,7 +1723,7 @@ mod tests {
             .expect("lift failed");
         assert_eq!(verify_function(&func), Ok(()));
 
-        let insts = &func.blocks[0].insts;
+        let insts = &func.blocks[1].insts;
         let has_al = insts.iter().any(|i| {
             matches!(
                 i.op,
@@ -1236,7 +1776,7 @@ mod tests {
             .expect("lift failed");
         passes::dead_flags::run(&mut f_live);
         assert_eq!(verify_function(&f_live), Ok(()));
-        let shift_live = f_live.blocks[0]
+        let shift_live = f_live.blocks[1]
             .insts
             .iter()
             .find(|i| matches!(i.op, X86Op::Shift { .. }))
@@ -1256,7 +1796,7 @@ mod tests {
             .expect("lift failed");
         passes::dead_flags::run(&mut f_dead);
         assert_eq!(verify_function(&f_dead), Ok(()));
-        let shift_dead = f_dead.blocks[0]
+        let shift_dead = f_dead.blocks[1]
             .insts
             .iter()
             .find(|i| matches!(i.op, X86Op::Shift { .. }))
@@ -1298,7 +1838,7 @@ mod tests {
         let mut saw_rdata_relaxed = false;
         let mut saw_heap_tso = false;
 
-        for inst in &func.blocks[0].insts {
+        for inst in &func.blocks[1].insts {
             match &inst.op {
                 X86Op::Store {
                     prov:
@@ -1350,7 +1890,7 @@ mod tests {
         passes::run_default_pipeline(&mut func, &TsoConfig::default());
         assert_eq!(verify_function(&func), Ok(()));
 
-        let stack_store = func.blocks[0]
+        let stack_store = func.blocks[1]
             .insts
             .iter()
             .find(|i| {
@@ -1523,7 +2063,7 @@ mod tests {
         let folded = passes::addr_fold::run(&mut func);
         assert_eq!(folded, 1);
         assert_eq!(verify_function(&func), Ok(()));
-        let load = func.blocks[0]
+        let load = func.blocks[1]
             .insts
             .iter()
             .find(|i| matches!(i.op, X86Op::Load { .. }))
@@ -1534,5 +2074,59 @@ mod tests {
         } else {
             panic!("expected load");
         }
+    }
+
+    /// Stage C: IMUL, CDQ + IDIV (with cold #DE deopt snapshot), POPCNT, TZCNT, LOCK CMPXCHG, MFENCE.
+    #[test]
+    fn stage_c_mul_div_bitops_and_atomics_lift_and_verify() {
+        let code: &[u8] = &[
+            0x0f, 0xaf, 0xc2, // imul eax, edx
+            0x99, // cdq
+            0xf7, 0xf9, // idiv ecx
+            0xf3, 0x0f, 0xb8, 0xc0, // popcnt eax, eax
+            0xf3, 0x0f, 0xbc, 0xd0, // tzcnt edx, eax
+            0xf0, 0x0f, 0xb1, 0x11, // lock cmpxchg [rcx], edx
+            0x0f, 0xae, 0xf0, // mfence
+            0xc3, // ret
+        ];
+        let mut func =
+            lift_function("stage_c", 0x6000, code, &LiftConfig::default()).expect("lift stage C");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        assert_eq!(verify_function(&func), Ok(()));
+
+        let insts = &func.blocks[1].insts;
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::Alu { kind: AluKind::Imul, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::Div { signed: true, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::BitOp { kind: BitOpKind::Popcnt, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::BitOp { kind: BitOpKind::Tzcnt, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::AtomicCmpxchg { .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::Fence(FenceKind::Mfence))));
+    }
+
+    /// Stage D: SSE2 packed/scalar FP dot-product loop + UCOMISS + JA.
+    #[test]
+    fn stage_d_sse2_packed_scalar_fp_and_ucomiss_lift_and_verify() {
+        let code: &[u8] = &[
+            0x0f, 0x57, 0xc0, // xorps xmm0, xmm0
+            0x0f, 0x10, 0x09, // movups xmm1, [rcx]
+            0x0f, 0x59, 0x0a, // mulps xmm1, [rdx]
+            0x0f, 0x58, 0xc1, // addps xmm0, xmm1
+            0xf3, 0x41, 0x0f, 0x11, 0x00, // movss [r8], xmm0
+            0x0f, 0x2e, 0xc2, // ucomiss xmm0, xmm2
+            0x77, 0x02, // ja +2
+            0x31, 0xc0, // xor eax, eax
+            0xc3, // ret
+        ];
+        let mut func =
+            lift_function("stage_d_sse2", 0x7000, code, &LiftConfig::default()).expect("lift stage D");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        assert_eq!(verify_function(&func), Ok(()));
+
+        let insts = &func.blocks[1].insts;
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::ZeroXmm)));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::PackedFp { op: FpBinOp::Mul, fp_w: FpWidth::F32, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::PackedFp { op: FpBinOp::Add, fp_w: FpWidth::F32, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::StoreScalarFp { fp_w: FpWidth::F32, .. })));
+        assert!(insts.iter().any(|i| matches!(i.op, X86Op::FpCmp { fp_w: FpWidth::F32, .. })));
     }
 }

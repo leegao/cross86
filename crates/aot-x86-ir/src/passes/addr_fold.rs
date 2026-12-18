@@ -24,7 +24,10 @@ pub fn run(func: &mut X86Function) -> usize {
     for b in &mut func.blocks {
         for inst in &mut b.insts {
             let addr_opt = match &mut inst.op {
-                X86Op::Load { addr, .. } | X86Op::Store { addr, .. } => Some(addr),
+                X86Op::Load { addr, .. }
+                | X86Op::Store { addr, .. }
+                | X86Op::LoadScalarFp { addr, .. }
+                | X86Op::StoreScalarFp { addr, .. } => Some(addr),
                 _ => None,
             };
             if let Some(addr) = addr_opt {

@@ -188,7 +188,8 @@ fn main() {
                 enable_continuations: false,
                 cold_thunks: false,
                 external_fast_abi: false,
-            },
+                    ..Default::default()
+    },
             &single_spec,
             None,
             &lf.meta,
@@ -224,7 +225,8 @@ fn main() {
             enable_continuations: false,
             cold_thunks: true,
             external_fast_abi: false,
-        };
+                ..Default::default()
+    };
         let mut target_raw_ir = String::new();
         for f in &lifted {
             let fspec = &fast_specs[&f.va];
@@ -331,6 +333,7 @@ fn main() {
         enable_continuations: false,
         cold_thunks: true,
         external_fast_abi: false,
+            ..Default::default()
     };
 
     let mut eligible: Vec<&LiftedFn> = Vec::new();

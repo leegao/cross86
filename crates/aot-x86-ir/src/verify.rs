@@ -320,7 +320,7 @@ pub fn verify_function(func: &X86Function) -> Result<(), Vec<VerifyError>> {
                 }
             }
             match &inst.op {
-                X86Op::Lea(addr) | X86Op::Load { addr, .. } => {
+                X86Op::Lea(addr) | X86Op::Load { addr, .. } | X86Op::LoadScalarFp { addr, .. } => {
                     if let Some((_, scale)) = addr.index {
                         if !matches!(scale, 1 | 2 | 4 | 8) {
                             errors.push(VerifyError::InvalidAddrScale {

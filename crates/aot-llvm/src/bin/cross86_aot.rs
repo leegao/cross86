@@ -194,6 +194,7 @@ fn run() -> Result<(), String> {
     let mut opt_level: i32 = 2;
     let mut enable_direct_calls = true;
     let mut enable_continuations = true;
+    let mut keep_continuations = false;
     let mut cold_thunks = true;
     let mut enable_rcpc2 = false;
     let mut v2_rai_bare_ret = false;
@@ -229,6 +230,8 @@ fn run() -> Result<(), String> {
             enable_direct_calls = false;
         } else if a == "--no-continuations" {
             enable_continuations = false;
+        } else if a == "--keep-continuations" {
+            keep_continuations = true;
         } else if a == "--no-cold-thunks" {
             cold_thunks = false;
         } else if a == "--rcpc2" {
@@ -283,6 +286,9 @@ fn run() -> Result<(), String> {
         );
     }
 
+    if v2_deopt && !keep_continuations {
+        enable_continuations = false;
+    }
     let input_pe = positional[0];
     let out_dll = positional[1];
 

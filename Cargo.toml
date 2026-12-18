@@ -10,6 +10,7 @@ members = [
   "crates/aot-llvm-sys",
   "crates/aot-cfg",
   "crates/aot-x86-ir",
+  "crates/aot-llvm-v2",
   "crates/aot-llvm",
   "crates/backend-aarch64",
   "crates/translator-config",

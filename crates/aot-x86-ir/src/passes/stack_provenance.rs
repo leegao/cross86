@@ -147,7 +147,7 @@ pub fn run(func: &mut X86Function) -> usize {
     for b in &mut func.blocks {
         for inst in &mut b.insts {
             let (addr, prov) = match &mut inst.op {
-                X86Op::Load { addr, prov, .. } | X86Op::Store { addr, prov, .. } => (addr, prov),
+                X86Op::Load { addr, prov, .. } | X86Op::Store { addr, prov, .. } | X86Op::LoadScalarFp { addr, prov, .. } | X86Op::StoreScalarFp { addr, prov, .. } => (addr, prov),
                 _ => continue,
             };
             if addr.seg_gs {
