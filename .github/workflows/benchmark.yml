@@ -1,0 +1,429 @@
+name: AOT Benchmark (aot-jit vs aot-llvm-O2)
+
+# Benchmarks a Windows test .exe when compiled and executed under both:
+#   - aot-jit (`--backend=aot-jit`)
+#   - aot-llvm-O2 (`--backend=llvm --opt=2`)
+#
+# Both modes are executed sequentially on the same `ubuntu-24.04-arm` runner
+# to eliminate cross-runner variance, and a side-by-side comparison table
+# (compile time, DLL size, per-iteration & summary runtime) is written to
+# the workflow step summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      exe_name:
+        description: Executable filename inside the downloaded file/archive
+        required: false
+        default: coremark.exe
+        type: string
+      exe_url:
+        description: Direct URL to the benchmark .exe (or .zip containing it)
+        required: false
+        default: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe
+        type: string
+      archive:
+        description: Set to "zip" if exe_url points to a .zip archive, otherwise leave empty
+        required: false
+        default: ""
+        type: string
+      iterations:
+        description: Number of timed benchmark runs per AOT mode
+        required: false
+        default: "3"
+        type: string
+      timeout_seconds:
+        description: Maximum seconds per benchmark iteration before killing
+        required: false
+        default: "120"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LLVM_MINGW_TAG: "20261117"
+
+jobs:
+  build-aot-compiler:
+    name: Build cross86_aot compiler
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aot-compiler
+
+      - name: Install LLVM 21 development packages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            wget gnupg ca-certificates g++ gcc zlib1g-dev libzstd-dev
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends llvm-21-dev
+          ls -d /usr/lib/llvm-21/include /usr/lib/llvm-21/lib
+
+      - name: Build cross86_aot
+        env:
+          CROSS86_LLVM21_DIR: /usr/lib/llvm-21
+        run: |
+          set -euo pipefail
+          cargo build --release -p aot-llvm --bin cross86_aot
+          ls -lh target/release/cross86_aot
+
+      - name: Upload cross86_aot binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-cross86-aot-compiler
+          path: target/release/cross86_aot
+          if-no-files-found: error
+          retention-days: 7
+
+  aot-compile:
+    name: AOT compile (${{ matrix.mode }})
+    needs: [build-aot-compiler]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: aot-jit
+            backend: aot-jit
+            opt_level: 2
+          - mode: aot-llvm-O2
+            backend: llvm
+            opt_level: 2
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            python3 curl xz-utils unzip libzstd1 zlib1g
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dir="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${dir}.tar.xz"
+          mkdir -p "${RUNNER_TEMP}/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/llvm-mingw"
+
+      - name: Download cross86_aot compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-cross86-aot-compiler
+          path: .
+
+      - name: Download benchmark binary
+        env:
+          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          EXE_URL: ${{ inputs.exe_url || 'https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe' }}
+          ARCHIVE: ${{ inputs.archive || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            curl -fSL -o game/download.zip "$EXE_URL"
+            unzip -o game/download.zip -d game
+            rm game/download.zip
+            rm -rf game/__MACOSX
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          fi
+          ls -lh game/
+
+      - name: AOT-compile ${{ inputs.exe_name || 'coremark.exe' }} (${{ matrix.mode }})
+        env:
+          CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          MODE: ${{ matrix.mode }}
+          AOT_BACKEND: ${{ matrix.backend }}
+          OPT_LEVEL: ${{ matrix.opt_level }}
+        run: |
+          set -euo pipefail
+          chmod +x ./cross86_aot
+          START_NS=$(date +%s%N)
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          END_NS=$(date +%s%N)
+          COMPILE_MS=$(( (END_NS - START_NS) / 1000000 ))
+          COMPILE_SEC=$(awk "BEGIN {printf \"%.3f\", $COMPILE_MS / 1000}")
+          DLL_BYTES=$(stat -c%s "game/${EXE_NAME}.aot.dll")
+          echo "${COMPILE_SEC}" > "game/compile_seconds_${MODE}.txt"
+          echo "${DLL_BYTES}" > "game/dll_bytes_${MODE}.txt"
+          echo "Compiled (${MODE}) in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
+          python3 scripts/check_arm64ec_regs.py game/*.obj
+          rm -f game/*.obj game/*.rsp game/*.o
+
+      - name: Upload ${{ matrix.mode }} AOT DLL and compile metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-aot-${{ matrix.mode }}
+          path: |
+            game/${{ inputs.exe_name || 'coremark.exe' }}.aot.dll
+            game/compile_seconds_${{ matrix.mode }}.txt
+            game/dll_bytes_${{ matrix.mode }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  benchmark:
+    name: Benchmark ${{ inputs.exe_name || 'coremark.exe' }} (aot-jit vs aot-llvm-O2)
+    needs: [aot-compile]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime dependencies and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 curl tar xz-utils zstd unzip xvfb \
+            libpulse0 libasound2t64 libgl1 libvulkan1 \
+            libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
+            libxinerama1 libxxf86vm1 libfreetype6 fontconfig procps
+
+      - name: Download benchmark binary
+        env:
+          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          EXE_URL: ${{ inputs.exe_url || 'https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe' }}
+          ARCHIVE: ${{ inputs.archive || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [[ "$ARCHIVE" == "zip" ]]; then
+            curl -fSL -o game/download.zip "$EXE_URL"
+            unzip -o game/download.zip -d game
+            rm game/download.zip
+            rm -rf game/__MACOSX
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          fi
+
+      - name: Download aot-jit artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-aot-aot-jit
+          path: aot_artifacts/aot-jit
+
+      - name: Download aot-llvm-O2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-aot-aot-llvm-O2
+          path: aot_artifacts/aot-llvm-O2
+
+      - name: Fetch and unpack DroidDeck-Proton 11-11.9
+        run: |
+          PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
+          mkdir -p /opt/droiddeck-proton
+          curl -fsSL "$PROTON_URL" | tar -xz -C /opt/droiddeck-proton --strip-components=1
+
+      - name: Wait for CI run for this commit to complete
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          echo "Waiting for CI (ci.yml) run for commit $HEAD_SHA ..."
+          run_id=""
+          for attempt in $(seq 1 20); do
+            run_id="$(gh run list --workflow ci.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            if [[ -n "$run_id" ]]; then break; fi
+            echo "CI run for $HEAD_SHA not visible yet (attempt $attempt/20), waiting 30s..."
+            sleep 30
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "ERROR: no CI run found for commit $HEAD_SHA; push the commit so CI runs, then re-run this workflow." >&2
+            exit 1
+          fi
+          status=""
+          for attempt in $(seq 1 120); do
+            status="$(gh run view "$run_id" --json status --jq '.status')"
+            if [[ "$status" == "completed" ]]; then break; fi
+            echo "CI run $run_id status=$status (attempt $attempt/120), waiting 30s..."
+            sleep 30
+          done
+          conclusion="$(gh run view "$run_id" --json conclusion --jq '.conclusion')"
+          if [[ "$status" != "completed" || "$conclusion" != "success" ]]; then
+            echo "ERROR: CI run $run_id did not succeed (status=$status, conclusion=$conclusion)." >&2
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download WinEmu package from CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --name cross86-winemu --dir cross86-winemu
+          cd cross86-winemu
+          sha256sum -c cross86-*.tzst.sha256
+          mkdir -p extracted
+          tar --zstd -xf cross86-*.tzst -C extracted
+
+          WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/cross86-arm64ec.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
+          cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
+
+      - name: Run benchmarks (aot-jit vs aot-llvm-O2)
+        env:
+          WINEPREFIX: ${{ github.workspace }}/wineprefix
+          PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+          CROSS86_AOT_STRICT: "1"
+          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          ITERATIONS: ${{ inputs.iterations || '3' }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '120' }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench_logs
+
+          rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+          Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
+          XVFB_PID=$!
+          export DISPLAY=:99
+          for w in $(seq 1 20); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.2
+          done
+
+          CROSS86_AOT_STRICT=0 wine wineboot -u || true
+          wineserver -w || true
+          SYS32="$WINEPREFIX/drive_c/windows/system32"
+          wineserver -k || true
+          mkdir -p "$SYS32"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
+          cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
+
+          run_mode() {
+            local mode="$1"
+            cp -f "aot_artifacts/${mode}/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
+            : > "bench_logs/times_${mode}.txt"
+            for iter in $(seq 1 "$ITERATIONS"); do
+              echo "=== [$mode] Iteration $iter/$ITERATIONS ==="
+              local log="bench_logs/${mode}_iter${iter}.log"
+              local start_ns end_ns elapsed_ms elapsed_s
+              start_ns=$(date +%s%N)
+              (
+                cd game
+                timeout "${TIMEOUT_SECONDS}" wine "$EXE_NAME" 2>&1 | tee "../$log" || true
+              )
+              end_ns=$(date +%s%N)
+              wineserver -k 2>/dev/null || true
+              elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+              elapsed_s=$(awk "BEGIN {printf \"%.3f\", $elapsed_ms / 1000}")
+              echo "$elapsed_s" >> "bench_logs/times_${mode}.txt"
+              echo "[$mode] Iteration $iter finished in ${elapsed_s}s"
+            done
+          }
+
+          run_mode "aot-jit"
+          run_mode "aot-llvm-O2"
+
+          kill "$XVFB_PID" 2>/dev/null || true
+
+      - name: Generate benchmark comparison summary
+        env:
+          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          ITERATIONS: ${{ inputs.iterations || '3' }}
+        run: |
+          python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
+          import os, statistics, json
+
+          exe_name = os.environ["EXE_NAME"]
+          iterations = os.environ["ITERATIONS"]
+          modes = ["aot-jit", "aot-llvm-O2"]
+          results = {}
+
+          for mode in modes:
+              with open(f"aot_artifacts/{mode}/compile_seconds_{mode}.txt") as f:
+                  compile_s = float(f.read().strip())
+              with open(f"aot_artifacts/{mode}/dll_bytes_{mode}.txt") as f:
+                  dll_bytes = int(f.read().strip())
+              with open(f"bench_logs/times_{mode}.txt") as f:
+                  times = [float(line.strip()) for line in f if line.strip()]
+              results[mode] = {
+                  "compile_s": compile_s,
+                  "dll_mb": dll_bytes / (1024 * 1024),
+                  "times": times,
+                  "min": min(times),
+                  "median": statistics.median(times),
+                  "mean": statistics.mean(times),
+                  "max": max(times),
+              }
+
+          with open("bench_logs/results.json", "w") as f:
+              json.dump(results, f, indent=2)
+
+          print(f"## AOT Benchmark: `{exe_name}` ({iterations} iterations)\n")
+          print("| Mode | Compile Time (s) | `.aot.dll` Size (MiB) | Min (s) | Median (s) | Mean (s) | Max (s) | Runs (s) |")
+          print("|------|-----------------:|----------------------:|--------:|-----------:|---------:|--------:|----------|")
+          for mode in modes:
+              r = results[mode]
+              runs_str = ", ".join(f"{t:.3f}" for t in r["times"])
+              print(
+                  f"| `{mode}` | {r['compile_s']:.3f} | {r['dll_mb']:.2f} | "
+                  f"{r['min']:.3f} | {r['median']:.3f} | {r['mean']:.3f} | {r['max']:.3f} | {runs_str} |"
+              )
+
+          jit_med = results["aot-jit"]["median"]
+          llvm_med = results["aot-llvm-O2"]["median"]
+          if llvm_med > 0:
+              ratio = jit_med / llvm_med
+              print(f"\n**Median runtime ratio (`aot-jit` / `aot-llvm-O2`):** `{ratio:.3f}x`")
+          PY
+
+      - name: Upload benchmark logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results
+          path: |
+            bench_logs/
+            benchmark_summary.md
+          if-no-files-found: ignore
+          retention-days: 30
