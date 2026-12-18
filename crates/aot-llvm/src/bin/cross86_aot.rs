@@ -368,7 +368,24 @@ fn run() -> Result<(), String> {
     }
     let sb_refs: BTreeMap<u64, &aarch64_ir::SuperBlock> =
         lifted_sbs.iter().map(|(&k, v)| (k, v)).collect();
-    let fast_specs = aot_cfg::compute_module_fast_abi(&sb_refs);
+    // Phase 3.2: CFG-verify PE .pdata summaries and retire heuristic detect_restored_callee_saved()
+    // wherever .pdata is present and verified. Log any mismatch with exact RVA (never silently guess).
+    let (verified_pdata, pdata_stats) = aot_cfg::verify_all_pe_pdata(&pe);
+    eprintln!(
+        "Phase 3.2 .pdata CFG-verify: {}/{} verified ({} with callee-saved restores, {} mismatches)",
+        pdata_stats.verified_ok,
+        pdata_stats.total_entries,
+        pdata_stats.verified_with_saves,
+        pdata_stats.mismatches.len(),
+    );
+    for err in pdata_stats.mismatches.iter().take(5) {
+        eprintln!("  .pdata mismatch (falling back safely): {:?}", err);
+    }
+    let fast_specs = aot_cfg::compute_module_fast_abi_with_pdata(
+        &sb_refs,
+        pe.image_base,
+        Some(&verified_pdata),
+    );
     let fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = fast_specs
         .iter()
         .filter_map(|(&va, spec)| {

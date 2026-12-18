@@ -33,3 +33,4 @@ mod volatile_metadata;
 mod xstate;
 
 pub use exports::*;
+pub mod deopt_unwinder;

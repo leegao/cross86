@@ -68,7 +68,7 @@ pub const MAX_FAST_PARAM_GPRS_WITH_CTX: usize = 7; // x1..x7 (x0 = %state)
 pub const MAX_FAST_PARAM_GPRS_NO_CTX: usize = 8; // x0..x7
 pub const MAX_FAST_PARAM_XMMS: usize = 8; // v0..v7
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FastAbiSpec {
     /// Whether `%state` (`ptr`) is passed as parameter 0 (`x0`).
     /// False for pure zero-context leaf helpers (e.g. `leaf_mix`).
@@ -1154,9 +1154,41 @@ fn select_hot_regs(mask: u16, local_mask: u16, priority: &[u8; 16], cap: usize) 
 pub fn compute_module_fast_abi(
     module_sbs: &BTreeMap<u64, &SuperBlock>,
 ) -> BTreeMap<u64, FastAbiSpec> {
+    compute_module_fast_abi_with_pdata(module_sbs, 0, None)
+}
+
+/// Phase 3.2: Compute module-wide fast ABI specs using CFG-verified PE `.pdata` summaries
+/// whenever available (retiring heuristic `detect_restored_callee_saved()` for every
+/// `.pdata`-verified function).
+pub fn compute_module_fast_abi_with_pdata(
+    module_sbs: &BTreeMap<u64, &SuperBlock>,
+    image_base: u64,
+    verified_pdata: Option<&std::collections::HashMap<u32, crate::pdata_verify::VerifiedAbiSummary>>,
+) -> BTreeMap<u64, FastAbiSpec> {
     let mut summaries: BTreeMap<u64, FnRegSummary> = module_sbs
         .iter()
-        .map(|(&va, sb)| (va, compute_fn_reg_summary(sb)))
+        .map(|(&va, sb)| {
+            let mut sum = compute_fn_reg_summary(sb);
+            if let Some(vmap) = verified_pdata {
+                let rva = va.saturating_sub(image_base) as u32;
+                if let Some(vp) = vmap.get(&rva) {
+                    if !vp.is_pdata_less_leaf {
+                        let mut g_mask = 0u16;
+                        for &r in &vp.verified_saved_gprs {
+                            if r < 16 { g_mask |= 1u16 << r; }
+                        }
+                        let mut x_mask = 0u16;
+                        for &r in &vp.verified_saved_xmms {
+                            if r < 16 { x_mask |= 1u16 << r; }
+                        }
+                        // Retire heuristic detect_restored_callee_saved(): trust CFG-verified .pdata!
+                        sum.restored_callee_saved_gprs = g_mask & sum.write_gprs;
+                        sum.restored_callee_saved_xmms = x_mask & sum.write_xmms;
+                    }
+                }
+            }
+            (va, sum)
+        })
         .collect();
 
     // Mark calls to targets outside `module_sbs` as external early exits.

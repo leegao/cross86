@@ -1,3 +1,5 @@
+pub mod stackmap_packer;
+pub mod trampolines;
 pub mod abi;
 pub mod research;
 pub mod metrics;

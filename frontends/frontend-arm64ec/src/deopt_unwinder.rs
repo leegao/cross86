@@ -1,0 +1,341 @@
+//! Phase 3.4: `#![no_std]` Zero-Cost `.c86deopt` Table Lookup & State Reconstructor.
+//!
+//! Used by the ARM64EC runtime (`frontend-arm64ec`) when an AOT function triggers
+//! `@__c86_deopt_exit(target_rip)`. Walks the sorted read-only `.c86deopt` table via
+//! O(log N) binary search and reconstructs architectural values (64-bit GPRs & 128-bit XMMs)
+//! from the unwound host `CONTEXT` + host stack, with strict register-ID (`0..31`) and
+//! stack-bounds (`[stack_limit, stack_base)`) checks on every dereference.
+
+pub const C86_DEOPT_MAGIC: [u8; 4] = *b"C86D";
+pub const C86_DEOPT_VERSION: u16 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeoptUnwindError {
+    BadHeader,
+    NotFound { host_pc_offset: u64 },
+    InvalidRegisterId { dwarf_reg: u16 },
+    ForbiddenArm64ecRegister { dwarf_reg: u16 },
+    StackOutOfBounds { addr: u64, size: u8, stack_limit: u64, stack_base: u64 },
+    ConstIndexOutOfBounds { idx: i32, num_consts: u32 },
+    UnsupportedLocationKind { kind: u8 },
+    TruncatedTable,
+}
+
+/// Unwound host ARM64EC frame state provided by `ntdll!RtlVirtualUnwind`.
+#[derive(Clone, Copy, Debug)]
+pub struct HostFrameSnapshot {
+    /// Host GPRs `x0..x30` plus `sp` at index 31.
+    pub gpr: [u64; 32],
+    /// Host 128-bit SIMD registers `q0..q15` (low 64, high 64).
+    pub xmm: [[u64; 2]; 16],
+    /// Host thread stack bounds from TEB (`[stack_limit, stack_base)`).
+    pub stack_limit: u64,
+    pub stack_base: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconstructedValue {
+    Scalar64(u64),
+    Vec128(u64, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeoptRecordRef {
+    pub host_pc_offset: u64,
+    pub deopt_id: u64,
+    pub loc_start: u32,
+    pub loc_count: u16,
+}
+
+fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
+    let s = b.get(off..off + 8)?;
+    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// O(log N) binary search for `host_pc_offset` inside a read-only `.c86deopt` blob.
+pub fn lookup_c86deopt_record(
+    table: &[u8],
+    host_pc_offset: u64,
+) -> Result<(DeoptRecordRef, u32, u32), DeoptUnwindError> {
+    if table.len() < 16 || table[0..4] != C86_DEOPT_MAGIC {
+        return Err(DeoptUnwindError::BadHeader);
+    }
+    let version = rd_u16(table, 4).ok_or(DeoptUnwindError::BadHeader)?;
+    if version != C86_DEOPT_VERSION {
+        return Err(DeoptUnwindError::BadHeader);
+    }
+    let num_records = rd_u32(table, 8).ok_or(DeoptUnwindError::BadHeader)?;
+    let num_consts = rd_u32(table, 12).ok_or(DeoptUnwindError::BadHeader)?;
+
+    let idx_end = 16usize
+        .checked_add((num_records as usize).checked_mul(24).ok_or(DeoptUnwindError::TruncatedTable)?)
+        .ok_or(DeoptUnwindError::TruncatedTable)?;
+    if table.len() < idx_end {
+        return Err(DeoptUnwindError::TruncatedTable);
+    }
+
+    let mut lo = 0u32;
+    let mut hi = num_records;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = 16 + (mid as usize) * 24;
+        let pc = rd_u64(table, off).ok_or(DeoptUnwindError::TruncatedTable)?;
+        if pc < host_pc_offset {
+            lo = mid + 1;
+        } else if pc > host_pc_offset {
+            hi = mid;
+        } else {
+            let deopt_id = rd_u64(table, off + 8).ok_or(DeoptUnwindError::TruncatedTable)?;
+            let loc_start = rd_u32(table, off + 16).ok_or(DeoptUnwindError::TruncatedTable)?;
+            let loc_count = rd_u16(table, off + 20).ok_or(DeoptUnwindError::TruncatedTable)?;
+            return Ok((
+                DeoptRecordRef { host_pc_offset: pc, deopt_id, loc_start, loc_count },
+                num_records,
+                num_consts,
+            ));
+        }
+    }
+
+    Err(DeoptUnwindError::NotFound { host_pc_offset })
+}
+
+/// Reconstruct all deopt values for `rec` into `out_buf`, returning the number of values written.
+///
+/// `read_stack_bytes` abstracts safe host-stack reads (in production, reads from validated
+/// `[stack_limit, stack_base)` memory; in tests, reads from a mock stack slice).
+pub fn reconstruct_deopt_values<F>(
+    table: &[u8],
+    rec: DeoptRecordRef,
+    num_records: u32,
+    num_consts: u32,
+    frame: &HostFrameSnapshot,
+    out_buf: &mut [ReconstructedValue],
+    mut read_stack_bytes: F,
+) -> Result<usize, DeoptUnwindError>
+where
+    F: FnMut(u64, &mut [u8]) -> bool,
+{
+    let consts_off = 16usize + (num_records as usize) * 24;
+    let locs_off = consts_off + (num_consts as usize) * 8;
+    let count = rec.loc_count as usize;
+    if count > out_buf.len() {
+        return Err(DeoptUnwindError::TruncatedTable);
+    }
+
+    for i in 0..count {
+        let entry_off = locs_off + ((rec.loc_start as usize) + i) * 8;
+        if entry_off + 8 > table.len() {
+            return Err(DeoptUnwindError::TruncatedTable);
+        }
+        let kind = table[entry_off];
+        let size_bytes = table[entry_off + 1];
+        let dwarf_reg = rd_u16(table, entry_off + 2).ok_or(DeoptUnwindError::TruncatedTable)?;
+        let off_or_imm = rd_u32(table, entry_off + 4).ok_or(DeoptUnwindError::TruncatedTable)? as i32;
+
+        let val = match kind {
+            // 1: Register
+            1 => {
+                if matches!(dwarf_reg, 13 | 14 | 23 | 24 | 28 | 80..=95) {
+                    return Err(DeoptUnwindError::ForbiddenArm64ecRegister { dwarf_reg });
+                }
+                if dwarf_reg <= 31 {
+                    ReconstructedValue::Scalar64(frame.gpr[dwarf_reg as usize])
+                } else if (64..=79).contains(&dwarf_reg) {
+                    let q = frame.xmm[(dwarf_reg - 64) as usize];
+                    ReconstructedValue::Vec128(q[0], q[1])
+                } else {
+                    return Err(DeoptUnwindError::InvalidRegisterId { dwarf_reg });
+                }
+            }
+            // 2: Direct (`base_reg + offset`)
+            2 => {
+                if dwarf_reg > 31 {
+                    return Err(DeoptUnwindError::InvalidRegisterId { dwarf_reg });
+                }
+                let addr = frame.gpr[dwarf_reg as usize].wrapping_add(off_or_imm as i64 as u64);
+                ReconstructedValue::Scalar64(addr)
+            }
+            // 3: Indirect (`*(base_reg + offset)`) — strictly bounds-checked against [stack_limit, stack_base)
+            3 => {
+                if dwarf_reg > 31 {
+                    return Err(DeoptUnwindError::InvalidRegisterId { dwarf_reg });
+                }
+                let addr = frame.gpr[dwarf_reg as usize].wrapping_add(off_or_imm as i64 as u64);
+                let end = addr.checked_add(size_bytes as u64).ok_or(DeoptUnwindError::StackOutOfBounds {
+                    addr,
+                    size: size_bytes,
+                    stack_limit: frame.stack_limit,
+                    stack_base: frame.stack_base,
+                })?;
+                if addr < frame.stack_limit || end > frame.stack_base {
+                    return Err(DeoptUnwindError::StackOutOfBounds {
+                        addr,
+                        size: size_bytes,
+                        stack_limit: frame.stack_limit,
+                        stack_base: frame.stack_base,
+                    });
+                }
+                if size_bytes == 16 {
+                    let mut raw = [0u8; 16];
+                    if !read_stack_bytes(addr, &mut raw) {
+                        return Err(DeoptUnwindError::StackOutOfBounds {
+                            addr,
+                            size: size_bytes,
+                            stack_limit: frame.stack_limit,
+                            stack_base: frame.stack_base,
+                        });
+                    }
+                    let lo = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
+                    let hi = u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]);
+                    ReconstructedValue::Vec128(lo, hi)
+                } else {
+                    let mut raw = [0u8; 8];
+                    let n = (size_bytes as usize).min(8);
+                    if !read_stack_bytes(addr, &mut raw[..n]) {
+                        return Err(DeoptUnwindError::StackOutOfBounds {
+                            addr,
+                            size: size_bytes,
+                            stack_limit: frame.stack_limit,
+                            stack_base: frame.stack_base,
+                        });
+                    }
+                    ReconstructedValue::Scalar64(u64::from_le_bytes(raw))
+                }
+            }
+            // 4: Small Constant
+            4 => ReconstructedValue::Scalar64(off_or_imm as i64 as u64),
+            // 5: Constant pool index
+            5 => {
+                if off_or_imm < 0 || (off_or_imm as u32) >= num_consts {
+                    return Err(DeoptUnwindError::ConstIndexOutOfBounds { idx: off_or_imm, num_consts });
+                }
+                let c_off = consts_off + (off_or_imm as usize) * 8;
+                let c = rd_u64(table, c_off).ok_or(DeoptUnwindError::TruncatedTable)?;
+                ReconstructedValue::Scalar64(c)
+            }
+            other => return Err(DeoptUnwindError::UnsupportedLocationKind { kind: other }),
+        };
+        out_buf[i] = val;
+    }
+
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_test_c86deopt_table() -> [u8; 16 + 2 * 24 + 8 + 4 * 8] {
+        // 2 sorted records (pc 0x100 and 0x240), 1 const (0xDEAD_BEEF_CAFE_BABE), 4 locs
+        let mut buf = [0u8; 16 + 2 * 24 + 8 + 4 * 8];
+        buf[0..4].copy_from_slice(&C86_DEOPT_MAGIC);
+        buf[4..6].copy_from_slice(&C86_DEOPT_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes()); // num_records
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes()); // num_consts
+
+        // Record 0: pc = 0x100, deopt_id = 0x1000, loc_start = 0, loc_count = 3
+        let r0 = 16;
+        buf[r0..r0 + 8].copy_from_slice(&0x100u64.to_le_bytes());
+        buf[r0 + 8..r0 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[r0 + 16..r0 + 20].copy_from_slice(&0u32.to_le_bytes());
+        buf[r0 + 20..r0 + 22].copy_from_slice(&3u16.to_le_bytes());
+
+        // Record 1: pc = 0x240, deopt_id = 0x2000, loc_start = 3, loc_count = 1 (forbidden reg v16=80)
+        let r1 = 16 + 24;
+        buf[r1..r1 + 8].copy_from_slice(&0x240u64.to_le_bytes());
+        buf[r1 + 8..r1 + 16].copy_from_slice(&0x2000u64.to_le_bytes());
+        buf[r1 + 16..r1 + 20].copy_from_slice(&3u32.to_le_bytes());
+        buf[r1 + 20..r1 + 22].copy_from_slice(&1u16.to_le_bytes());
+
+        // Const 0
+        let c0 = 16 + 48;
+        buf[c0..c0 + 8].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes());
+
+        // Locs start at c0 + 8
+        let l = c0 + 8;
+        // Loc 0: Register x0 (dwarf_reg=0), size=8
+        buf[l] = 1;
+        buf[l + 1] = 8;
+        buf[l + 2..l + 4].copy_from_slice(&0u16.to_le_bytes());
+        // Loc 1: Register q6 (dwarf_reg=70), size=16
+        buf[l + 8] = 1;
+        buf[l + 9] = 16;
+        buf[l + 10..l + 12].copy_from_slice(&70u16.to_le_bytes());
+        // Loc 2: Indirect [sp + 16] (dwarf_reg=31), size=16
+        buf[l + 16] = 3;
+        buf[l + 17] = 16;
+        buf[l + 18..l + 20].copy_from_slice(&31u16.to_le_bytes());
+        buf[l + 20..l + 24].copy_from_slice(&16i32.to_le_bytes());
+        // Loc 3: Forbidden Register v16 (dwarf_reg=80), size=16
+        buf[l + 24] = 1;
+        buf[l + 25] = 16;
+        buf[l + 26..l + 28].copy_from_slice(&80u16.to_le_bytes());
+
+        buf
+    }
+
+    #[test]
+    fn binary_search_and_128bit_xmm_reconstruct_ok() {
+        let table = build_test_c86deopt_table();
+        let (rec, n_rec, n_const) = lookup_c86deopt_record(&table, 0x100).unwrap();
+        assert_eq!(rec.deopt_id, 0x1000);
+        assert_eq!(rec.loc_count, 3);
+
+        let mut frame = HostFrameSnapshot {
+            gpr: [0; 32],
+            xmm: [[0; 2]; 16],
+            stack_limit: 0x7000,
+            stack_base: 0x8000,
+        };
+        frame.gpr[0] = 0x1234_5678_9ABC_DEF0;
+        frame.gpr[31] = 0x7F00; // sp
+        frame.xmm[6] = [0x1122_3344_5566_7788, 0xAABB_CCDD_EEFF_0011];
+
+        let mut mock_stack = [0u8; 64];
+        mock_stack[16..24].copy_from_slice(&0xCAFE_0001_0002_0003u64.to_le_bytes());
+        mock_stack[24..32].copy_from_slice(&0xBEEF_0004_0005_0006u64.to_le_bytes());
+
+        let mut out = [ReconstructedValue::Scalar64(0); 8];
+        let n = reconstruct_deopt_values(&table, rec, n_rec, n_const, &frame, &mut out, |addr, dst| {
+            let off = (addr - 0x7F00) as usize;
+            dst.copy_from_slice(&mock_stack[off..off + dst.len()]);
+            true
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(out[0], ReconstructedValue::Scalar64(0x1234_5678_9ABC_DEF0));
+        assert_eq!(out[1], ReconstructedValue::Vec128(0x1122_3344_5566_7788, 0xAABB_CCDD_EEFF_0011));
+        assert_eq!(out[2], ReconstructedValue::Vec128(0xCAFE_0001_0002_0003, 0xBEEF_0004_0005_0006));
+    }
+
+    #[test]
+    fn rejects_forbidden_arm64ec_reg_and_oob_stack() {
+        let table = build_test_c86deopt_table();
+        let mut frame = HostFrameSnapshot {
+            gpr: [0; 32],
+            xmm: [[0; 2]; 16],
+            stack_limit: 0x7000,
+            stack_base: 0x8000,
+        };
+        let mut out = [ReconstructedValue::Scalar64(0); 8];
+
+        // Record 1 uses forbidden v16 (DWARF 80)
+        let (rec1, n_rec, n_const) = lookup_c86deopt_record(&table, 0x240).unwrap();
+        let err = reconstruct_deopt_values(&table, rec1, n_rec, n_const, &frame, &mut out, |_, _| true);
+        assert_eq!(err, Err(DeoptUnwindError::ForbiddenArm64ecRegister { dwarf_reg: 80 }));
+
+        // Record 0 with SP out of [stack_limit, stack_base) must fail with StackOutOfBounds
+        frame.gpr[31] = 0x7FF8; // 0x7FF8 + 16 + 16 > 0x8000
+        let (rec0, _, _) = lookup_c86deopt_record(&table, 0x100).unwrap();
+        let err2 = reconstruct_deopt_values(&table, rec0, n_rec, n_const, &frame, &mut out, |_, _| true);
+        assert!(matches!(err2, Err(DeoptUnwindError::StackOutOfBounds { .. })));
+    }
+}
