@@ -195,6 +195,9 @@ jobs:
           - mode: aot-llvm-O2
             backend: llvm
             opt_level: 2
+          - mode: aot-llvmv2-O2
+            backend: v2
+            opt_level: 2
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
