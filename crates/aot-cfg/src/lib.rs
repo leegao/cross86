@@ -1,3 +1,5 @@
+pub mod pdata_verify;
+pub use pdata_verify::*;
 pub mod jump_tables;
 pub use jump_tables::*;
 pub mod liveness;

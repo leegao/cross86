@@ -82,6 +82,28 @@ pub struct TranslateOptions {
     pub cold_thunks: bool,
     /// Emit `dso_local fastcc` (instead of `internal fastcc`) on `_fast` bodies for cross-shard linking (M6e).
     pub external_fast_abi: bool,
+    /// Phase 2.2: force deoptimization bailout at `stress_deopt_rate`% of guest RVAs (0..=100).
+    pub stress_deopt_rate: u8,
+    /// Phase 2.2: force deoptimization bailout at a specific guest RVA.
+    pub stress_deopt_rva: Option<u32>,
+}
+
+impl TranslateOptions {
+    /// Returns true if Phase 2.2 `--stress-deopt-rate` or `--stress-deopt-rva` selects `guest_rva`
+    /// for forced deoptimization bailout.
+    pub fn should_stress_deopt(&self, guest_rva: u32) -> bool {
+        if self.stress_deopt_rva == Some(guest_rva) {
+            return true;
+        }
+        if self.stress_deopt_rate >= 100 {
+            return true;
+        }
+        if self.stress_deopt_rate > 0 {
+            let h = guest_rva.wrapping_mul(0x9E37_79B1) >> 24;
+            return (h % 100) < (self.stress_deopt_rate as u32);
+        }
+        false
+    }
 }
 
 impl Default for TranslateOptions {
@@ -94,6 +116,8 @@ impl Default for TranslateOptions {
             enable_continuations: false,
             cold_thunks: false,
             external_fast_abi: false,
+            stress_deopt_rate: 0,
+            stress_deopt_rva: None,
         }
     }
 }
@@ -259,6 +283,8 @@ pub fn emit_llvm_declarations(ir: &mut String) {
     let _ = writeln!(ir, "declare <2 x double> @llvm.sqrt.v2f64(<2 x double>)");
     let _ = writeln!(ir, "declare float @llvm.rint.f32(float)");
     let _ = writeln!(ir, "declare double @llvm.rint.f64(double)");
+    let _ = writeln!(ir, "declare float @llvm.trunc.f32(float)");
+    let _ = writeln!(ir, "declare double @llvm.trunc.f64(double)");
     let _ = writeln!(ir, "declare <4 x float> @llvm.rint.v4f32(<4 x float>)");
     let _ = writeln!(ir, "declare <2 x double> @llvm.rint.v2f64(<2 x double>)");
     for (n, w) in [(16, 8), (8, 16), (4, 32), (2, 64)] {

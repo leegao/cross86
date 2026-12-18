@@ -585,9 +585,9 @@ pub(crate) fn try_lower_vector(
 
                     Opcode::ScalarFpToSigned => {
                         let fop = FpToIntOp::decode(aux).ok_or_else(|| format!("bad FpToIntOp {aux:#x}"))?;
-                        let (vty, sty, rint_fn) = match fop.size() {
-                            FpSize::F32 => ("<4 x float>", "float", "@llvm.rint.f32"),
-                            FpSize::F64 => ("<2 x double>", "double", "@llvm.rint.f64"),
+                        let (vty, sty, rint_fn, trunc_fn) = match fop.size() {
+                            FpSize::F32 => ("<4 x float>", "float", "@llvm.rint.f32", "@llvm.trunc.f32"),
+                            FpSize::F64 => ("<2 x double>", "double", "@llvm.rint.f64", "@llvm.trunc.f64"),
                         };
                         let inp = ctx.load_vec(ops[0]);
                         let ic = ctx.next_tmp();
@@ -595,16 +595,37 @@ pub(crate) fn try_lower_vector(
                         writeln!(ctx.ir, "  {ic} = bitcast <2 x i64> {inp} to {vty}").unwrap();
                         writeln!(ctx.ir, "  {f0} = extractelement {vty} {ic}, i32 0").unwrap();
                         let f_use = match fop.rounding() {
-                            FpRoundingMode::TowardZero => f0,
+                            FpRoundingMode::TowardZero => {
+                                let t = ctx.next_tmp();
+                                writeln!(ctx.ir, "  {t} = call {sty} {trunc_fn}({sty} {f0})").unwrap();
+                                t
+                            }
                             FpRoundingMode::Current => {
                                 let r = ctx.next_tmp();
                                 writeln!(ctx.ir, "  {r} = call {sty} {rint_fn}({sty} {f0})").unwrap();
                                 r
                             }
                         };
+                        // x86-64 CVTTSD2SI/CVTTSS2SI/CVTSD2SI/CVTSS2SI return integer indefinite
+                        // (INT32_MIN / INT64_MIN) on NaN or out-of-range inputs; clamp before fptosi
+                        // to avoid LLVM poison/UB and AArch64 fcvtzs saturation mismatch.
                         let w = res_bits;
+                        let (lo_bound, hi_bound, indef): (&str, &str, &str) = match w {
+                            32 => ("-2.147483648e+09", "2.147483648e+09", "-2147483648"),
+                            _ => ("-9.223372036854775808e+18", "9.223372036854775808e+18", "-9223372036854775808"),
+                        };
+                        let ge_lo = ctx.next_tmp();
+                        let lt_hi = ctx.next_tmp();
+                        let in_rng = ctx.next_tmp();
+                        let f_safe = ctx.next_tmp();
+                        let raw_iv = ctx.next_tmp();
                         let iv = ctx.next_tmp();
-                        writeln!(ctx.ir, "  {iv} = fptosi {sty} {f_use} to i{w}").unwrap();
+                        writeln!(ctx.ir, "  {ge_lo} = fcmp oge {sty} {f_use}, {lo_bound}").unwrap();
+                        writeln!(ctx.ir, "  {lt_hi} = fcmp olt {sty} {f_use}, {hi_bound}").unwrap();
+                        writeln!(ctx.ir, "  {in_rng} = and i1 {ge_lo}, {lt_hi}").unwrap();
+                        writeln!(ctx.ir, "  {f_safe} = select i1 {in_rng}, {sty} {f_use}, {sty} 0.0").unwrap();
+                        writeln!(ctx.ir, "  {raw_iv} = fptosi {sty} {f_safe} to i{w}").unwrap();
+                        writeln!(ctx.ir, "  {iv} = select i1 {in_rng}, i{w} {raw_iv}, i{w} {indef}").unwrap();
                         let r64 = ctx.zext_from(&iv, w);
                         ctx.store_res(iid, 0, &r64);
                     }

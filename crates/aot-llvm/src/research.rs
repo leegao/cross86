@@ -626,6 +626,7 @@ pub fn inspect_single_llvm(
         enable_continuations: false,
         cold_thunks: true,
         external_fast_abi: false,
+        ..TranslateOptions::default()
     };
     let body_ir = translate_superblock_with_meta(
         fn_name,

@@ -192,6 +192,8 @@ fn run() -> Result<(), String> {
     let mut max_fallbacks: Option<usize> = None;
     let mut fallback_manifest_path: Option<String> = None;
     let mut llvm_mingw_override: Option<String> = None;
+    let mut stress_deopt_rate: u8 = 0;
+    let mut stress_deopt_rva: Option<u32> = None;
     let mut bisect = BisectFilter {
         only_rvas: BTreeSet::new(),
         exclude_rvas: BTreeSet::new(),
@@ -229,6 +231,11 @@ fn run() -> Result<(), String> {
             }
         } else if let Some(v) = a.strip_prefix("--bisect-range=") {
             bisect.bisect_range = Some(parse_rva_range(v)?);
+        } else if let Some(v) = a.strip_prefix("--stress-deopt-rate=") {
+            stress_deopt_rate = v.parse::<u8>().map_err(|_| format!("invalid --stress-deopt-rate='{v}' (0..=100)"))?.min(100);
+        } else if let Some(v) = a.strip_prefix("--stress-deopt-rva=") {
+            let rvas = parse_rva_list(v)?;
+            stress_deopt_rva = rvas.first().copied();
         } else if a.starts_with("--") {
             return Err(format!("unknown flag '{a}'"));
         } else {
@@ -341,6 +348,8 @@ fn run() -> Result<(), String> {
                             enable_continuations: false,
                             cold_thunks: false,
                             external_fast_abi: sharded,
+                            stress_deopt_rate,
+                            stress_deopt_rva,
                         },
                         &single_spec,
                         None,
@@ -485,6 +494,8 @@ fn run() -> Result<(), String> {
                                 enable_continuations,
                                 cold_thunks,
                                 external_fast_abi: sharded,
+                                stress_deopt_rate,
+                                stress_deopt_rva,
                             },
                             self_fast,
                             fast_callees_opt,
