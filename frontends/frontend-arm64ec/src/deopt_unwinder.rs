@@ -6,6 +6,9 @@
 //! from the unwound host `CONTEXT` + host stack, with strict register-ID (`0..31`) and
 //! stack-bounds (`[stack_limit, stack_base)`) checks on every dereference.
 
+#[cfg(test)]
+extern crate alloc;
+
 pub const C86_DEOPT_MAGIC: [u8; 4] = *b"C86D";
 pub const C86_DEOPT_VERSION: u16 = 1;
 
@@ -237,6 +240,210 @@ where
 /// - bits `32..35`: guest flag bitmask (`0=NZCV, 1=PF, 2=AF`), ascending order -> `flags_out[f]`
 ///
 /// Untouched guest registers are NOT modified (they remain valid in `MiniGuestState`).
+/// Apply a reconstructed sparse/delta `"deopt"` payload onto guest state while respecting
+/// `already_written_mask` (for multi-frame unwind from innermost callee to outer callers).
+/// Only registers whose bit is 0 in `*already_written_mask` are written; written bits are
+/// then ORed into `*already_written_mask`.
+pub fn apply_sparse_deopt_with_mask(
+    values: &[ReconstructedValue],
+    gpr_out: &mut [u64; 16],
+    xmm_out: &mut [[u64; 2]; 16],
+    flags_out: &mut [u64; 3],
+    already_written_mask: &mut u64,
+) -> Result<u64, DeoptUnwindError> {
+    let layout_mask = match values.first() {
+        Some(ReconstructedValue::Scalar64(m)) => *m,
+        _ => return Err(DeoptUnwindError::BadHeader),
+    };
+    let mut idx = 1usize;
+    let mut newly_written = 0u64;
+    for r in 0u8..16 {
+        let bit = 1u64 << r;
+        if (layout_mask & bit) != 0 {
+            let v = match values.get(idx) {
+                Some(ReconstructedValue::Scalar64(x)) => *x,
+                _ => return Err(DeoptUnwindError::TruncatedTable),
+            };
+            if (*already_written_mask & bit) == 0 {
+                gpr_out[r as usize] = v;
+                newly_written |= bit;
+            }
+            idx += 1;
+        }
+    }
+    for x in 0u8..16 {
+        let bit = 1u64 << (16 + x);
+        if (layout_mask & bit) != 0 {
+            let (lo, hi) = match values.get(idx) {
+                Some(ReconstructedValue::Vec128(lo, hi)) => (*lo, *hi),
+                Some(ReconstructedValue::Scalar64(lo)) => (*lo, 0),
+                None => return Err(DeoptUnwindError::TruncatedTable),
+            };
+            if (*already_written_mask & bit) == 0 {
+                xmm_out[x as usize] = [lo, hi];
+                newly_written |= bit;
+            }
+            idx += 1;
+        }
+    }
+    for f in 0u8..3 {
+        let bit = 1u64 << (32 + f);
+        if (layout_mask & bit) != 0 {
+            let v = match values.get(idx) {
+                Some(ReconstructedValue::Scalar64(x)) => *x,
+                _ => return Err(DeoptUnwindError::TruncatedTable),
+            };
+            if (*already_written_mask & bit) == 0 {
+                flags_out[f as usize] = v;
+                newly_written |= bit;
+            }
+            idx += 1;
+        }
+    }
+    *already_written_mask |= newly_written;
+    Ok(layout_mask)
+}
+
+/// Parse one or more concatenated LLVM v3 `.llvm_stackmaps` (`.llvm_st`) blobs from a linked
+/// `.aot.dll` into a single sorted packed `.c86deopt` v1 (`C86D`) byte buffer (Unknown #65).
+pub fn parse_concatenated_llvm_stackmaps_to_c86deopt(
+    raw: &[u8],
+    dll_base: u64,
+) -> Option<alloc::vec::Vec<u8>> {
+    use alloc::vec::Vec;
+    struct Rec {
+        host_pc_offset: u64,
+        deopt_id: u64,
+        locs: Vec<(u8, u8, u16, i32)>,
+    }
+    let mut all_consts: Vec<u64> = Vec::new();
+    let mut all_recs: Vec<Rec> = Vec::new();
+    let mut off = 0usize;
+
+    while off < raw.len() {
+        // Skip inter-shard 8-byte zero padding inserted by lld-link.
+        while off < raw.len() && raw[off] == 0 {
+            off += 1;
+        }
+        if off + 16 > raw.len() {
+            break;
+        }
+        let ver = raw[off];
+        if ver != 3 {
+            break;
+        }
+        let num_funcs = rd_u32(raw, off + 4)? as usize;
+        let num_consts = rd_u32(raw, off + 8)? as usize;
+        let _num_recs = rd_u32(raw, off + 12)? as usize;
+        off += 16;
+
+        let mut funcs: Vec<(u64, u64)> = Vec::with_capacity(num_funcs);
+        for _ in 0..num_funcs {
+            if off + 24 > raw.len() {
+                return None;
+            }
+            let fn_addr = rd_u64(raw, off)?;
+            let rec_cnt = rd_u64(raw, off + 16)?;
+            funcs.push((fn_addr, rec_cnt));
+            off += 24;
+        }
+
+        let const_base = all_consts.len() as i32;
+        for _ in 0..num_consts {
+            if off + 8 > raw.len() {
+                return None;
+            }
+            all_consts.push(rd_u64(raw, off)?);
+            off += 8;
+        }
+
+        for &(fn_addr, rec_cnt) in &funcs {
+            for _ in 0..rec_cnt {
+                if off + 16 > raw.len() {
+                    return None;
+                }
+                let patchpoint_id = rd_u64(raw, off)?;
+                let insn_off = rd_u32(raw, off + 8)? as u64;
+                let num_locs = rd_u16(raw, off + 14)? as usize;
+                off += 16;
+
+                let mut locs: Vec<(u8, u8, u16, i32)> = Vec::with_capacity(num_locs);
+                // LLVM v3 statepoint/deopt records have 3 fixed header locations (CC, flags,
+                // num_deopt_args) before the actual `"deopt"` bundle operands; however,
+                // `call ... [ "deopt"(...) ]` emits locations starting at index 3 when
+                // `patchpoint_id == 0xABCDEF0F` (LLVM's default deopt patchpoint ID).
+                let skip_prefix = if patchpoint_id == 0xABCD_EF0F && num_locs >= 3 { 3 } else { 0 };
+                for li in 0..num_locs {
+                    if off + 12 > raw.len() {
+                        return None;
+                    }
+                    let kind = raw[off];
+                    let size = raw[off + 2];
+                    let reg = rd_u16(raw, off + 4)?;
+                    let mut val = rd_u32(raw, off + 8)? as i32;
+                    if kind == 5 {
+                        val = val.saturating_add(const_base);
+                    }
+                    if li >= skip_prefix {
+                        locs.push((kind, size, reg, val));
+                    }
+                    off += 12;
+                }
+                // Align to 8 bytes, then skip padding(u16) + num_liveouts(u16) + liveouts(4B each), align 8
+                off = (off + 7) & !7;
+                if off + 4 > raw.len() {
+                    return None;
+                }
+                let num_liveouts = rd_u16(raw, off + 2)? as usize;
+                off += 4 + num_liveouts * 4;
+                off = (off + 7) & !7;
+
+                let host_pc_offset = fn_addr.wrapping_sub(dll_base).wrapping_add(insn_off);
+                all_recs.push(Rec {
+                    host_pc_offset,
+                    deopt_id: patchpoint_id,
+                    locs,
+                });
+            }
+        }
+    }
+
+    if all_recs.is_empty() {
+        return None;
+    }
+    all_recs.sort_by_key(|r| r.host_pc_offset);
+
+    let total_locs: usize = all_recs.iter().map(|r| r.locs.len()).sum();
+    let mut out = Vec::with_capacity(16 + all_recs.len() * 24 + all_consts.len() * 8 + total_locs * 8);
+    out.extend_from_slice(&C86_DEOPT_MAGIC);
+    out.extend_from_slice(&C86_DEOPT_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(all_recs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(all_consts.len() as u32).to_le_bytes());
+
+    let mut loc_cursor = 0u32;
+    for r in &all_recs {
+        out.extend_from_slice(&r.host_pc_offset.to_le_bytes());
+        out.extend_from_slice(&r.deopt_id.to_le_bytes());
+        out.extend_from_slice(&loc_cursor.to_le_bytes());
+        out.extend_from_slice(&(r.locs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        loc_cursor += r.locs.len() as u32;
+    }
+    for &c in &all_consts {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    for r in &all_recs {
+        for &(kind, size, reg, val) in &r.locs {
+            out.push(kind);
+            out.push(size);
+            out.extend_from_slice(&reg.to_le_bytes());
+            out.extend_from_slice(&(val as u32).to_le_bytes());
+        }
+    }
+    Some(out)
+}
+
 pub fn apply_sparse_deopt_to_guest_state(
     values: &[ReconstructedValue],
     gpr_out: &mut [u64; 16],

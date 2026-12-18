@@ -13,16 +13,30 @@ use crate::ctx::LlvmEmitCtx;
 /// and fails `musttail` exit-thunk lowering when an external `dso_local fastcc` returns >6 GPRs or >8 XMMs.
 /// Eligible cross-shard `_fast` functions therefore use unprefixed `dso_local` IR names (which LLVM
 /// automatically mangles to `#...` in COFF), while high-arity or single-module `_fast` functions stay `internal` with `#`.
-pub fn is_cross_shard_fast_eligible(spec: &aot_cfg::FastAbiSpec) -> bool {
-    spec.ret_gprs.len() <= 6 && spec.ret_xmms.len() <= 8
+pub fn is_cross_shard_fast_eligible_ex(spec: &aot_cfg::FastAbiSpec, v2_deopt: bool) -> bool {
+    let max_ret_gprs = if v2_deopt { 8 } else { 6 };
+    spec.ret_gprs.len() <= max_ret_gprs && spec.ret_xmms.len() <= 8
 }
 
-pub fn fast_ir_symbol(fn_name: &str, external_fast_abi: bool, spec: &aot_cfg::FastAbiSpec) -> String {
-    if external_fast_abi && is_cross_shard_fast_eligible(spec) {
+pub fn is_cross_shard_fast_eligible(spec: &aot_cfg::FastAbiSpec) -> bool {
+    is_cross_shard_fast_eligible_ex(spec, false)
+}
+
+pub fn fast_ir_symbol_ex(
+    fn_name: &str,
+    external_fast_abi: bool,
+    spec: &aot_cfg::FastAbiSpec,
+    v2_deopt: bool,
+) -> String {
+    if external_fast_abi && is_cross_shard_fast_eligible_ex(spec, v2_deopt) {
         format!("{fn_name}_fast")
     } else {
         format!("#{fn_name}_fast")
     }
+}
+
+pub fn fast_ir_symbol(fn_name: &str, external_fast_abi: bool, spec: &aot_cfg::FastAbiSpec) -> String {
+    fast_ir_symbol_ex(fn_name, external_fast_abi, spec, false)
 }
 
 pub fn fast_abi_param_types(spec: &aot_cfg::FastAbiSpec) -> Vec<String> {
@@ -44,15 +58,33 @@ pub fn fast_abi_param_types(spec: &aot_cfg::FastAbiSpec) -> Vec<String> {
     parts
 }
 
-pub fn fast_abi_ret_type(spec: &aot_cfg::FastAbiSpec) -> String {
-    let mut parts = vec!["i64".to_string(), "i64".to_string()];
+pub fn fast_abi_ret_type_ex(spec: &aot_cfg::FastAbiSpec, v2_deopt: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !v2_deopt {
+        parts.push("i64".to_string());
+        parts.push("i64".to_string());
+    }
     for _ in &spec.ret_gprs {
         parts.push("i64".to_string());
     }
     for _ in &spec.ret_xmms {
         parts.push("<2 x i64>".to_string());
     }
-    format!("{{ {} }}", parts.join(", "))
+    if v2_deopt {
+        if parts.is_empty() {
+            "void".to_string()
+        } else if parts.len() == 1 {
+            parts.into_iter().next().unwrap()
+        } else {
+            format!("{{ {} }}", parts.join(", "))
+        }
+    } else {
+        format!("{{ {} }}", parts.join(", "))
+    }
+}
+
+pub fn fast_abi_ret_type(spec: &aot_cfg::FastAbiSpec) -> String {
+    fast_abi_ret_type_ex(spec, false)
 }
 
 /// Emit the Outer Thunk Header (`#c86_aot_fn_<rva>(ptr %state)`) registered in `.c86meta`.
@@ -67,8 +99,9 @@ pub(crate) fn emit_fast_abi_outer_thunk(
     noinline_thunk_call: bool,
     cold_thunks: bool,
     external_fast_abi: bool,
+    v2_deopt: bool,
 ) {
-    let ret_ty = fast_abi_ret_type(spec);
+    let ret_ty = fast_abi_ret_type_ex(spec, v2_deopt);
     let cold_attr = if cold_thunks {
         " cold section \".text$zz_thunks\""
     } else {
@@ -110,7 +143,53 @@ pub(crate) fn emit_fast_abi_outer_thunk(
         call_args.push("i64 %tv_af".to_string());
     }
     let noinline_attr = if noinline_thunk_call { " noinline" } else { "" };
-    let fast_sym = fast_ir_symbol(fn_name, external_fast_abi, spec);
+    let fast_sym = fast_ir_symbol_ex(fn_name, external_fast_abi, spec, v2_deopt);
+    if v2_deopt {
+        let total_rets = spec.ret_gprs.len() + spec.ret_xmms.len();
+        if total_rets == 0 {
+            writeln!(
+                ir,
+                "  call fastcc void @\"{fast_sym}\"({}){noinline_attr}",
+                call_args.join(", ")
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                ir,
+                "  %res = call fastcc {ret_ty} @\"{fast_sym}\"({}){noinline_attr}",
+                call_args.join(", ")
+            )
+            .unwrap();
+            if total_rets == 1 {
+                if let Some(&g) = spec.ret_gprs.first() {
+                    writeln!(ir, "  %rp_g{g} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                    writeln!(ir, "  store i64 %res, ptr %rp_g{g}, align 8").unwrap();
+                } else if let Some(&r) = spec.ret_xmms.first() {
+                    let slot_idx = 12 + (r as usize);
+                    writeln!(ir, "  %rp_x{r} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                    writeln!(ir, "  store <2 x i64> %res, ptr %rp_x{r}, align 16").unwrap();
+                }
+            } else {
+                let mut field_idx = 0usize;
+                for &g in &spec.ret_gprs {
+                    writeln!(ir, "  %rv_g{g} = extractvalue {ret_ty} %res, {field_idx}").unwrap();
+                    writeln!(ir, "  %rp_g{g} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                    writeln!(ir, "  store i64 %rv_g{g}, ptr %rp_g{g}, align 8").unwrap();
+                    field_idx += 1;
+                }
+                for &r in &spec.ret_xmms {
+                    let slot_idx = 12 + (r as usize);
+                    writeln!(ir, "  %rv_x{r} = extractvalue {ret_ty} %res, {field_idx}").unwrap();
+                    writeln!(ir, "  %rp_x{r} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                    writeln!(ir, "  store <2 x i64> %rv_x{r}, ptr %rp_x{r}, align 16").unwrap();
+                    field_idx += 1;
+                }
+            }
+        }
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "}}\n").unwrap();
+        return;
+    }
     writeln!(
         ir,
         "  %res = call fastcc {ret_ty} @\"{fast_sym}\"({}){noinline_attr}",
@@ -163,8 +242,9 @@ pub(crate) fn emit_fast_abi_cont_trampoline(
     fn_name: &str,
     external_fast_abi: bool,
     spec: &aot_cfg::FastAbiSpec,
+    v2_deopt: bool,
 ) {
-    let ret_ty = fast_abi_ret_type(spec);
+    let ret_ty = fast_abi_ret_type_ex(spec, v2_deopt);
     let mut params: Vec<String> = Vec::new();
     let mut args: Vec<String> = vec!["i32 0".to_string()];
     if spec.needs_ctx_ptr {
@@ -187,9 +267,9 @@ pub(crate) fn emit_fast_abi_cont_trampoline(
         args.push("i64 %arg_pf".to_string());
         args.push("i64 %arg_af".to_string());
     }
-    let is_ext = external_fast_abi && is_cross_shard_fast_eligible(spec);
+    let is_ext = external_fast_abi && is_cross_shard_fast_eligible_ex(spec, v2_deopt);
     let link_kw = if is_ext { "dso_local" } else { "internal" };
-    let fast_sym = fast_ir_symbol(fn_name, external_fast_abi, spec);
+    let fast_sym = fast_ir_symbol_ex(fn_name, external_fast_abi, spec, v2_deopt);
     writeln!(
         ir,
         "define {link_kw} fastcc {ret_ty} @\"{fast_sym}\"({}) uwtable {{",
@@ -197,13 +277,18 @@ pub(crate) fn emit_fast_abi_cont_trampoline(
     )
     .unwrap();
     writeln!(ir, "entry:").unwrap();
-    writeln!(
-        ir,
-        "  %r = tail call fastcc {ret_ty} @\"#{fn_name}_body\"({})",
-        args.join(", ")
-    )
-    .unwrap();
-    writeln!(ir, "  ret {ret_ty} %r").unwrap();
+    if ret_ty == "void" {
+        writeln!(ir, "  tail call fastcc void @\"#{fn_name}_body\"({})", args.join(", ")).unwrap();
+        writeln!(ir, "  ret void").unwrap();
+    } else {
+        writeln!(
+            ir,
+            "  %r = tail call fastcc {ret_ty} @\"#{fn_name}_body\"({})",
+            args.join(", ")
+        )
+        .unwrap();
+        writeln!(ir, "  ret {ret_ty} %r").unwrap();
+    }
     writeln!(ir, "}}
 ").unwrap();
 }
@@ -220,8 +305,9 @@ pub(crate) fn emit_post_call_continuation_thunks(
     spec: &aot_cfg::FastAbiSpec,
     image_base: u64,
     continuations: &[(u64, usize)],
+    v2_deopt: bool,
 ) {
-    let ret_ty = fast_abi_ret_type(spec);
+    let ret_ty = fast_abi_ret_type_ex(spec, v2_deopt);
     let cold_attr = if cold_thunks {
         " cold section \".text$zz_thunks\""
     } else {
@@ -254,6 +340,42 @@ pub(crate) fn emit_post_call_continuation_thunks(
             call_args.push("i64 0".to_string());
             call_args.push("i64 0".to_string());
             call_args.push("i64 0".to_string());
+        }
+        if v2_deopt {
+            let total_rets = spec.ret_gprs.len() + spec.ret_xmms.len();
+            if total_rets == 0 {
+                writeln!(ir, "  call fastcc void @\"#{fn_name}_body\"({}){noinline_attr}", call_args.join(", ")).unwrap();
+            } else {
+                writeln!(ir, "  %res = call fastcc {ret_ty} @\"#{fn_name}_body\"({}){noinline_attr}", call_args.join(", ")).unwrap();
+                if total_rets == 1 {
+                    if let Some(&g) = spec.ret_gprs.first() {
+                        writeln!(ir, "  %rp_g{g} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                        writeln!(ir, "  store i64 %res, ptr %rp_g{g}, align 8").unwrap();
+                    } else if let Some(&r) = spec.ret_xmms.first() {
+                        let slot_idx = 12 + (r as usize);
+                        writeln!(ir, "  %rp_x{r} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                        writeln!(ir, "  store <2 x i64> %res, ptr %rp_x{r}, align 16").unwrap();
+                    }
+                } else {
+                    let mut field_idx = 0usize;
+                    for &g in &spec.ret_gprs {
+                        writeln!(ir, "  %rv_g{g} = extractvalue {ret_ty} %res, {field_idx}").unwrap();
+                        writeln!(ir, "  %rp_g{g} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                        writeln!(ir, "  store i64 %rv_g{g}, ptr %rp_g{g}, align 8").unwrap();
+                        field_idx += 1;
+                    }
+                    for &r in &spec.ret_xmms {
+                        let slot_idx = 12 + (r as usize);
+                        writeln!(ir, "  %rv_x{r} = extractvalue {ret_ty} %res, {field_idx}").unwrap();
+                        writeln!(ir, "  %rp_x{r} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                        writeln!(ir, "  store <2 x i64> %rv_x{r}, ptr %rp_x{r}, align 16").unwrap();
+                        field_idx += 1;
+                    }
+                }
+            }
+            writeln!(ir, "  ret void").unwrap();
+            writeln!(ir, "}}\n").unwrap();
+            continue;
         }
         writeln!(
             ir,
@@ -326,7 +448,7 @@ pub(crate) fn emit_fast_abi_prologue(
     }
     let (link_kw, def_sym) = if !continuations.is_empty() {
         ("internal", format!("#{fn_name}_body"))
-    } else if ctx.opts.external_fast_abi && is_cross_shard_fast_eligible(ctx.spec) {
+    } else if ctx.opts.external_fast_abi && is_cross_shard_fast_eligible_ex(ctx.spec, ctx.opts.v2_deopt) {
         ("dso_local", format!("{fn_name}_fast"))
     } else {
         ("internal", format!("#{fn_name}_fast"))
@@ -340,8 +462,15 @@ pub(crate) fn emit_fast_abi_prologue(
     writeln!(ctx.ir, "entry:").unwrap();
 
     // Universal Fast-ABI prologue: ZERO AotContext GPR/XMM loads!
+    // Under v2_deopt non-leaf functions, preload conditionally-written local_ssa regs from %state
+    // so every direct call site's sparse "deopt" bundle has 100% valid values without dirty_mask.
     let ctx_load_gprs = if ctx.spec.needs_ctx_ptr {
-        ctx.spec.ctx_param_gprs & ctx.spec.local_ssa_gprs
+        let base = ctx.spec.ctx_param_gprs & ctx.spec.local_ssa_gprs;
+        if ctx.opts.v2_deopt && ctx.spec.has_intra_calls {
+            base | ctx.cond_write_gprs
+        } else {
+            base
+        }
     } else {
         0u16
     };
@@ -381,19 +510,42 @@ pub(crate) fn emit_fast_abi_prologue(
     } else {
         writeln!(ctx.ir, "  store i64 1, ptr %df_step, align 8").unwrap();
     }
-    writeln!(ctx.ir, "  %dirty_mask = alloca i64, align 8").unwrap();
-    writeln!(ctx.ir, "  store i64 0, ptr %dirty_mask, align 8").unwrap();
-    writeln!(ctx.ir, "  %callee_wmask = alloca i64, align 8").unwrap();
-    writeln!(ctx.ir, "  store i64 0, ptr %callee_wmask, align 8").unwrap();
-    writeln!(ctx.ir, "  %wrote_rip = alloca i1, align 1").unwrap();
-    writeln!(ctx.ir, "  store i1 false, ptr %wrote_rip, align 1").unwrap();
-    let ee_write_gprs = ctx.spec.write_gprs & ctx.spec.local_ssa_gprs;
-    let ee_write_xmms = ctx.spec.write_xmms & ctx.spec.local_ssa_xmms;
-    let use_outlined_ee = ctx.spec.has_intra_calls && (ee_write_gprs.count_ones() + ee_write_xmms.count_ones()) >= 10;
-    if ctx.spec.needs_ctx_ptr && use_outlined_ee {
-        writeln!(ctx.ir, "  %ee_gbuf = alloca [21 x i64], align 16").unwrap();
-        if ee_write_xmms != 0 {
-            writeln!(ctx.ir, "  %ee_xbuf = alloca [16 x <2 x i64>], align 16").unwrap();
+    if !ctx.opts.v2_deopt {
+        writeln!(ctx.ir, "  %dirty_mask = alloca i64, align 8").unwrap();
+        writeln!(ctx.ir, "  store i64 0, ptr %dirty_mask, align 8").unwrap();
+        writeln!(ctx.ir, "  %callee_wmask = alloca i64, align 8").unwrap();
+        writeln!(ctx.ir, "  store i64 0, ptr %callee_wmask, align 8").unwrap();
+        writeln!(ctx.ir, "  %wrote_rip = alloca i1, align 1").unwrap();
+        writeln!(ctx.ir, "  store i1 false, ptr %wrote_rip, align 1").unwrap();
+        let ee_write_gprs = ctx.spec.write_gprs & ctx.spec.local_ssa_gprs;
+        let ee_write_xmms = ctx.spec.write_xmms & ctx.spec.local_ssa_xmms;
+        let use_outlined_ee = ctx.spec.has_intra_calls && (ee_write_gprs.count_ones() + ee_write_xmms.count_ones()) >= 10;
+        if ctx.spec.needs_ctx_ptr && use_outlined_ee {
+            writeln!(ctx.ir, "  %ee_gbuf = alloca [21 x i64], align 16").unwrap();
+            if ee_write_xmms != 0 {
+                writeln!(ctx.ir, "  %ee_xbuf = alloca [16 x <2 x i64>], align 16").unwrap();
+            }
+        }
+    } else {
+        if !ctx.spec.has_intra_calls {
+            for g in 0u8..16 {
+                if (ctx.cond_write_gprs & (1u16 << g)) != 0 {
+                    writeln!(ctx.ir, "  %w_g{g} = alloca i1, align 1").unwrap();
+                    writeln!(ctx.ir, "  store i1 false, ptr %w_g{g}, align 1").unwrap();
+                }
+            }
+            for r in 0u8..16 {
+                if (ctx.cond_write_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize] {
+                    writeln!(ctx.ir, "  %w_x{r} = alloca i1, align 1").unwrap();
+                    writeln!(ctx.ir, "  store i1 false, ptr %w_x{r}, align 1").unwrap();
+                }
+            }
+        }
+        if ctx.spec.has_normal_return && !ctx.spec.rai_safe {
+            // Phase 3.5: Non-rai_safe callee captures entry return slot [RSP] to validate on RET.
+            writeln!(ctx.ir, "  %entry_rsp_v = load i64, ptr %gpr_4, align 8").unwrap();
+            writeln!(ctx.ir, "  %entry_rsp_p = inttoptr i64 %entry_rsp_v to ptr").unwrap();
+            writeln!(ctx.ir, "  %entry_ret_rip = load i64, ptr %entry_rsp_p, align 8").unwrap();
         }
     }
     if ctx.spec.needs_ctx_ptr {
@@ -409,7 +561,12 @@ pub(crate) fn emit_fast_abi_prologue(
         writeln!(ctx.ir, "  %smc_ep_addr = add i64 0, 0").unwrap();
     }
     let ctx_load_xmms = if ctx.spec.needs_ctx_ptr {
-        ctx.spec.ctx_param_xmms & ctx.spec.local_ssa_xmms
+        let base = ctx.spec.ctx_param_xmms & ctx.spec.local_ssa_xmms;
+        if ctx.opts.v2_deopt && ctx.spec.has_intra_calls {
+            base | ctx.cond_write_xmms
+        } else {
+            base
+        }
     } else {
         0u16
     };
@@ -513,11 +670,16 @@ pub(crate) fn emit_fast_abi_prologue(
         writeln!(ctx.ir, "  br i1 {ep_ok}, label %bb{first_bb}, label %entry_smc_bail, !prof !0").unwrap();
         writeln!(ctx.ir, "entry_smc_bail:").unwrap();
         let bail_rip = ctx.next_tmp();
-        let bail_nrp = ctx.next_tmp();
         writeln!(ctx.ir, "  {bail_rip} = add i64 %image_slide, {}", entry_guest_ip as i64).unwrap();
-        writeln!(ctx.ir, "  {bail_nrp} = getelementptr inbounds i64, ptr %state, i64 20").unwrap();
-        writeln!(ctx.ir, "  store i64 {bail_rip}, ptr {bail_nrp}, align 8").unwrap();
-        writeln!(ctx.ir, "  br label %ret_early_common").unwrap();
+        if ctx.opts.v2_deopt {
+            writeln!(ctx.ir, "  store i64 {bail_rip}, ptr %next_rip, align 8").unwrap();
+            writeln!(ctx.ir, "  br label %epilogue").unwrap();
+        } else {
+            let bail_nrp = ctx.next_tmp();
+            writeln!(ctx.ir, "  {bail_nrp} = getelementptr inbounds i64, ptr %state, i64 20").unwrap();
+            writeln!(ctx.ir, "  store i64 {bail_rip}, ptr {bail_nrp}, align 8").unwrap();
+            writeln!(ctx.ir, "  br label %ret_early_common").unwrap();
+        }
     } else {
         writeln!(ctx.ir, "  br label %bb{first_bb}").unwrap();
     }
@@ -596,39 +758,162 @@ pub(crate) fn emit_normal_ret(ctx: &mut LlvmEmitCtx<'_>, has_continuations: bool
                 }
             }
         }
-        let nrv = ctx.next_tmp();
-        writeln!(ctx.ir, "  {nrv} = load i64, ptr %next_rip, align 8").unwrap();
-        let mut cur_agg = ctx.next_tmp();
-        writeln!(ctx.ir, "  {cur_agg} = insertvalue {ret_ty} poison, i64 {nrv}, 0").unwrap();
-        let next_agg = ctx.next_tmp();
-        writeln!(ctx.ir, "  {next_agg} = insertvalue {ret_ty} {cur_agg}, i64 0, 1").unwrap();
-        cur_agg = next_agg;
-        let mut fidx = 2usize;
-        for &g in &ctx.spec.ret_gprs {
-            let v = ctx.next_tmp();
-            let na = ctx.next_tmp();
-            writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
-            writeln!(ctx.ir, "  {na} = insertvalue {ret_ty} {cur_agg}, i64 {v}, {fidx}").unwrap();
-            cur_agg = na;
-            fidx += 1;
+        if ctx.opts.v2_deopt {
+            let total_rets = ctx.spec.ret_gprs.len() + ctx.spec.ret_xmms.len();
+            if total_rets == 0 {
+                writeln!(ctx.ir, "  ret void").unwrap();
+            } else if total_rets == 1 {
+                if let Some(&g) = ctx.spec.ret_gprs.first() {
+                    let v = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                    writeln!(ctx.ir, "  ret i64 {v}").unwrap();
+                } else if let Some(&r) = ctx.spec.ret_xmms.first() {
+                    let v = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                    writeln!(ctx.ir, "  ret <2 x i64> {v}").unwrap();
+                }
+            } else {
+                let mut cur_agg = "poison".to_string();
+                let mut fidx = 0usize;
+                for &g in &ctx.spec.ret_gprs {
+                    let v = ctx.next_tmp();
+                    let na = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                    writeln!(ctx.ir, "  {na} = insertvalue {ret_ty} {cur_agg}, i64 {v}, {fidx}").unwrap();
+                    cur_agg = na;
+                    fidx += 1;
+                }
+                for &r in &ctx.spec.ret_xmms {
+                    let v = ctx.next_tmp();
+                    let na = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                    writeln!(ctx.ir, "  {na} = insertvalue {ret_ty} {cur_agg}, <2 x i64> {v}, {fidx}").unwrap();
+                    cur_agg = na;
+                    fidx += 1;
+                }
+                writeln!(ctx.ir, "  ret {ret_ty} {cur_agg}").unwrap();
+            }
+        } else {
+            let nrv = ctx.next_tmp();
+            writeln!(ctx.ir, "  {nrv} = load i64, ptr %next_rip, align 8").unwrap();
+            let mut cur_agg = ctx.next_tmp();
+            writeln!(ctx.ir, "  {cur_agg} = insertvalue {ret_ty} poison, i64 {nrv}, 0").unwrap();
+            let next_agg = ctx.next_tmp();
+            writeln!(ctx.ir, "  {next_agg} = insertvalue {ret_ty} {cur_agg}, i64 0, 1").unwrap();
+            cur_agg = next_agg;
+            let mut fidx = 2usize;
+            for &g in &ctx.spec.ret_gprs {
+                let v = ctx.next_tmp();
+                let na = ctx.next_tmp();
+                writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                writeln!(ctx.ir, "  {na} = insertvalue {ret_ty} {cur_agg}, i64 {v}, {fidx}").unwrap();
+                cur_agg = na;
+                fidx += 1;
+            }
+            for &r in &ctx.spec.ret_xmms {
+                let v = ctx.next_tmp();
+                let na = ctx.next_tmp();
+                writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                writeln!(ctx.ir, "  {na} = insertvalue {ret_ty} {cur_agg}, <2 x i64> {v}, {fidx}").unwrap();
+                cur_agg = na;
+                fidx += 1;
+            }
+            writeln!(ctx.ir, "  ret {ret_ty} {cur_agg}").unwrap();
         }
-        for &r in &ctx.spec.ret_xmms {
-            let v = ctx.next_tmp();
-            let na = ctx.next_tmp();
-            writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
-            writeln!(ctx.ir, "  {na} = insertvalue {ret_ty} {cur_agg}, <2 x i64> {v}, {fidx}").unwrap();
-            cur_agg = na;
-            fidx += 1;
-        }
-        writeln!(ctx.ir, "  ret {ret_ty} {cur_agg}").unwrap();
     }
 
 }
 
 pub(crate) fn emit_early_exit_epilogue(ctx: &mut LlvmEmitCtx<'_>) {
     let ret_ty = ctx.ret_ty.clone();
-    // Cold EARLY_EXIT path: spill ONLY dirty registers not already written by a deeper callee
     writeln!(ctx.ir, "epilogue:").unwrap();
+    if ctx.opts.v2_deopt {
+        let can_deopt = ctx.spec.may_early_exit
+            || ctx.spec.has_intra_calls
+            || !ctx.spec.has_normal_return
+            || !ctx.spec.rai_safe
+            || ctx.opts.should_stress_deopt(ctx.entry_rva);
+        if can_deopt {
+            if ctx.spec.touches_df && ctx.spec.needs_ctx_ptr {
+                let dfv = ctx.next_tmp();
+                let dfp = ctx.next_tmp();
+                writeln!(ctx.ir, "  {dfv} = load i64, ptr %df_step, align 8").unwrap();
+                writeln!(ctx.ir, "  {dfp} = getelementptr inbounds i64, ptr %state, i64 22").unwrap();
+                writeln!(ctx.ir, "  store i64 {dfv}, ptr {dfp}, align 8").unwrap();
+            }
+            let mut bundle = crate::deopt::SparseDeoptBundle::default();
+            for g in 0u8..16 {
+                let in_ssa = (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0
+                    || ctx.spec.param_gprs.contains(&g);
+                if in_ssa {
+                    let cur = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {cur} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                    let val = if !ctx.spec.has_intra_calls
+                        && (ctx.cond_write_gprs & (1u16 << g)) != 0
+                        && ctx.spec.needs_ctx_ptr
+                    {
+                        let w = ctx.next_tmp();
+                        let sp = ctx.next_tmp();
+                        let orig = ctx.next_tmp();
+                        let sel = ctx.next_tmp();
+                        writeln!(ctx.ir, "  {w} = load i1, ptr %w_g{g}, align 1").unwrap();
+                        writeln!(ctx.ir, "  {sp} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                        writeln!(ctx.ir, "  {orig} = load i64, ptr {sp}, align 8").unwrap();
+                        writeln!(ctx.ir, "  {sel} = select i1 {w}, i64 {cur}, i64 {orig}").unwrap();
+                        sel
+                    } else {
+                        cur
+                    };
+                    bundle.gpr_ssa_vals.insert(g, val);
+                }
+            }
+            for r in 0u8..16 {
+                let in_ssa = ((ctx.spec.local_ssa_xmms & (1u16 << r)) != 0
+                    || ctx.spec.param_xmms.contains(&r))
+                    && ctx.touched_xmm[r as usize];
+                if in_ssa {
+                    let cur = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {cur} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                    let val = if !ctx.spec.has_intra_calls
+                        && (ctx.cond_write_xmms & (1u16 << r)) != 0
+                        && ctx.spec.needs_ctx_ptr
+                    {
+                        let slot_idx = 12 + (r as usize);
+                        let w = ctx.next_tmp();
+                        let sp = ctx.next_tmp();
+                        let orig = ctx.next_tmp();
+                        let sel = ctx.next_tmp();
+                        writeln!(ctx.ir, "  {w} = load i1, ptr %w_x{r}, align 1").unwrap();
+                        writeln!(ctx.ir, "  {sp} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                        writeln!(ctx.ir, "  {orig} = load <2 x i64>, ptr {sp}, align 16").unwrap();
+                        writeln!(ctx.ir, "  {sel} = select i1 {w}, <2 x i64> {cur}, <2 x i64> {orig}").unwrap();
+                        sel
+                    } else {
+                        cur
+                    };
+                    bundle.xmm_ssa_vals.insert(r, val);
+                }
+            }
+            let fnz = ctx.next_tmp();
+            let fpf = ctx.next_tmp();
+            let faf = ctx.next_tmp();
+            writeln!(ctx.ir, "  {fnz} = load i64, ptr %nzcv, align 8").unwrap();
+            writeln!(ctx.ir, "  {fpf} = load i64, ptr %pf, align 8").unwrap();
+            writeln!(ctx.ir, "  {faf} = load i64, ptr %af, align 8").unwrap();
+            bundle.flag_ssa_vals.insert(0, fnz);
+            bundle.flag_ssa_vals.insert(1, fpf);
+            bundle.flag_ssa_vals.insert(2, faf);
+            let deopt_rip = ctx.next_tmp();
+            writeln!(ctx.ir, "  {deopt_rip} = load i64, ptr %next_rip, align 8").unwrap();
+            crate::deopt::emit_sparse_deopt_call(&mut ctx.ir, &deopt_rip, &bundle)
+                .expect("valid SparseDeoptBundle in epilogue");
+        } else {
+            writeln!(ctx.ir, "  unreachable").unwrap();
+        }
+        writeln!(ctx.ir, "}}\n").unwrap();
+        return;
+    }
+    // Cold EARLY_EXIT path: spill ONLY dirty registers not already written by a deeper callee
     if ctx.spec.needs_ctx_ptr && (ctx.spec.may_early_exit || ctx.spec.has_intra_calls || !ctx.spec.has_normal_return) {
         let ee_write_gprs = ctx.spec.write_gprs & ctx.spec.local_ssa_gprs;
         let ee_write_xmms = ctx.spec.write_xmms & ctx.spec.local_ssa_xmms;

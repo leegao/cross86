@@ -72,7 +72,7 @@ impl SparseDeoptBundle {
 /// Uses unmangled `@__c86_deopt_exit` (no `#` prefix) to avoid Unknown #61 crash in
 /// `AArch64Arm64ECCallLowering`.
 pub const DEOPT_EXIT_DECL: &str =
-    "declare void @__c86_deopt_exit(i64) cold noreturn\n";
+    "declare void @__c86_deopt_exit(i64) noinline cold noreturn\n";
 
 /// Emit a canonical sparse `"deopt"` call to `@__c86_deopt_exit(i64 %target_rip)` followed by `unreachable`.
 pub fn emit_sparse_deopt_call(

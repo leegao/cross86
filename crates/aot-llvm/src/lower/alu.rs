@@ -110,15 +110,21 @@ pub(crate) fn try_lower_alu(
                                     v
                                 };
                                 writeln!(ctx.ir, "  store i64 {v_norm}, ptr %gpr_{r}, align 8").unwrap();
-                                let needs_ee = ctx.spec.may_early_exit
-                                    || ctx.spec.has_intra_calls
-                                    || !ctx.spec.has_normal_return;
-                                if needs_ee && (ctx.spec.static_dirty_gprs & (1u16 << r)) == 0 {
-                                    let dm0 = ctx.next_tmp();
-                                    let dm1 = ctx.next_tmp();
-                                    writeln!(ctx.ir, "  {dm0} = load i64, ptr %dirty_mask, align 8").unwrap();
-                                    writeln!(ctx.ir, "  {dm1} = or i64 {dm0}, {}", 1u64 << r).unwrap();
-                                    writeln!(ctx.ir, "  store i64 {dm1}, ptr %dirty_mask, align 8").unwrap();
+                                if ctx.opts.v2_deopt {
+                                    if !ctx.spec.has_intra_calls && (ctx.cond_write_gprs & (1u16 << r)) != 0 {
+                                        writeln!(ctx.ir, "  store i1 true, ptr %w_g{r}, align 1").unwrap();
+                                    }
+                                } else {
+                                    let needs_ee = ctx.spec.may_early_exit
+                                        || ctx.spec.has_intra_calls
+                                        || !ctx.spec.has_normal_return;
+                                    if needs_ee && (ctx.spec.static_dirty_gprs & (1u16 << r)) == 0 {
+                                        let dm0 = ctx.next_tmp();
+                                        let dm1 = ctx.next_tmp();
+                                        writeln!(ctx.ir, "  {dm0} = load i64, ptr %dirty_mask, align 8").unwrap();
+                                        writeln!(ctx.ir, "  {dm1} = or i64 {dm0}, {}", 1u64 << r).unwrap();
+                                        writeln!(ctx.ir, "  store i64 {dm1}, ptr %dirty_mask, align 8").unwrap();
+                                    }
                                 }
                             }
                             StateSlot::Flags => {
@@ -140,15 +146,21 @@ pub(crate) fn try_lower_alu(
                             StateSlot::Vector(r) if (r as usize) < 16 => {
                                 let v = ctx.load_vec(ops[0]);
                                 writeln!(ctx.ir, "  store <2 x i64> {v}, ptr %xmm_{r}, align 16").unwrap();
-                                let needs_ee = ctx.spec.may_early_exit
-                                    || ctx.spec.has_intra_calls
-                                    || !ctx.spec.has_normal_return;
-                                if needs_ee && (ctx.spec.static_dirty_xmms & (1u16 << r)) == 0 {
-                                    let dm0 = ctx.next_tmp();
-                                    let dm1 = ctx.next_tmp();
-                                    writeln!(ctx.ir, "  {dm0} = load i64, ptr %dirty_mask, align 8").unwrap();
-                                    writeln!(ctx.ir, "  {dm1} = or i64 {dm0}, {}", 1u64 << (16 + r)).unwrap();
-                                    writeln!(ctx.ir, "  store i64 {dm1}, ptr %dirty_mask, align 8").unwrap();
+                                if ctx.opts.v2_deopt {
+                                    if !ctx.spec.has_intra_calls && (ctx.cond_write_xmms & (1u16 << r)) != 0 {
+                                        writeln!(ctx.ir, "  store i1 true, ptr %w_x{r}, align 1").unwrap();
+                                    }
+                                } else {
+                                    let needs_ee = ctx.spec.may_early_exit
+                                        || ctx.spec.has_intra_calls
+                                        || !ctx.spec.has_normal_return;
+                                    if needs_ee && (ctx.spec.static_dirty_xmms & (1u16 << r)) == 0 {
+                                        let dm0 = ctx.next_tmp();
+                                        let dm1 = ctx.next_tmp();
+                                        writeln!(ctx.ir, "  {dm0} = load i64, ptr %dirty_mask, align 8").unwrap();
+                                        writeln!(ctx.ir, "  {dm1} = or i64 {dm0}, {}", 1u64 << (16 + r)).unwrap();
+                                        writeln!(ctx.ir, "  store i64 {dm1}, ptr %dirty_mask, align 8").unwrap();
+                                    }
                                 }
                             }
                             other => return Err(format!("unsupported WriteState({other:?})")),

@@ -1,24 +1,37 @@
-//! Fast non-LLVM AOT-JIT emitter using `aarch64-codegen` under ARM64EC-safe registers.
+//! ARM64EC-compliant AOT-JIT backend using `aarch64-codegen`.
 //!
-//! Emits ARM64EC assembly (`.long` machine words) targeting `MiniGuestState* %x0`
-//! with ZERO forbidden ARM64EC registers (`x13, x14, x23, x24, x28, v16..v31`).
+//! Compiles lifted `aarch64_ir::SuperBlock` functions directly to ARM64EC
+//! assembly (`.S`) without going through LLVM, using **zero** forbidden
+//! ARM64EC registers (`x13, x14, x18, x23, x24, x28, v16..v31`).
+//!
+//! # Calling Convention & State Contract (`MiniGuestState`)
+//!
+//! Every emitted function exports `"#<sym>"` with signature:
+//! `void "#<sym>"(MiniGuestState *state /* x0 */)`
+//!
+//! Register assignments inside the compiled body:
+//! - `x19`: `state_base` (`*mut MiniGuestState`, copied from `x0` in prologue)
+//! - `x20`: `NativeFlags::pf` (`[x19, #0x90]`)
+//! - `x21`: `NativeFlags::af` (`[x19, #0x98]`)
+//! - `x26`: `image_slide` (`[x19, #0xa8]`, added to all guest VA constants & exits)
+//! - `x0..x9, x22, x25, x27`: allocatable GPRs (13 legal ARM64EC GPRs)
+//! - `x10, x11, x12, x15`: scratch GPRs (`result = x10`)
+//! - `x16`: reserved for exit stub `next_rip` / `nzcv` writeback
+//! - `v0..v11`: allocatable vectors, `v12..v15`: scratch vectors (zero `v16..v31`)
+//! - Guest GPRs (`0..15`) and XMMs (`0..15`) are bound to `StateBinding::Memory`
+//!   directly in `MiniGuestState` (no static JIT-SRA register pinning).
 
 use std::fmt::Write as _;
 
-use aarch64_asm::enc;
 use aarch64_codegen::{
     Aarch64Features, BufferPool, CompileConfig, CompiledExitTarget, Gpr, GprClass, NativeFlags,
-    RegisterBank, RegisterSet, StateBinding, StateBindings, StateOffset, VectorClass,
-    VectorRegister, compile_with,
+    RegisterBank, RegisterSet, StateBinding, StateBindings, StateOffset, StringFaultSemantics,
+    VectorClass, VectorRegister, compile_with,
 };
-use aarch64_ir::{StateSlot, SuperBlock, Type};
+use aarch64_ir::{StateSlot, SuperBlock, Type, VectorConstantKind};
 
-const STATE_BASE_REG: u8 = 19; // x19 (callee-saved, saved by __cross86_jit_to_aot_thunk)
-const PF_REG: u8 = 11; // x11 (ARM64EC-safe)
-const AF_REG: u8 = 12; // x12 (ARM64EC-safe)
-const RESULT_REG: u8 = 0; // x0
-
-// MiniGuestState byte offsets (must match frontends/frontend-arm64ec/src/aot_loader.rs).
+// `MiniGuestState` byte offsets (must match `frontends/frontend-arm64ec/src/aot_loader.rs`).
+const OFF_GPR_BASE: u32 = 0x00;
 const OFF_NZCV: u32 = 0x80;
 const OFF_GS_BASE: u32 = 0x88;
 const OFF_PF: u32 = 0x90;
@@ -28,295 +41,429 @@ const OFF_IMAGE_SLIDE: u32 = 0xa8;
 const OFF_DF_STEP: u32 = 0xb0;
 const OFF_XMM_BASE: u32 = 0xc0;
 
-// ARM64EC-safe GPRs:
-//   scratch:      x0..x10, x15  (excludes x11/x12=PF/AF, x13/x14=forbidden, x16..x18=platform)
-//   callee-saved: x20..x22, x25..x27 (excludes x19=state_base, x23/x24/x28=forbidden, x29/x30=fp/lr)
-const SCRATCH_GPRS_MASK: u32 =
-    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7)
-        | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 15);
-const ALLOCATABLE_GPRS_MASK: u32 =
-    SCRATCH_GPRS_MASK | (1 << 20) | (1 << 21) | (1 << 22) | (1 << 25) | (1 << 26) | (1 << 27);
+// Fixed host registers inside the AOT-JIT body (all legal ARM64EC callee-saved).
+const REG_STATE_BASE: u8 = 19;
+const REG_PF: u8 = 20;
+const REG_AF: u8 = 21;
+const REG_IMAGE_SLIDE: u8 = 26;
+const REG_RESULT: u8 = 10;
 
-// ARM64EC-safe Vectors: v0..v15 only (v16..v31 are forbidden on ARM64EC).
-const ALLOCATABLE_VECTORS_MASK: u32 = 0x0000_ffff;
-const SCRATCH_VECTORS_MASK: u32 = 0x0000_000f;
+// Legal ARM64EC allocatable & scratch register banks.
+// Excludes forbidden ARM64EC regs (x13, x14, x23, x24, x28, v16..v31),
+// TEB (x18), reserved IP0/IP1 (x16, x17), FP/LR (x29, x30), and fixed regs above.
+const AOT_JIT_ALLOCATABLE_GPRS: [u8; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 22, 25, 27];
+const AOT_JIT_SCRATCH_GPRS: [u8; 4] = [10, 11, 12, 15];
 
-const PROLOGUE_SLOTS: usize = 6;
+// Size of the callee-saved register save area in bytes (16-byte aligned).
+// Saves: x19..x22 (32B), x25..x27+x29 (32B), x30 (16B padded), q8..q15 (128B) = 208B.
+const CALLEE_SAVE_BYTES: u32 = 208;
+// Maximum spill frame without emitting a Windows `__chkstk` probe.
+const MAX_SPILL_BYTES: u32 = 3840;
 
-struct MiniGuestStateBindings {
-    flags: NativeFlags,
-    fixed_gprs: RegisterSet<GprClass>,
-    fixed_vectors: RegisterSet<VectorClass>,
+// Canonical AArch64 `ret` instruction encoding emitted by `aarch64-codegen` at exits.
+const AARCH64_RET_WORD: u32 = 0xd65f_03c0;
+
+const fn register_mask(regs: &[u8]) -> u32 {
+    let mut bits = 0u32;
+    let mut i = 0;
+    while i < regs.len() {
+        bits |= 1u32 << regs[i];
+        i += 1;
+    }
+    bits
 }
 
-impl StateBindings for MiniGuestStateBindings {
+/// `StateBindings` mapping all guest state directly to `MiniGuestState` memory slots
+/// with zero forbidden ARM64EC registers.
+struct AotJitBindings;
+
+impl StateBindings for AotJitBindings {
     fn fixed_gprs(&self) -> RegisterSet<GprClass> {
-        self.fixed_gprs
+        RegisterSet::EMPTY
     }
 
     fn fixed_vectors(&self) -> RegisterSet<VectorClass> {
-        self.fixed_vectors
+        RegisterSet::EMPTY
     }
 
     fn flags(&self) -> NativeFlags {
-        self.flags
+        NativeFlags::new(Gpr::new(REG_PF).unwrap(), Gpr::new(REG_AF).unwrap()).unwrap()
     }
 
     fn gpr(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<Gpr>> {
-        if let StateSlot::Gpr(idx) = slot {
-            if idx < 16 && ty.is_integer() {
-                return Some(StateBinding::Memory(StateOffset::new(u32::from(idx) * 8)));
-            }
-            return None;
+        match slot {
+            StateSlot::Gpr(idx) if idx < 16 && ty.is_integer() => Some(StateBinding::Memory(
+                StateOffset::new(OFF_GPR_BASE + u32::from(idx) * 8),
+            )),
+            StateSlot::GsBase => Some(StateBinding::Memory(StateOffset::new(OFF_GS_BASE))),
+            StateSlot::DirectionStep => Some(StateBinding::Memory(StateOffset::new(OFF_DF_STEP))),
+            // Fail loud for any slot not backed by `MiniGuestState` (e.g. DirectionFlag,
+            // Mxcsr, FsBase, X87Control, segment selectors) so `cross86_aot` falls back
+            // cleanly to JIT rather than reading/writing unbacked offsets.
+            _ => None,
         }
-        let off = match slot {
-            StateSlot::GsBase => OFF_GS_BASE,
-            StateSlot::DirectionStep => OFF_DF_STEP,
-            StateSlot::InstructionPointer => OFF_NEXT_RIP,
-            _ => return None,
-        };
-        Some(StateBinding::Memory(StateOffset::new(off)))
     }
 
     fn vector(&self, slot: StateSlot, ty: Type) -> Option<StateBinding<VectorRegister>> {
-        if let StateSlot::Vector(idx) = slot {
-            if idx < 16 && ty == Type::V128 {
-                return Some(StateBinding::Memory(StateOffset::new(
-                    OFF_XMM_BASE + u32::from(idx) * 16,
-                )));
-            }
+        match slot {
+            StateSlot::Vector(idx) if idx < 16 && ty == Type::V128 => Some(StateBinding::Memory(
+                StateOffset::new(OFF_XMM_BASE + u32::from(idx) * 16),
+            )),
+            _ => None,
         }
+    }
+
+    fn vector_constant(&self, _kind: VectorConstantKind) -> Option<StateOffset> {
+        // `MiniGuestState` does not carry SIMD constant pool tables; fail loud to JIT.
         None
     }
 }
 
-fn prologue_word_count(_spill_bytes: u32) -> Option<usize> {
-    Some(PROLOGUE_SLOTS)
+fn make_aot_jit_config() -> CompileConfig {
+    let gprs = RegisterBank::new(
+        RegisterSet::from_bits(register_mask(&AOT_JIT_ALLOCATABLE_GPRS)).unwrap(),
+        RegisterSet::from_bits(register_mask(&AOT_JIT_SCRATCH_GPRS)).unwrap(),
+    )
+    .expect("valid ARM64EC GPR bank");
+    // v0..v11 allocatable (0x0fff), v12..v15 scratch (0xf000). Zero v16..v31.
+    let vectors = RegisterBank::new(
+        RegisterSet::from_bits(0x0fff).unwrap(),
+        RegisterSet::from_bits(0xf000).unwrap(),
+    )
+    .expect("valid ARM64EC vector bank");
+
+    CompileConfig::new(
+        gprs,
+        vectors,
+        Gpr::new(REG_RESULT).unwrap(),
+        Gpr::new(REG_STATE_BASE).unwrap(),
+    )
+    .expect("valid AOT-JIT CompileConfig")
+    .with_features(Aarch64Features::BASELINE)
+    .with_guest_address_slots(true)
+    .with_dynamic_unaligned_tso_patches(false)
+    .with_string_fault_semantics(StringFaultSemantics::Windows)
 }
 
-fn make_aot_jit_config(has_volatile_metadata: bool) -> Result<(CompileConfig, NativeFlags), String> {
-    let gpr_alloc = RegisterSet::from_bits(ALLOCATABLE_GPRS_MASK)
-        .ok_or_else(|| "invalid GPR alloc mask".to_string())?;
-    let gpr_scratch = RegisterSet::from_bits(SCRATCH_GPRS_MASK)
-        .ok_or_else(|| "invalid GPR scratch mask".to_string())?;
-    let gprs = RegisterBank::new(gpr_alloc, gpr_scratch)
-        .ok_or_else(|| "GPR bank error".to_string())?;
-
-    let vec_alloc = RegisterSet::from_bits(ALLOCATABLE_VECTORS_MASK)
-        .ok_or_else(|| "invalid vec alloc mask".to_string())?;
-    let vec_scratch = RegisterSet::from_bits(SCRATCH_VECTORS_MASK)
-        .ok_or_else(|| "invalid vec scratch mask".to_string())?;
-    let vectors = RegisterBank::new(vec_alloc, vec_scratch)
-        .ok_or_else(|| "Vector bank error".to_string())?;
-
-    let result = Gpr::new(RESULT_REG).ok_or_else(|| "invalid result GPR".to_string())?;
-    let state_base = Gpr::new(STATE_BASE_REG).ok_or_else(|| "invalid state_base GPR".to_string())?;
-    let pf = Gpr::new(PF_REG).ok_or_else(|| "invalid PF GPR".to_string())?;
-    let af = Gpr::new(AF_REG).ok_or_else(|| "invalid AF GPR".to_string())?;
-    let flags = NativeFlags::new(pf, af).ok_or_else(|| "NativeFlags::new failed".to_string())?;
-
-    let cfg = CompileConfig::new(gprs, vectors, result, state_base)
-        .ok_or_else(|| "CompileConfig::new failed".to_string())?
-        .with_features(Aarch64Features::LSE)
-        .with_prologue_words(prologue_word_count)
-        .with_eager_tso_fallbacks(!has_volatile_metadata);
-    Ok((cfg, flags))
-}
-
-#[inline]
-fn mov_x(rd: u8, rn: u8) -> u32 {
-    enc::orr_shifted(1, u32::from(rd), 31, u32::from(rn), 0, 0)
-}
-
-fn push_mov_imm64(out: &mut Vec<u32>, rd: u8, val: u64) {
-    let rd = u32::from(rd);
-    let c0 = (val & 0xffff) as u32;
-    let c1 = ((val >> 16) & 0xffff) as u32;
-    let c2 = ((val >> 32) & 0xffff) as u32;
-    let c3 = ((val >> 48) & 0xffff) as u32;
-    out.push(enc::movz(1, rd, c0, 0));
-    if c1 != 0 {
-        out.push(enc::movk(1, rd, c1, 1));
+fn emit_load_u64_asm(out: &mut String, reg: u8, val: u64) {
+    let h0 = (val & 0xffff) as u16;
+    let h1 = ((val >> 16) & 0xffff) as u16;
+    let h2 = ((val >> 32) & 0xffff) as u16;
+    let h3 = ((val >> 48) & 0xffff) as u16;
+    writeln!(out, "  movz x{reg}, #{h0:#x}").unwrap();
+    if h1 != 0 {
+        writeln!(out, "  movk x{reg}, #{h1:#x}, lsl #16").unwrap();
     }
-    if c2 != 0 {
-        out.push(enc::movk(1, rd, c2, 2));
+    if h2 != 0 {
+        writeln!(out, "  movk x{reg}, #{h2:#x}, lsl #32").unwrap();
     }
-    if c3 != 0 {
-        out.push(enc::movk(1, rd, c3, 3));
+    if h3 != 0 {
+        writeln!(out, "  movk x{reg}, #{h3:#x}, lsl #48").unwrap();
     }
 }
 
-/// Compile one `SuperBlock` via `aarch64-codegen` into ARM64EC-safe assembly
-/// implementing `void #<sym>(MiniGuestState* state /*x0*/)`.
+/// Compile one lifted `SuperBlock` into an ARM64EC-compliant assembly function
+/// exporting `"#<sym>"` with signature `void "#<sym>"(MiniGuestState *x0)`.
 pub fn compile_superblock_aot_jit(
     sym: &str,
     sb: &SuperBlock,
     pool: &BufferPool,
     has_volatile_metadata: bool,
 ) -> Result<String, String> {
-    let mut sb_opt = sb.clone();
-    aarch64_ir::optimize(&mut sb_opt, true);
+    let _ = has_volatile_metadata;
+    let mut sb_owned = sb.clone();
+    aarch64_ir::optimize(&mut sb_owned, true);
 
-    let (cfg, flags) = make_aot_jit_config(has_volatile_metadata)?;
-    let fixed_gprs = RegisterSet::from_bits(0)
-        .ok_or_else(|| "invalid empty GPR set".to_string())?;
-    let fixed_vectors = RegisterSet::from_bits(0)
-        .ok_or_else(|| "invalid empty vector set".to_string())?;
-    let bindings = MiniGuestStateBindings {
-        flags,
-        fixed_gprs,
-        fixed_vectors,
-    };
-    let compiled = compile_with(&sb_opt, &bindings, cfg, pool)
+    let cfg = make_aot_jit_config();
+    let compiled = compile_with(&sb_owned, &AotJitBindings, cfg, pool)
         .map_err(|e| format!("aot-jit compile_with failed: {e:?}"))?;
-
     let parts = compiled.into_parts();
-    if !parts.faults.is_empty() {
-        return Err("aot-jit: synchronous fault handlers unsupported".to_string());
-    }
-    let spill_bytes = (parts.spill_bytes + 15) & !15;
-    if spill_bytes > 4080 {
-        return Err(format!("aot-jit: spill_bytes={spill_bytes} exceeds 4080"));
-    }
 
-    let code_start = parts.code_word_offset;
-    let body_rel = parts.body_word_offset;
-    if body_rel < PROLOGUE_SLOTS {
+    if !parts.atomic_slow_paths.is_empty() {
         return Err(format!(
-            "aot-jit: body_word_offset={body_rel} < PROLOGUE_SLOTS={PROLOGUE_SLOTS}"
+            "aot-jit unsupported atomic_slow_paths ({})",
+            parts.atomic_slow_paths.len()
+        ));
+    }
+    if !parts.tso_patches.is_empty() {
+        return Err(format!(
+            "aot-jit unexpected dynamic tso_patches ({})",
+            parts.tso_patches.len()
         ));
     }
 
-    // Copy emitted body + literal pool words into our own Vec<u32> starting at index 0.
-    let mut words: Vec<u32> = parts.words[code_start..].to_vec();
-
-    // 1. Write prologue into words[0..body_rel].
-    let mut pro: Vec<u32> = Vec::with_capacity(body_rel);
-    pro.push(mov_x(STATE_BASE_REG, 0));
-    if spill_bytes > 0 {
-        pro.push(enc::sub_imm(1, 31, 31, spill_bytes, 0));
+    let spill_aligned = (parts.spill_bytes + 15) & !15;
+    if spill_aligned > MAX_SPILL_BYTES {
+        return Err(format!(
+            "aot-jit spill frame {spill_aligned}B exceeds {MAX_SPILL_BYTES}B non-probed limit"
+        ));
     }
-    pro.push(enc::ldr_uoff(1, 1, u32::from(STATE_BASE_REG), OFF_NZCV / 8));
-    pro.push(enc::msr(enc::NZCV_SYSREG, 1));
-    pro.push(enc::ldr_uoff(
-        1,
-        u32::from(PF_REG),
-        u32::from(STATE_BASE_REG),
-        OFF_PF / 8,
-    ));
-    pro.push(enc::ldr_uoff(
-        1,
-        u32::from(AF_REG),
-        u32::from(STATE_BASE_REG),
-        OFF_AF / 8,
-    ));
-    while pro.len() < body_rel {
-        pro.push(enc::nop());
+
+    let body_start = parts.code_word_offset + parts.body_word_offset;
+    let body_words = &parts.words[body_start..];
+    if body_words.is_empty() {
+        return Err("aot-jit emitted empty body".to_string());
     }
-    words[..body_rel].copy_from_slice(&pro);
 
-    // 2. Append exit stubs and shared epilogue after the body/literal pool.
-    let mut tail_words: Vec<u32> = Vec::with_capacity(parts.exits.len() * 8 + 16);
-    let tail_base = words.len();
+    // Map word index -> replacement assembly lines (preserving exact 4-byte word count!).
+    // Every entry in `word_patches` replaces `span_words` machine words starting at `word_idx`
+    // with assembly emitting the EXACT same number of 4-byte instructions so all internal
+    // PC-relative branches and literal-pool loads remain bit-exact.
+    #[derive(Clone)]
+    enum WordPatch {
+        ExitBranch { exit_idx: usize },
+        GuestAddrInline4 { reg: u8, addr: u64 },
+        GuestAddrTramp4 { ga_idx: usize },
+    }
 
-    let mut exit_patch_targets: Vec<(usize, usize)> = Vec::with_capacity(parts.exits.len());
-    let mut epilogue_branches: Vec<usize> = Vec::with_capacity(parts.exits.len());
+    let mut patches: Vec<(usize, usize, WordPatch)> = Vec::new();
+    let mut ool_guest_addrs: Vec<(usize, u8, u64, usize)> = Vec::new();
 
-    for exit in &parts.exits {
-        let patch_pos = body_rel + exit.word_offset() as usize;
-        let stub_pos = tail_base + tail_words.len();
-        exit_patch_targets.push((patch_pos, stub_pos));
+    for (exit_idx, exit) in parts.exits.iter().enumerate() {
+        let off = exit.word_offset() as usize;
+        if off >= body_words.len() {
+            return Err(format!(
+                "aot-jit exit {exit_idx} word_offset {off} out of bounds (len={})",
+                body_words.len()
+            ));
+        }
+        if body_words[off] != AARCH64_RET_WORD {
+            return Err(format!(
+                "aot-jit exit {exit_idx} at word {off} expected ret ({AARCH64_RET_WORD:#010x}), found {:#010x}",
+                body_words[off]
+            ));
+        }
+        patches.push((off, 1, WordPatch::ExitBranch { exit_idx }));
+    }
 
-        match exit.target() {
-            CompiledExitTarget::Guest(rip) => {
-                push_mov_imm64(&mut tail_words, RESULT_REG, rip);
-                tail_words.push(enc::ldr_uoff(
-                    1,
-                    1,
-                    u32::from(STATE_BASE_REG),
-                    OFF_IMAGE_SLIDE / 8,
-                ));
-                tail_words.push(enc::add_shifted(
-                    1,
-                    u32::from(RESULT_REG),
-                    u32::from(RESULT_REG),
-                    1,
-                    0,
-                    0,
-                ));
-                let br_pos = tail_words.len();
-                tail_words.push(enc::nop());
-                epilogue_branches.push(br_pos);
-            }
-            CompiledExitTarget::Register(reg) => {
-                if reg.index() != RESULT_REG {
-                    tail_words.push(mov_x(RESULT_REG, reg.index()));
-                }
-                let br_pos = tail_words.len();
-                tail_words.push(enc::nop());
-                epilogue_branches.push(br_pos);
-            }
-            CompiledExitTarget::None => {
-                return Err("aot-jit: CompiledExitTarget::None unsupported".to_string());
-            }
+    for (ga_idx, slot) in parts.guest_address_slots.iter().enumerate() {
+        let off = slot.word_offset as usize;
+        if off + 4 > body_words.len() {
+            return Err(format!(
+                "aot-jit guest_address_slot {ga_idx} at word {off} out of bounds (len={})",
+                body_words.len()
+            ));
+        }
+        if (slot.guest_address >> 48) == 0 {
+            patches.push((
+                off,
+                4,
+                WordPatch::GuestAddrInline4 {
+                    reg: slot.register,
+                    addr: slot.guest_address,
+                },
+            ));
+        } else {
+            ool_guest_addrs.push((ga_idx, slot.register, slot.guest_address, off + 4));
+            patches.push((off, 4, WordPatch::GuestAddrTramp4 { ga_idx }));
         }
     }
 
-    // Shared epilogue: store NZCV, PF, AF, next_rip (x0), restore sp, ret.
-    let epilogue_pos = tail_words.len();
-    tail_words.push(enc::mrs(1, enc::NZCV_SYSREG));
-    tail_words.push(enc::str_uoff(
-        1,
-        1,
-        u32::from(STATE_BASE_REG),
-        OFF_NZCV / 8,
-    ));
-    tail_words.push(enc::str_uoff(
-        1,
-        u32::from(PF_REG),
-        u32::from(STATE_BASE_REG),
-        OFF_PF / 8,
-    ));
-    tail_words.push(enc::str_uoff(
-        1,
-        u32::from(AF_REG),
-        u32::from(STATE_BASE_REG),
-        OFF_AF / 8,
-    ));
-    tail_words.push(enc::str_uoff(
-        1,
-        u32::from(RESULT_REG),
-        u32::from(STATE_BASE_REG),
-        OFF_NEXT_RIP / 8,
-    ));
-    if spill_bytes > 0 {
-        tail_words.push(enc::add_imm(1, 31, 31, spill_bytes, 0));
-    }
-    tail_words.push(enc::ret(30));
-
-    // Patch branches from exit stubs to shared epilogue.
-    for br_pos in epilogue_branches {
-        let delta = i32::try_from(epilogue_pos as isize - br_pos as isize)
-            .map_err(|_| "epilogue branch out of range".to_string())?;
-        tail_words[br_pos] = enc::b(delta);
+    patches.sort_by_key(|(off, _, _)| *off);
+    for pair in patches.windows(2) {
+        if pair[0].0 + pair[0].1 > pair[1].0 {
+            return Err(format!(
+                "aot-jit overlapping patches at words {}..{} and {}",
+                pair[0].0,
+                pair[0].0 + pair[0].1,
+                pair[1].0
+            ));
+        }
     }
 
-    words.extend_from_slice(&tail_words);
+    let mut asm = String::with_capacity(body_words.len() * 18 + 1024);
+    let mangled = format!("#{sym}");
 
-    // Patch each exit's `ret` in body to branch to its exit stub.
-    for (patch_pos, stub_pos) in exit_patch_targets {
-        let delta = i32::try_from(stub_pos as isize - patch_pos as isize)
-            .map_err(|_| "exit stub branch out of range".to_string())?;
-        words[patch_pos] = enc::b(delta);
-    }
-
-    // Format as ARM64EC assembly.
-    let mut asm = String::with_capacity(words.len() * 16 + 128);
     writeln!(asm, ".p2align 4").unwrap();
-    writeln!(asm, ".globl \"#{sym}\"").unwrap();
-    writeln!(asm, "\"#{sym}\":").unwrap();
-    for w in &words {
-        writeln!(asm, "  .long 0x{w:08x}").unwrap();
+    writeln!(asm, ".globl \"{mangled}\"").unwrap();
+    writeln!(asm, ".seh_proc \"{mangled}\"").unwrap();
+    writeln!(asm, "\"{mangled}\":").unwrap();
+
+    // Prologue: save ARM64EC callee-saved GPRs + Q8..Q15 + allocate spill frame.
+    // Note: spill area sits at [sp, #0 .. #spill_aligned), callee-saved area above it.
+    writeln!(asm, "  stp x19, x20, [sp, #-{CALLEE_SAVE_BYTES}]!").unwrap();
+    writeln!(asm, "  .seh_save_regp_x x19, {CALLEE_SAVE_BYTES}").unwrap();
+    writeln!(asm, "  stp x21, x22, [sp, #16]").unwrap();
+    writeln!(asm, "  .seh_save_regp x21, 16").unwrap();
+    writeln!(asm, "  stp x25, x26, [sp, #32]").unwrap();
+    writeln!(asm, "  .seh_save_regp x25, 32").unwrap();
+    writeln!(asm, "  stp x27, x29, [sp, #48]").unwrap();
+    writeln!(asm, "  .seh_save_regp x27, 48").unwrap();
+    writeln!(asm, "  str x30, [sp, #64]").unwrap();
+    writeln!(asm, "  .seh_save_reg x30, 64").unwrap();
+    writeln!(asm, "  stp q8, q9, [sp, #80]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q8, 80").unwrap();
+    writeln!(asm, "  stp q10, q11, [sp, #112]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q10, 112").unwrap();
+    writeln!(asm, "  stp q12, q13, [sp, #144]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q12, 144").unwrap();
+    writeln!(asm, "  stp q14, q15, [sp, #176]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q14, 176").unwrap();
+    if spill_aligned > 0 {
+        writeln!(asm, "  sub sp, sp, #{spill_aligned}").unwrap();
+        writeln!(asm, "  .seh_stackalloc {spill_aligned}").unwrap();
     }
+    writeln!(asm, "  .seh_endprologue").unwrap();
+
+    // Load fixed state base, image_slide, and incoming guest flags.
+    writeln!(asm, "  mov x{REG_STATE_BASE}, x0").unwrap();
+    writeln!(asm, "  ldr x{REG_IMAGE_SLIDE}, [x{REG_STATE_BASE}, #{OFF_IMAGE_SLIDE}]").unwrap();
+    writeln!(asm, "  ldr x16, [x{REG_STATE_BASE}, #{OFF_NZCV}]").unwrap();
+    writeln!(asm, "  msr nzcv, x16").unwrap();
+    writeln!(asm, "  ldr x{REG_PF}, [x{REG_STATE_BASE}, #{OFF_PF}]").unwrap();
+    writeln!(asm, "  ldr x{REG_AF}, [x{REG_STATE_BASE}, #{OFF_AF}]").unwrap();
+
+    // Emit body words with exact 1-to-1 word-offset preservation.
+    // Mark literal-pool data region (if present) with `__c86_litpool_<sym>` so COFF
+    // disassembly gates (`check_arm64ec_regs.py`) do not mis-disassemble constants as code.
+    let litpool_start = parts
+        .literal_pool_offset
+        .map(|w| w as usize)
+        .filter(|&w| w < body_words.len());
+    let mut patch_cursor = 0usize;
+    let mut i = 0usize;
+    while i < body_words.len() {
+        if litpool_start == Some(i) {
+            writeln!(asm, "__c86_litpool_{sym}:").unwrap();
+        }
+        // Emit return label if any out-of-line 64-bit guest_address stub returns here.
+        for &(ga_idx, _, _, ret_word) in &ool_guest_addrs {
+            if ret_word == i {
+                writeln!(asm, ".L{sym}_ga_ret_{ga_idx}:").unwrap();
+            }
+        }
+        if patch_cursor < patches.len() && patches[patch_cursor].0 == i {
+            let (_, span, ref kind) = patches[patch_cursor];
+            match *kind {
+                WordPatch::ExitBranch { exit_idx } => {
+                    writeln!(asm, "  b .L{sym}_exit_{exit_idx}").unwrap();
+                }
+                WordPatch::GuestAddrInline4 { reg, addr } => {
+                    let h0 = (addr & 0xffff) as u16;
+                    let h1 = ((addr >> 16) & 0xffff) as u16;
+                    let h2 = ((addr >> 32) & 0xffff) as u16;
+                    writeln!(asm, "  movz x{reg}, #{h0:#x}").unwrap();
+                    writeln!(asm, "  movk x{reg}, #{h1:#x}, lsl #16").unwrap();
+                    writeln!(asm, "  movk x{reg}, #{h2:#x}, lsl #32").unwrap();
+                    writeln!(asm, "  add x{reg}, x{reg}, x{REG_IMAGE_SLIDE}").unwrap();
+                }
+                WordPatch::GuestAddrTramp4 { ga_idx } => {
+                    writeln!(asm, "  b .L{sym}_ga_{ga_idx}").unwrap();
+                    writeln!(asm, "  nop").unwrap();
+                    writeln!(asm, "  nop").unwrap();
+                    writeln!(asm, "  nop").unwrap();
+                }
+            }
+            patch_cursor += 1;
+            i += span;
+        } else {
+            writeln!(asm, "  .long {:#010x}", body_words[i]).unwrap();
+            i += 1;
+        }
+    }
+    for &(ga_idx, _, _, ret_word) in &ool_guest_addrs {
+        if ret_word == body_words.len() {
+            writeln!(asm, ".L{sym}_ga_ret_{ga_idx}:").unwrap();
+        }
+    }
+
+    if litpool_start.is_some() {
+        writeln!(asm, "__c86_exits_{sym}:").unwrap();
+    }
+
+    // Out-of-line 64-bit guest address relocation stubs (only for addr >= 2^48).
+    for &(ga_idx, reg, addr, _) in &ool_guest_addrs {
+        writeln!(asm, ".L{sym}_ga_{ga_idx}:").unwrap();
+        emit_load_u64_asm(&mut asm, reg, addr);
+        writeln!(asm, "  add x{reg}, x{reg}, x{REG_IMAGE_SLIDE}").unwrap();
+        writeln!(asm, "  b .L{sym}_ga_ret_{ga_idx}").unwrap();
+    }
+
+    // Exit stubs: write `next_rip`, save `nzcv`/`pf`/`af`, branch to shared epilogue.
+    for (exit_idx, exit) in parts.exits.iter().enumerate() {
+        writeln!(asm, ".L{sym}_exit_{exit_idx}:").unwrap();
+        match exit.target() {
+            CompiledExitTarget::Guest(rip) => {
+                emit_load_u64_asm(&mut asm, 16, rip);
+                writeln!(asm, "  add x16, x16, x{REG_IMAGE_SLIDE}").unwrap();
+            }
+            CompiledExitTarget::Register(reg) => {
+                writeln!(asm, "  mov x16, x{}", reg.index()).unwrap();
+            }
+            CompiledExitTarget::None => {
+                writeln!(asm, "  mov x16, #0").unwrap();
+            }
+        }
+        writeln!(asm, "  str x16, [x{REG_STATE_BASE}, #{OFF_NEXT_RIP}]").unwrap();
+        writeln!(asm, "  b .L{sym}_epilogue").unwrap();
+    }
+
+    // Shared epilogue: flush flags, tear down stack, restore callee-saved regs, ret.
+    writeln!(asm, ".L{sym}_epilogue:").unwrap();
+    writeln!(asm, "  mrs x16, nzcv").unwrap();
+    writeln!(asm, "  str x16, [x{REG_STATE_BASE}, #{OFF_NZCV}]").unwrap();
+    writeln!(asm, "  str x{REG_PF}, [x{REG_STATE_BASE}, #{OFF_PF}]").unwrap();
+    writeln!(asm, "  str x{REG_AF}, [x{REG_STATE_BASE}, #{OFF_AF}]").unwrap();
+    writeln!(asm, "  .seh_startepilogue").unwrap();
+    if spill_aligned > 0 {
+        writeln!(asm, "  add sp, sp, #{spill_aligned}").unwrap();
+        writeln!(asm, "  .seh_stackalloc {spill_aligned}").unwrap();
+    }
+    writeln!(asm, "  ldp q14, q15, [sp, #176]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q14, 176").unwrap();
+    writeln!(asm, "  ldp q12, q13, [sp, #144]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q12, 144").unwrap();
+    writeln!(asm, "  ldp q10, q11, [sp, #112]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q10, 112").unwrap();
+    writeln!(asm, "  ldp q8, q9, [sp, #80]").unwrap();
+    writeln!(asm, "  .seh_save_any_reg_p q8, 80").unwrap();
+    writeln!(asm, "  ldr x30, [sp, #64]").unwrap();
+    writeln!(asm, "  .seh_save_reg x30, 64").unwrap();
+    writeln!(asm, "  ldp x27, x29, [sp, #48]").unwrap();
+    writeln!(asm, "  .seh_save_regp x27, 48").unwrap();
+    writeln!(asm, "  ldp x25, x26, [sp, #32]").unwrap();
+    writeln!(asm, "  .seh_save_regp x25, 32").unwrap();
+    writeln!(asm, "  ldp x21, x22, [sp, #16]").unwrap();
+    writeln!(asm, "  .seh_save_regp x21, 16").unwrap();
+    writeln!(asm, "  ldp x19, x20, [sp], #{CALLEE_SAVE_BYTES}").unwrap();
+    writeln!(asm, "  .seh_save_regp_x x19, {CALLEE_SAVE_BYTES}").unwrap();
+    writeln!(asm, "  .seh_endepilogue").unwrap();
+    writeln!(asm, "  ret").unwrap();
+    writeln!(asm, ".seh_endproc\n").unwrap();
+
     Ok(asm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lift_bytes(base: u64, bytes: &[u8]) -> SuperBlock {
+        crate::lift_x86_snippet(bytes, base, true).expect("lift_x86_snippet")
+    }
+
+    #[test]
+    fn aot_jit_emits_aslr_relocated_lea_and_exit() {
+        // lea rax, [rip + 0x100]; ret
+        let sb = lift_bytes(0x140001000, &[0x48, 0x8d, 0x05, 0x00, 0x01, 0x00, 0x00, 0xc3]);
+        let pool = BufferPool::default();
+        let asm = compile_superblock_aot_jit("test_aslr_lea", &sb, &pool, true)
+            .expect("aot_jit compile");
+        assert!(asm.contains(".globl \"#test_aslr_lea\""));
+        assert!(asm.contains("add x"), "expected ASLR image_slide add in:\n{asm}");
+        assert!(asm.contains(", x26"), "expected x26 image_slide register in:\n{asm}");
+        assert!(asm.contains("str x16, [x19, #160]"), "expected next_rip store in:\n{asm}");
+        assert!(asm.contains(".Ltest_aslr_lea_epilogue:"));
+    }
+
+    #[test]
+    fn aot_jit_handles_direct_call_exit_with_image_slide() {
+        // add rax, rcx; ret
+        let sb = lift_bytes(0x140002000, &[0x48, 0x01, 0xc8, 0xc3]);
+        let pool = BufferPool::default();
+        let asm = compile_superblock_aot_jit("test_add_ret", &sb, &pool, true)
+            .expect("aot_jit compile");
+        assert!(asm.contains(".seh_proc \"#test_add_ret\""));
+        assert!(asm.contains(".seh_endproc"));
+    }
 }

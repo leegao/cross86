@@ -82,6 +82,9 @@ def scan_binary(objdump: str, path: Path, max_report: int) -> tuple[int, list[st
         # Only scan code/trampoline sections (.text, .text$*, .c86tramp, etc.)
         if not (cur_sec.startswith(".text") or "tramp" in cur_sec.lower()):
             continue
+        # Skip inline constant literal pools emitted by aot-jit inside .text
+        if cur_sym.startswith("__c86_litpool_"):
+            continue
         m_insn = INSN_LINE_RE.match(line)
         if not m_insn:
             continue

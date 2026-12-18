@@ -734,9 +734,10 @@ CheckCall:
 cross86_check_call_end:
   ret
 
-// M3.2 JIT -> AOT bridge thunk.
+// M3.2 / Phase 3.4 JIT -> AOT bridge thunk.
 // ARM64EC-strict: uses ZERO disallowed registers (no x13, x14, x23, x24, x28).
-// Signature: void __cross86_jit_to_aot_thunk(uint64_t aot_fn /*x0*/, void* state /*x1*/)
+// Signature: void __cross86_jit_to_aot_thunk(
+//     uint64_t aot_fn /*x0*/, void* state /*x1*/, uint64_t* thunk_sp_out /*x2*/)
 .p2align 4
 native_func __cross86_jit_to_aot_thunk
   stp x19, x20, [sp, #-208]!
@@ -748,9 +749,13 @@ native_func __cross86_jit_to_aot_thunk
   stp q10, q11, [sp, #112]
   stp q12, q13, [sp, #144]
   stp q14, q15, [sp, #176]
+  mov x17, sp
+  str x17, [x2]
   mov x16, x0
   mov x0,  x1
   blr x16
+.global __cross86_jit_to_aot_thunk_epilogue
+__cross86_jit_to_aot_thunk_epilogue:
   ldp q14, q15, [sp, #176]
   ldp q12, q13, [sp, #144]
   ldp q10, q11, [sp, #112]
@@ -762,10 +767,11 @@ native_func __cross86_jit_to_aot_thunk
   ldp x19, x20, [sp], #208
   ret
 
-// Phase 3.3 Shared Signature-Shape JIT -> AOT bridge thunk.
+// Phase 3.3 / 3.4 Shared Signature-Shape JIT -> AOT bridge thunk.
 // ARM64EC-strict: uses ZERO disallowed registers (no x13, x14, x23, x24, x28).
 // Signature: void __cross86_jit_to_aot_shape_thunk(
-//     uint64_t shape_trampoline /*x0*/, void* state /*x1*/, uint64_t body_fn /*x2*/)
+//     uint64_t shape_trampoline /*x0*/, void* state /*x1*/,
+//     uint64_t body_fn /*x2*/, uint64_t* thunk_sp_out /*x3*/)
 .p2align 4
 native_func __cross86_jit_to_aot_shape_thunk
   stp x19, x20, [sp, #-208]!
@@ -777,17 +783,49 @@ native_func __cross86_jit_to_aot_shape_thunk
   stp q10, q11, [sp, #112]
   stp q12, q13, [sp, #144]
   stp q14, q15, [sp, #176]
+  mov x17, sp
+  str x17, [x3]
   mov x16, x0
   mov x0,  x1
   mov x1,  x2
   blr x16
-  ldp q14, q15, [sp, #176]
-  ldp q12, q13, [sp, #144]
-  ldp q10, q11, [sp, #112]
-  ldp q8,  q9,  [sp, #80]
-  ldr x30,      [sp, #64]
-  ldp x27, x29, [sp, #48]
-  ldp x25, x26, [sp, #32]
-  ldp x21, x22, [sp, #16]
-  ldp x19, x20, [sp], #208
-  ret
+  b __cross86_jit_to_aot_thunk_epilogue
+
+// Phase 3.4 Cold Deoptimization Trampoline.
+// Entered via tail-call `br x16` from `.aot.dll`'s `__c86_deopt_exit(x0 = target_rip)`.
+// Preserves `x30` (return PC in faulting AOT frame), original `sp`, and all ARM64EC-safe
+// GPRs (`x0..x12, x15..x22, x25..x27, x29, x30`) and `q0..q15` into `DeoptHostRegs` on stack,
+// invokes `#cross86_deopt_unwind_and_reconstruct(target_rip, &regs) -> thunk_sp`,
+// restores `sp = thunk_sp`, and branches directly to `__cross86_jit_to_aot_thunk_epilogue`.
+.p2align 4
+native_func __cross86_deopt_trampoline
+  mov x16, sp
+  sub sp, sp, #528
+  stp x0,  x1,  [sp, #0]
+  stp x2,  x3,  [sp, #16]
+  stp x4,  x5,  [sp, #32]
+  stp x6,  x7,  [sp, #48]
+  stp x8,  x9,  [sp, #64]
+  stp x10, x11, [sp, #80]
+  stp x12, xzr, [sp, #96]
+  stp xzr, x15, [sp, #112]
+  stp x16, x17, [sp, #128]
+  stp x18, x19, [sp, #144]
+  stp x20, x21, [sp, #160]
+  stp x22, xzr, [sp, #176]
+  stp xzr, x25, [sp, #192]
+  stp x26, x27, [sp, #208]
+  stp xzr, x29, [sp, #224]
+  stp x30, x16, [sp, #240]
+  stp q0,  q1,  [sp, #256]
+  stp q2,  q3,  [sp, #288]
+  stp q4,  q5,  [sp, #320]
+  stp q6,  q7,  [sp, #352]
+  stp q8,  q9,  [sp, #384]
+  stp q10, q11, [sp, #416]
+  stp q12, q13, [sp, #448]
+  stp q14, q15, [sp, #480]
+  mov x1, sp
+  bl "#cross86_deopt_unwind_and_reconstruct"
+  mov sp, x0
+  b __cross86_jit_to_aot_thunk_epilogue

@@ -226,7 +226,15 @@ pub(crate) fn lower_terminator(
                             }
                         }
                         if ctx.spec.has_normal_return && reason == aarch64_ir::ExitReason::Return {
-                            writeln!(ctx.ir, "  br label %ret_normal").unwrap();
+                            if ctx.opts.v2_deopt && !ctx.spec.rai_safe {
+                                let popped = ctx.next_tmp();
+                                let ok = ctx.next_tmp();
+                                writeln!(ctx.ir, "  {popped} = load i64, ptr %next_rip, align 8").unwrap();
+                                writeln!(ctx.ir, "  {ok} = icmp eq i64 {popped}, %entry_ret_rip").unwrap();
+                                writeln!(ctx.ir, "  br i1 {ok}, label %ret_normal, label %epilogue, !prof !0").unwrap();
+                            } else {
+                                writeln!(ctx.ir, "  br label %ret_normal").unwrap();
+                            }
                         } else {
                             writeln!(ctx.ir, "  br label %epilogue").unwrap();
                         }
@@ -263,6 +271,195 @@ pub(crate) fn lower_terminator(
                                         }
                                     }
                                 }
+                                if ctx.opts.v2_deopt {
+                                    let callee_ret_ty = crate::abi::fast_abi_ret_type_ex(callee_spec, true);
+                                    let mut c_args: Vec<String> = Vec::new();
+                                    if callee_spec.needs_ctx_ptr {
+                                        c_args.push("ptr %state".to_string());
+                                    }
+                                    for &g in &callee_spec.param_gprs {
+                                        let v = ctx.next_tmp();
+                                        if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 || !ctx.spec.needs_ctx_ptr {
+                                            writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                                        } else {
+                                            let p = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                            writeln!(ctx.ir, "  {v} = load i64, ptr {p}, align 8").unwrap();
+                                        }
+                                        c_args.push(format!("i64 {v}"));
+                                    }
+                                    for &r in &callee_spec.param_xmms {
+                                        let v = ctx.next_tmp();
+                                        if ((ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize])
+                                            || !ctx.spec.needs_ctx_ptr
+                                        {
+                                            writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                                        } else {
+                                            let slot_idx = 12 + (r as usize);
+                                            let p = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                            writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr {p}, align 16").unwrap();
+                                        }
+                                        c_args.push(format!("<2 x i64> {v}"));
+                                    }
+                                    if callee_spec.reads_flags_live_in {
+                                        let fnz = ctx.next_tmp();
+                                        let fpf = ctx.next_tmp();
+                                        let faf = ctx.next_tmp();
+                                        writeln!(ctx.ir, "  {fnz} = load i64, ptr %nzcv, align 8").unwrap();
+                                        writeln!(ctx.ir, "  {fpf} = load i64, ptr %pf, align 8").unwrap();
+                                        writeln!(ctx.ir, "  {faf} = load i64, ptr %af, align 8").unwrap();
+                                        c_args.push(format!("i64 {fnz}"));
+                                        c_args.push(format!("i64 {fpf}"));
+                                        c_args.push(format!("i64 {faf}"));
+                                    }
+                                    // Phase 3.4: Build caller's sparse "deopt" bundle for multi-frame unwind.
+                                    let mut deopt_bundle = crate::deopt::SparseDeoptBundle::default();
+                                    for g in 0u8..16 {
+                                        if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 || ctx.spec.param_gprs.contains(&g) {
+                                            let v = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                                            deopt_bundle.gpr_ssa_vals.insert(g, v);
+                                        }
+                                    }
+                                    for r in 0u8..16 {
+                                        if ((ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 || ctx.spec.param_xmms.contains(&r))
+                                            && ctx.touched_xmm[r as usize]
+                                        {
+                                            let v = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                                            deopt_bundle.xmm_ssa_vals.insert(r, v);
+                                        }
+                                    }
+                                    let dmask = deopt_bundle.layout_mask().expect("valid caller deopt mask");
+                                    let mut dops: Vec<String> = Vec::with_capacity(deopt_bundle.operand_count());
+                                    dops.push(format!("i64 {dmask}"));
+                                    for val in deopt_bundle.gpr_ssa_vals.values() {
+                                        dops.push(format!("i64 {val}"));
+                                    }
+                                    for val in deopt_bundle.xmm_ssa_vals.values() {
+                                        dops.push(format!("<2 x i64> {val}"));
+                                    }
+                                    let callee_ir_sym = crate::abi::fast_ir_symbol_ex(
+                                        callee_sym,
+                                        ctx.opts.external_fast_abi,
+                                        callee_spec,
+                                        true,
+                                    );
+                                    let total_rets = callee_spec.ret_gprs.len() + callee_spec.ret_xmms.len();
+                                    let cres = if total_rets == 0 {
+                                        writeln!(
+                                            ctx.ir,
+                                            "  call fastcc void @\"{callee_ir_sym}\"({}) [ \"deopt\"({}) ]",
+                                            c_args.join(", "),
+                                            dops.join(", ")
+                                        )
+                                        .unwrap();
+                                        String::new()
+                                    } else {
+                                        let rtmp = ctx.next_tmp();
+                                        writeln!(
+                                            ctx.ir,
+                                            "  {rtmp} = call fastcc {callee_ret_ty} @\"{callee_ir_sym}\"({}) [ \"deopt\"({}) ]",
+                                            c_args.join(", "),
+                                            dops.join(", ")
+                                        )
+                                        .unwrap();
+                                        rtmp
+                                    };
+                                    if !callee_spec.has_normal_return {
+                                        writeln!(ctx.ir, "  unreachable").unwrap();
+                                    } else {
+                                        // Copy returned registers into local allocas (0 cmp, 0 l_slow/l_ee/l_mis!)
+                                        if total_rets == 1 {
+                                            if let Some(&g) = callee_spec.ret_gprs.first() {
+                                                if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 || !ctx.spec.needs_ctx_ptr {
+                                                    writeln!(ctx.ir, "  store i64 {cres}, ptr %gpr_{g}, align 8").unwrap();
+                                                } else {
+                                                    let p = ctx.next_tmp();
+                                                    writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                                    writeln!(ctx.ir, "  store i64 {cres}, ptr {p}, align 8").unwrap();
+                                                }
+                                            } else if let Some(&r) = callee_spec.ret_xmms.first() {
+                                                if ((ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize])
+                                                    || !ctx.spec.needs_ctx_ptr
+                                                {
+                                                    writeln!(ctx.ir, "  store <2 x i64> {cres}, ptr %xmm_{r}, align 16").unwrap();
+                                                } else {
+                                                    let slot_idx = 12 + (r as usize);
+                                                    let p = ctx.next_tmp();
+                                                    writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                                    writeln!(ctx.ir, "  store <2 x i64> {cres}, ptr {p}, align 16").unwrap();
+                                                }
+                                            }
+                                        } else if total_rets >= 2 {
+                                            let mut fidx = 0usize;
+                                            for &g in &callee_spec.ret_gprs {
+                                                let rv = ctx.next_tmp();
+                                                writeln!(ctx.ir, "  {rv} = extractvalue {callee_ret_ty} {cres}, {fidx}").unwrap();
+                                                if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 || !ctx.spec.needs_ctx_ptr {
+                                                    writeln!(ctx.ir, "  store i64 {rv}, ptr %gpr_{g}, align 8").unwrap();
+                                                } else {
+                                                    let p = ctx.next_tmp();
+                                                    writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                                    writeln!(ctx.ir, "  store i64 {rv}, ptr {p}, align 8").unwrap();
+                                                }
+                                                fidx += 1;
+                                            }
+                                            for &r in &callee_spec.ret_xmms {
+                                                let rv = ctx.next_tmp();
+                                                writeln!(ctx.ir, "  {rv} = extractvalue {callee_ret_ty} {cres}, {fidx}").unwrap();
+                                                if ((ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize])
+                                                    || !ctx.spec.needs_ctx_ptr
+                                                {
+                                                    writeln!(ctx.ir, "  store <2 x i64> {rv}, ptr %xmm_{r}, align 16").unwrap();
+                                                } else {
+                                                    let slot_idx = 12 + (r as usize);
+                                                    let p = ctx.next_tmp();
+                                                    writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                                    writeln!(ctx.ir, "  store <2 x i64> {rv}, ptr {p}, align 16").unwrap();
+                                                }
+                                                fidx += 1;
+                                            }
+                                        }
+                                        if ctx.spec.needs_ctx_ptr {
+                                            let reload_g = callee_spec.ctx_ret_gprs & ctx.spec.local_ssa_gprs;
+                                            for g in 0u8..16 {
+                                                if (reload_g & (1u16 << g)) != 0 {
+                                                    let p = ctx.next_tmp();
+                                                    let v = ctx.next_tmp();
+                                                    writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                                    writeln!(ctx.ir, "  {v} = load i64, ptr {p}, align 8").unwrap();
+                                                    writeln!(ctx.ir, "  store i64 {v}, ptr %gpr_{g}, align 8").unwrap();
+                                                }
+                                            }
+                                            let reload_x = callee_spec.ctx_ret_xmms & ctx.spec.local_ssa_xmms;
+                                            for r in 0u8..16 {
+                                                if (reload_x & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize] {
+                                                    let slot_idx = 12 + (r as usize);
+                                                    let p = ctx.next_tmp();
+                                                    let v = ctx.next_tmp();
+                                                    writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                                    writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr {p}, align 16").unwrap();
+                                                    writeln!(ctx.ir, "  store <2 x i64> {v}, ptr %xmm_{r}, align 16").unwrap();
+                                                }
+                                            }
+                                        }
+                                        if callee_spec.clobbers_flags_on_ret && !callee_spec.reads_flags_live_in {
+                                            writeln!(ctx.ir, "  store i64 0, ptr %nzcv, align 8").unwrap();
+                                            writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
+                                            writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
+                                        }
+                                        let static_ret_ip = crate::resolve_const_guest_ip(ctx.sb, return_address, 0);
+                                        if let Some(ret_bb) = static_ret_ip.and_then(|rip| ctx.ip_to_bb_idx.get(&rip).copied()) {
+                                            writeln!(ctx.ir, "  br label %bb{ret_bb}").unwrap();
+                                        } else {
+                                            let exp_rip = ctx.load_val(return_address);
+                                            writeln!(ctx.ir, "  store i64 {exp_rip}, ptr %next_rip, align 8").unwrap();
+                                            writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                                        }
+                                    }
+                                } else {
                                 let callee_ret_ty = crate::abi::fast_abi_ret_type(callee_spec);
                                 let mut c_args: Vec<String> = Vec::new();
                                 if callee_spec.needs_ctx_ptr {
@@ -550,6 +747,7 @@ pub(crate) fn lower_terminator(
                                         writeln!(ctx.ir, "  br label %epilogue").unwrap();
                                     }
                                 }
+                                } // !v2_deopt
                             } else if let Some(&idx) = ctx.ip_to_bb_idx.get(&ip) {
                                 writeln!(ctx.ir, "  br label %bb{idx}").unwrap();
                             } else {
@@ -725,7 +923,13 @@ pub(crate) fn lower_terminator(
                                     writeln!(ctx.ir, "  br label %epilogue").unwrap();
                                 }
                             } else if ctx.spec.has_normal_return {
-                                writeln!(ctx.ir, "  br label %ret_normal").unwrap();
+                                if ctx.opts.v2_deopt && !ctx.spec.rai_safe {
+                                    let ok = ctx.next_tmp();
+                                    writeln!(ctx.ir, "  {ok} = icmp eq i64 {tgt}, %entry_ret_rip").unwrap();
+                                    writeln!(ctx.ir, "  br i1 {ok}, label %ret_normal, label %epilogue, !prof !0").unwrap();
+                                } else {
+                                    writeln!(ctx.ir, "  br label %ret_normal").unwrap();
+                                }
                             } else {
                                 writeln!(ctx.ir, "  br label %epilogue").unwrap();
                             }

@@ -9,8 +9,9 @@ use std::time::Instant;
 use aot_cfg::PeImage;
 use aot_llvm::{
     EmitLinkage, SuperBlockMetadata, TranslateOptions, aot_jit, emit_llvm_declarations,
-    extract_post_call_continuations, fast_abi_param_types, fast_abi_ret_type,
-    is_cross_shard_fast_eligible, toolchain, translate_superblock_with_meta,
+    emit_llvm_declarations_ex, extract_post_call_continuations, fast_abi_param_types,
+    fast_abi_ret_type_ex, is_cross_shard_fast_eligible_ex, toolchain,
+    translate_superblock_with_meta,
 };
 
 /// Entry flags in `.c86meta`:
@@ -66,6 +67,8 @@ struct MetaEntry {
     guest_size: u32,
     flags: u32,
     sym: Option<String>,
+    shape_id: u8,
+    param_ret_desc: u16,
 }
 
 fn parse_hex_rva(raw: &str) -> Result<u32, String> {
@@ -195,6 +198,7 @@ fn run() -> Result<(), String> {
     let mut enable_rcpc2 = false;
     let mut v2_rai_bare_ret = false;
     let mut v2_c86meta = false;
+    let mut v2_deopt = false;
     let mut use_aot_jit = false;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
@@ -233,6 +237,8 @@ fn run() -> Result<(), String> {
             v2_rai_bare_ret = true;
         } else if a == "--v2-c86meta" {
             v2_c86meta = true;
+        } else if a == "--v2-deopt" {
+            v2_deopt = true;
         } else if a == "--aot-jit" || a == "--backend=aot-jit" {
             use_aot_jit = true;
         } else if a == "--backend=llvm" {
@@ -378,6 +384,8 @@ fn run() -> Result<(), String> {
                             stress_deopt_rate,
                             stress_deopt_rva,
                             v2_rai_bare_ret: false,
+                            v2_deopt,
+                            omit_outer_thunk: false,
                         },
                         &single_spec,
                         None,
@@ -415,7 +423,7 @@ fn run() -> Result<(), String> {
         pe.image_base,
         Some(&verified_pdata),
     );
-    if v2_rai_bare_ret {
+    if v2_rai_bare_ret || v2_deopt {
         aot_cfg::propagate_rai_bare_ret(&pe, &sb_refs, &mut fast_specs);
         let rai_cnt = fast_specs.values().filter(|s| s.rai_safe).count();
         let bare_cnt = fast_specs.values().filter(|s| s.bare_ret_safe).count();
@@ -423,6 +431,40 @@ fn run() -> Result<(), String> {
             "Phase 3.5 v2_rai_bare_ret: {rai_cnt}/{} rai_safe, {bare_cnt}/{} bare_ret_safe",
             fast_specs.len(),
             fast_specs.len()
+        );
+    }
+    let mut fn_shape_ids: BTreeMap<u64, (u8, u16)> = BTreeMap::new();
+    if v2_deopt && v2_c86meta {
+        let mut shape_direct_cnt = 0usize;
+        let mut shape_generic_cnt = 0usize;
+        for (&va, spec) in fast_specs.iter_mut() {
+            let has_cont = if enable_continuations && spec.needs_ctx_ptr {
+                lifted_sbs.get(&va).is_some_and(|sb| !extract_post_call_continuations(sb, None).is_empty())
+            } else {
+                false
+            };
+            let shape = aot_cfg::abi_shape::classify_abi_shape(spec);
+            if spec.has_normal_return
+                && !spec.reads_flags_live_in
+                && !has_cont
+                && shape.shape_id < aot_cfg::abi_shape::SHAPE_ID_GENERIC
+            {
+                spec.needs_ctx_ptr = true;
+                spec.param_gprs = (0u8..16).filter(|&r| (shape.param_gprs & (1u16 << r)) != 0).collect();
+                spec.param_xmms = (0u8..16).filter(|&r| (shape.param_xmms & (1u16 << r)) != 0).collect();
+                spec.ret_gprs = (0u8..16).filter(|&r| (shape.ret_gprs & (1u16 << r)) != 0).collect();
+                spec.ret_xmms = (0u8..16).filter(|&r| (shape.ret_xmms & (1u16 << r)) != 0).collect();
+                spec.local_ssa_gprs |= shape.param_gprs | shape.ret_gprs;
+                spec.local_ssa_xmms |= shape.param_xmms | shape.ret_xmms;
+                fn_shape_ids.insert(va, (shape.shape_id, shape.param_ret_desc));
+                shape_direct_cnt += 1;
+            } else {
+                fn_shape_ids.insert(va, (aot_cfg::abi_shape::SHAPE_ID_GENERIC, 0));
+                shape_generic_cnt += 1;
+            }
+        }
+        eprintln!(
+            "Phase 3.3 Shapes 0..30 activation: {shape_direct_cnt} direct-shape bodies (0 outer thunks), {shape_generic_cnt} Shape-31 generic"
         );
     }
     let fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = fast_specs
@@ -469,6 +511,8 @@ fn run() -> Result<(), String> {
         stress_deopt_rva,
         v2_rai_bare_ret,
         v2_c86meta,
+        v2_deopt,
+        fn_shape_ids: &fn_shape_ids,
         use_aot_jit,
         enable_rcpc2,
         arm64ec_clang: &arm64ec_clang,
@@ -609,7 +653,7 @@ fn run() -> Result<(), String> {
         let mut meta_ir = String::new();
         writeln!(meta_ir, "; cross86-aot ARM64EC metadata module for {input_pe}").unwrap();
         writeln!(meta_ir, "target triple = \"{target_triple}\"\n").unwrap();
-        emit_meta_sections(&mut meta_ir, &pe, &entries, true, enable_rcpc2, v2_c86meta);
+        emit_meta_sections(&mut meta_ir, &pe, &entries, true, enable_rcpc2, v2_c86meta, v2_deopt);
         let compile_out = aot_llvm_sys::compile_ir_ex(
             &meta_ir,
             target_triple,
@@ -748,8 +792,18 @@ fn emit_meta_sections(
     emit_decls: bool,
     enable_rcpc2: bool,
     v2_c86meta: bool,
+    v2_deopt: bool,
 ) {
-    if emit_decls {
+    if v2_deopt {
+        // Unknown #63: Cross-DLL deopt handler pointer (patched by aot_loader at DLL load time)
+        // + 3-instruction unmangled naked tail-call stub (avoids Unknown #61 '#' crash, preserves x30/sp).
+        writeln!(ir, "@c86_deopt_handler_ptr = dso_local dllexport global ptr null, align 8\n").unwrap();
+        writeln!(ir, "define dso_local void @__c86_deopt_exit(i64 %target_rip) naked noinline cold noreturn uwtable {{").unwrap();
+        writeln!(ir, "  call void asm sideeffect \"adrp x16, c86_deopt_handler_ptr\\0Aldr x16, [x16, :lo12:c86_deopt_handler_ptr]\\0Abr x16\", \"\"()").unwrap();
+        writeln!(ir, "  unreachable").unwrap();
+        writeln!(ir, "}}\n").unwrap();
+    }
+    if emit_decls && !v2_c86meta {
         for e in entries {
             if let Some(sym) = &e.sym {
                 writeln!(ir, "declare void @\"#{sym}\"(ptr)").unwrap();
@@ -772,7 +826,14 @@ fn emit_meta_sections(
         });
     if v2_c86meta {
         let mut used_shapes = BTreeSet::new();
-        used_shapes.insert(aot_cfg::abi_shape::SHAPE_ID_GENERIC);
+        for e in entries {
+            if e.sym.is_some() {
+                used_shapes.insert(e.shape_id);
+            }
+        }
+        if used_shapes.is_empty() {
+            used_shapes.insert(aot_cfg::abi_shape::SHAPE_ID_GENERIC);
+        }
         let tramp_ir = aot_llvm::trampolines::emit_shared_shape_trampolines_ir(&used_shapes);
         ir.push_str(&tramp_ir);
         let v2_entries: Vec<(u32, Option<&str>, u8, u8, u16)> = entries
@@ -781,9 +842,9 @@ fn emit_meta_sections(
                 (
                     e.guest_rva,
                     e.sym.as_deref(),
-                    aot_cfg::abi_shape::SHAPE_ID_GENERIC,
+                    e.shape_id,
                     (e.flags & 0xff) as u8,
-                    0u16,
+                    e.param_ret_desc,
                 )
             })
             .collect();
@@ -843,19 +904,22 @@ fn emit_meta_sections(
     )
     .unwrap();
 
-    if v2_c86meta {
-        writeln!(
-            ir,
-            "@llvm.used = appending global [1 x ptr] [ptr @c86_deps_table], section \"llvm.metadata\"\n"
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            ir,
-            "@llvm.used = appending global [2 x ptr] [ptr @c86_meta_table, ptr @c86_deps_table], section \"llvm.metadata\"\n"
-        )
-        .unwrap();
+    let mut used_ptrs: Vec<&str> = Vec::new();
+    if !v2_c86meta {
+        used_ptrs.push("ptr @c86_meta_table");
     }
+    used_ptrs.push("ptr @c86_deps_table");
+    if v2_deopt {
+        used_ptrs.push("ptr @c86_deopt_handler_ptr");
+        used_ptrs.push("ptr @__c86_deopt_exit");
+    }
+    writeln!(
+        ir,
+        "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"\n",
+        used_ptrs.len(),
+        used_ptrs.join(", ")
+    )
+    .unwrap();
 }
 
 struct ShardCompileContext<'a> {
@@ -880,6 +944,8 @@ struct ShardCompileContext<'a> {
     stress_deopt_rva: Option<u32>,
     v2_rai_bare_ret: bool,
     v2_c86meta: bool,
+    v2_deopt: bool,
+    fn_shape_ids: &'a BTreeMap<u64, (u8, u16)>,
     use_aot_jit: bool,
     enable_rcpc2: bool,
     arm64ec_clang: &'a Path,
@@ -935,7 +1001,7 @@ fn compile_shard(
         ctx.fast_callees
             .iter()
             .filter(|(va, (_, spec))| {
-                shard_vas.contains(va) || is_cross_shard_fast_eligible(spec)
+                shard_vas.contains(va) || is_cross_shard_fast_eligible_ex(spec, ctx.v2_deopt)
             })
             .map(|(&va, v)| (va, v.clone()))
             .collect()
@@ -969,11 +1035,16 @@ fn compile_shard(
                 guest_size,
                 flags,
                 sym: None,
+                shape_id: aot_cfg::abi_shape::SHAPE_ID_GENERIC,
+                param_ret_desc: 0,
             });
             continue;
         }
 
         let mut emitted_body = false;
+        let mut emitted_shape_id = aot_cfg::abi_shape::SHAPE_ID_GENERIC;
+        let mut emitted_shape_desc: u16 = 0;
+        let mut emitted_entry_sym: Option<String> = None;
         let guest_va = ctx.pe.image_base + root_rva as u64;
         let lifted_owned;
         let meta_owned;
@@ -1043,6 +1114,17 @@ fn compile_shard(
                         } else {
                             None
                         };
+                        let (fn_shape_id, fn_shape_desc) = if ctx.v2_deopt && ctx.v2_c86meta {
+                            ctx.fn_shape_ids
+                                .get(&guest_va)
+                                .copied()
+                                .unwrap_or((aot_cfg::abi_shape::SHAPE_ID_GENERIC, 0))
+                        } else {
+                            (aot_cfg::abi_shape::SHAPE_ID_GENERIC, 0)
+                        };
+                        let use_direct_shape = ctx.v2_deopt
+                            && ctx.v2_c86meta
+                            && fn_shape_id < aot_cfg::abi_shape::SHAPE_ID_GENERIC;
                         match translate_superblock_with_meta(
                             &sym,
                             sb,
@@ -1051,12 +1133,14 @@ fn compile_shard(
                                 linkage: ctx.linkage,
                                 omit_declarations: true,
                                 noinline_thunk_call: false,
-                                enable_continuations: ctx.enable_continuations,
+                                enable_continuations: ctx.enable_continuations && !use_direct_shape,
                                 cold_thunks: ctx.cold_thunks,
-                                external_fast_abi: ctx.sharded,
+                                external_fast_abi: ctx.sharded || (ctx.v2_deopt && ctx.v2_c86meta),
                                 stress_deopt_rate: ctx.stress_deopt_rate,
                                 stress_deopt_rva: ctx.stress_deopt_rva,
                                 v2_rai_bare_ret: ctx.v2_rai_bare_ret,
+                                v2_deopt: ctx.v2_deopt,
+                                omit_outer_thunk: use_direct_shape,
                             },
                             self_fast,
                             fast_callees_opt,
@@ -1070,6 +1154,19 @@ fn compile_shard(
                                 flags |= AOT_FLAG_NATIVE_BODY;
                                 native_count += 1;
                                 emitted_body = true;
+                                emitted_shape_id = fn_shape_id;
+                                emitted_shape_desc = fn_shape_desc;
+                                emitted_entry_sym = Some(if use_direct_shape {
+                                    format!("{sym}_fast")
+                                } else {
+                                    sym.clone()
+                                });
+                                if ctx.v2_deopt {
+                                    flags |= aot_cfg::abi_shape::C86_META_FLAG_HAS_DEOPT as u32;
+                                    if self_fast.rai_safe {
+                                        flags |= aot_cfg::abi_shape::C86_META_FLAG_RAI_SAFE as u32;
+                                    }
+                                }
                                 shard_defined_syms.insert(sym.clone());
                                 if ctx.enable_continuations && self_fast.needs_ctx_ptr {
                                     for (cont_va, _) in
@@ -1122,7 +1219,9 @@ fn compile_shard(
             guest_rva: root_rva,
             guest_size,
             flags,
-            sym: if emitted_body { Some(sym) } else { None },
+            sym: if emitted_body { emitted_entry_sym.or(Some(sym)) } else { None },
+            shape_id: emitted_shape_id,
+            param_ret_desc: emitted_shape_desc,
         });
         for (cont_rva, cont_size, cont_sym) in fn_continuations {
             continuation_count += 1;
@@ -1131,6 +1230,8 @@ fn compile_shard(
                 guest_size: cont_size,
                 flags: flags | AOT_FLAG_CONTINUATION,
                 sym: Some(cont_sym),
+                shape_id: aot_cfg::abi_shape::SHAPE_ID_GENERIC,
+                param_ret_desc: 0,
             });
         }
     }
@@ -1190,7 +1291,7 @@ fn compile_shard(
                                     "invariant violation: cross-shard callee '{base_sym}_fast' missing from sym_to_fast_spec"
                                 )
                             })?;
-                            let rty = fast_abi_ret_type(cspec);
+                            let rty = fast_abi_ret_type_ex(cspec, ctx.v2_deopt);
                             let ptys = fast_abi_param_types(cspec);
                             writeln!(
                                 ext_decls,
@@ -1229,8 +1330,8 @@ fn compile_shard(
         }
     } else {
         dedup_and_sort_meta_entries(&mut entries);
-        emit_meta_sections(&mut ir, ctx.pe, &entries, false, ctx.enable_rcpc2, ctx.v2_c86meta);
-        emit_llvm_declarations(&mut ir);
+        emit_meta_sections(&mut ir, ctx.pe, &entries, false, ctx.enable_rcpc2, ctx.v2_c86meta, ctx.v2_deopt);
+        emit_llvm_declarations_ex(&mut ir, !ctx.v2_deopt);
         eprintln!(
             "Generated LLVM IR: {} bytes ({} native bodies, {} continuations, {} fallback stubs, {} bisect_excluded, {} meta entries, {} direct fastcc calls, rcpc2={})",
             ir.len(),

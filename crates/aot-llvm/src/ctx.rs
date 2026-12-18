@@ -62,6 +62,9 @@ pub(crate) struct LlvmEmitCtx<'a> {
     pub val_slots: BTreeMap<u32, (String, bool)>,
     pub ip_to_bb_idx: BTreeMap<u64, usize>,
     pub last_flags: Option<LastNzcvFlags>,
+    pub cond_write_gprs: u16,
+    pub cond_write_xmms: u16,
+    pub entry_rva: u32,
     tmp_id: Cell<usize>,
 }
 
@@ -108,7 +111,33 @@ impl<'a> LlvmEmitCtx<'a> {
             }
         }
 
-        let ret_ty = crate::abi::fast_abi_ret_type(spec);
+        let ret_ty = crate::abi::fast_abi_ret_type_ex(spec, opts.v2_deopt);
+        let mut param_g_mask = 0u16;
+        for &g in &spec.param_gprs {
+            if g < 16 { param_g_mask |= 1u16 << g; }
+        }
+        let mut param_x_mask = 0u16;
+        for &r in &spec.param_xmms {
+            if r < 16 { param_x_mask |= 1u16 << r; }
+        }
+        let ctx_load_g = if spec.needs_ctx_ptr { spec.ctx_param_gprs & spec.local_ssa_gprs } else { 0 };
+        let ctx_load_x = if spec.needs_ctx_ptr { spec.ctx_param_xmms & spec.local_ssa_xmms } else { 0 };
+        let cond_write_gprs = if opts.v2_deopt {
+            (spec.local_ssa_gprs & spec.write_gprs) & !(param_g_mask | ctx_load_g | spec.static_dirty_gprs)
+        } else {
+            0
+        };
+        let cond_write_xmms = if opts.v2_deopt {
+            (spec.local_ssa_xmms & spec.write_xmms) & !(param_x_mask | ctx_load_x | spec.static_dirty_xmms)
+        } else {
+            0
+        };
+        let entry_guest_ip = sb.blocks().next()
+            .and_then(|(_, b)| b.entry_source())
+            .and_then(|s| sb.source(s))
+            .map(|i| i.ip())
+            .unwrap_or(0);
+        let entry_rva = entry_guest_ip.wrapping_sub(meta.image_base) as u32;
         Self {
             ir: String::new(),
             sb,
@@ -120,6 +149,9 @@ impl<'a> LlvmEmitCtx<'a> {
             val_slots: BTreeMap::new(),
             ip_to_bb_idx,
             last_flags: None,
+            cond_write_gprs,
+            cond_write_xmms,
+            entry_rva,
             tmp_id: Cell::new(0),
         }
     }

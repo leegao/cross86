@@ -16,7 +16,7 @@ use aarch64_ir::{GuestMode, MemoryOrder, SuperBlock};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction};
 use x86_lifter::{BlockEntry, DecodedBlock, LiftOptions, SoftwareInterruptAbi, lift};
 
-pub use abi::{emit_iat_call10_thunk_ir, fast_abi_param_types, fast_abi_ret_type, fast_ir_symbol, is_cross_shard_fast_eligible};
+pub use abi::{emit_iat_call10_thunk_ir, fast_abi_param_types, fast_abi_ret_type, fast_abi_ret_type_ex, fast_ir_symbol, fast_ir_symbol_ex, is_cross_shard_fast_eligible, is_cross_shard_fast_eligible_ex};
 
 /// Extra CFG metadata extracted by `aot-cfg` alongside a lifted `SuperBlock`.
 #[derive(Clone, Debug, Default)]
@@ -93,6 +93,12 @@ pub struct TranslateOptions {
     /// Phase 3.5: Emit bare native `bl`/`ret` for `bare_ret_safe` callees (eliding `cmp got_rip, exp_rip`,
     /// `l_mis`, and `l_ee` on transitively RAI-Safe normal-returning callees).
     pub v2_rai_bare_ret: bool,
+    /// Phase 3.4: Enable zero-cost sparse `"deopt"` bundle lowering (`@__c86_deopt_exit`),
+    /// removing `(ret_rip, written_mask)` from `_fast` return tuples and retiring `%dirty_mask`.
+    pub v2_deopt: bool,
+    /// Phase 3.3: Skip emitting the per-function `#c86_aot_fn_<rva>` outer thunk when the function
+    /// is dispatched directly via a shared signature-shape trampoline (`shape_id < 31`).
+    pub omit_outer_thunk: bool,
 }
 
 impl TranslateOptions {
@@ -126,6 +132,8 @@ impl Default for TranslateOptions {
             stress_deopt_rate: 0,
             stress_deopt_rva: None,
             v2_rai_bare_ret: false,
+            v2_deopt: false,
+            omit_outer_thunk: false,
         }
     }
 }
@@ -269,6 +277,12 @@ pub fn lift_x86_snippet(
 
 /// Emit standard LLVM intrinsic declarations needed by translated modules.
 pub fn emit_llvm_declarations(ir: &mut String) {
+    emit_llvm_declarations_ex(ir, true);
+}
+
+/// Emit standard LLVM intrinsic declarations, optionally omitting `@__c86_deopt_exit`
+/// when the same module defines it directly.
+pub fn emit_llvm_declarations_ex(ir: &mut String, emit_deopt_decl: bool) {
     for w in [8, 16, 32, 64] {
         let _ = writeln!(ir, "declare {{i{w}, i1}} @llvm.uadd.with.overflow.i{w}(i{w}, i{w})");
         let _ = writeln!(ir, "declare {{i{w}, i1}} @llvm.sadd.with.overflow.i{w}(i{w}, i{w})");
@@ -306,6 +320,7 @@ pub fn emit_llvm_declarations(ir: &mut String) {
         let _ = writeln!(ir, "declare <{n} x i{w}> @llvm.umax.v{n}i{w}(<{n} x i{w}>, <{n} x i{w}>)");
         let _ = writeln!(ir, "declare <{n} x i{w}> @llvm.abs.v{n}i{w}(<{n} x i{w}>, i1)");
     }
+    if emit_deopt_decl { ir.push_str(deopt::DEOPT_EXIT_DECL); }
     abi::emit_early_exit_spill_helper(ir);
     let _ = writeln!(ir, "!0 = !{{!\"branch_weights\", i32 2000, i32 1}}");
     let _ = writeln!(ir, "!1 = !{{}}");
@@ -491,9 +506,47 @@ pub fn translate_superblock_with_meta(
     let mut ctx = ctx::LlvmEmitCtx::new(sb, opts, spec, meta);
     abi::emit_fast_abi_prologue(&mut ctx, fn_name, &continuations);
 
+    // Phase 2.2 / 3.4: When stress-deopt selects this function, pick the last non-entry block
+    // that has a known guest IP (or fall back to the entry block for single-block functions)
+    // so mid-function SSA state & multi-frame recursion unwind are exercised live.
+    let stress_deopt_target_bb: Option<(usize, u64)> = if opts.v2_deopt && opts.should_stress_deopt(ctx.entry_rva) {
+        let mut first_bb_ip: Option<(usize, u64)> = None;
+        let mut last_non_entry: Option<(usize, u64)> = None;
+        for (idx_i, (bb_id, blk)) in sb.blocks().enumerate() {
+            let src_ip = blk.entry_source()
+                .or_else(|| {
+                    sb.block_instructions(bb_id)
+                        .and_then(|mut it| it.next())
+                        .and_then(|iid| sb.instruction(iid))
+                        .and_then(|inst| inst.source())
+                })
+                .and_then(|sid| sb.source(sid))
+                .map(|info| info.ip());
+            if let Some(ip) = src_ip {
+                if idx_i == 0 {
+                    first_bb_ip = Some((bb_id.index(), ip));
+                } else {
+                    last_non_entry = Some((bb_id.index(), ip));
+                }
+            }
+        }
+        last_non_entry.or(first_bb_ip)
+    } else {
+        None
+    };
+
     for (bb_id, blk) in sb.blocks() {
         writeln!(ctx.ir, "bb{}:", bb_id.index()).unwrap();
         ctx.last_flags = None;
+        if let Some((target_bb_idx, deopt_guest_va)) = stress_deopt_target_bb {
+            if bb_id.index() == target_bb_idx {
+                let rel = ctx.next_tmp();
+                writeln!(ctx.ir, "  {rel} = add i64 %image_slide, {}", deopt_guest_va as i64).unwrap();
+                writeln!(ctx.ir, "  store i64 {rel}, ptr %next_rip, align 8").unwrap();
+                writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                continue;
+            }
+        }
         if let Some(inst_iter) = sb.block_instructions(bb_id) {
             for iid in inst_iter {
                 let inst = sb.instruction(iid).unwrap();
@@ -506,7 +559,7 @@ pub fn translate_superblock_with_meta(
     abi::emit_normal_ret(&mut ctx, !continuations.is_empty());
     abi::emit_early_exit_epilogue(&mut ctx);
     if !continuations.is_empty() {
-        abi::emit_fast_abi_cont_trampoline(&mut ctx.ir, fn_name, opts.external_fast_abi, spec);
+        abi::emit_fast_abi_cont_trampoline(&mut ctx.ir, fn_name, opts.external_fast_abi, spec, opts.v2_deopt);
         abi::emit_post_call_continuation_thunks(
             &mut ctx.ir,
             fn_name,
@@ -516,17 +569,21 @@ pub fn translate_superblock_with_meta(
             spec,
             meta.image_base,
             &continuations,
+            opts.v2_deopt,
         );
     }
-    abi::emit_fast_abi_outer_thunk(
-        &mut ctx.ir,
-        fn_name,
-        opts.linkage,
-        spec,
-        opts.noinline_thunk_call,
-        opts.cold_thunks,
-        opts.external_fast_abi,
-    );
+    if !opts.omit_outer_thunk {
+        abi::emit_fast_abi_outer_thunk(
+            &mut ctx.ir,
+            fn_name,
+            opts.linkage,
+            spec,
+            opts.noinline_thunk_call,
+            opts.cold_thunks,
+            opts.external_fast_abi,
+            opts.v2_deopt,
+        );
+    }
 
     if !opts.omit_declarations {
         emit_llvm_declarations(&mut ctx.ir);
