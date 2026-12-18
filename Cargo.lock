@@ -96,6 +96,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "aot-cfg"
+version = "0.1.0"
+dependencies = [
+ "aarch64-ir",
+ "iced-x86",
+ "x86-lifter",
+]
+
+[[package]]
+name = "aot-llvm"
+version = "0.1.0"
+dependencies = [
+ "aarch64-codegen",
+ "aarch64-ir",
+ "aot-cfg",
+ "aot-llvm-sys",
+ "iced-x86",
+ "x86-lifter",
+]
+
+[[package]]
+name = "aot-llvm-sys"
+version = "0.1.0"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

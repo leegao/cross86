@@ -1236,6 +1236,7 @@ fn copy_cached_code(address: u64, dst: &mut [u8]) -> bool {
 }
 
 pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
+    crate::aot_loader::invalidate_range(range);
     crate::image_identity::invalidate_under_lock(range, || {
         let mut cache = CODE_RANGE_CACHE.write();
         let mut permissions = PERMISSION_CACHE.write();
@@ -1246,6 +1247,7 @@ pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
 }
 
 pub(crate) fn invalidate_code_range_cache_preserving_images(range: Option<(u64, u64)>) {
+    crate::aot_loader::invalidate_range(range);
     let mut cache = CODE_RANGE_CACHE.write();
     let mut permissions = PERMISSION_CACHE.write();
     CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);

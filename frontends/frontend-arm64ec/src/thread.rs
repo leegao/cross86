@@ -75,7 +75,7 @@ impl FrontendThread for Arm64EcThread {
         matches!(
             classify_code_target(guest_context.rip),
             CodeTarget::X64(address) if address == guest_context.rip
-        )
+        ) && !crate::aot_loader::has_aot_entry(guest_context.rip)
     }
 
     fn resolve_entry_target(&mut self, guest_rip: u64) -> u64 {
@@ -322,6 +322,10 @@ impl ThreadState {
                 return target;
             }
 
+            if crate::aot_loader::try_execute_aot(&mut self.context) {
+                continue;
+            }
+
             let prepared = {
                 let _callbacks = ntdll::translator_memory_guard();
                 Self::ensure_runner(&mut self.runner).prepare_block_execution(&mut self.context)
@@ -472,6 +476,9 @@ impl ThreadState {
                 }
             }
 
+            if !self.pending_single_step && (self.context.rflags_system & TF) == 0 && crate::aot_loader::try_execute_aot(&mut self.context) {
+                continue;
+            }
             let runner = Self::ensure_runner(&mut self.runner);
             let code_write_retry = runner.code_write_retry_pending();
             let trap_flag_single_step =

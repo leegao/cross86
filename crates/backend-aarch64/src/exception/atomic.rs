@@ -336,6 +336,9 @@ pub fn resolve_native_alignment(
     const EXCLUSIVE_LOAD_MASK: u32 = 0x3fff_fc00;
     const EXCLUSIVE_LOAD: u32 = 0x085f_fc00;
     const ACQUIRE_LOAD: u32 = 0x08df_fc00;
+    const RCPC_LOAD: u32 = 0x38bf_c000;
+    const RCPC2_MASK: u32 = 0x3f20_0c00;
+    const RCPC2_BASE: u32 = 0x1900_0000;
     const EXCLUSIVE_STORE_MASK: u32 = 0x3fe0_fc00;
     const EXCLUSIVE_STORE: u32 = 0x0800_fc00;
     const RELEASE_STORE: u32 = 0x089f_fc00;
@@ -348,8 +351,64 @@ pub fn resolve_native_alignment(
         return FaultAction::Unhandled;
     };
 
+    // ARMv8.4-RCPC2: STLUR / LDAPUR / LDAPURS{B,H,W} with signed 9-bit immediate offset.
+    // On ARMv8.4+ (and QEMU), 16B-boundary-crossing unaligned STLUR/LDAPUR raises
+    // EXCEPTION_DATATYPE_MISALIGNMENT (SIGBUS); emulate it here identically to LDAR/STLR.
+    if instruction & RCPC2_MASK == RCPC2_BASE {
+        let imm9 = ((((instruction >> 12) & 0x1ff) as i32) << 23) >> 23;
+        let ea = address.wrapping_add(i64::from(imm9) as u64);
+        let opc = (instruction >> 22) & 0x3;
+        let rt = (instruction & 0x1f) as u8;
+        if opc == 0 {
+            // STLUR{B,H, , }
+            let Some(value) = machine_gpr(machine, rt) else {
+                return FaultAction::Unhandled;
+            };
+            if emulate_memory(ea, size, AtomicUpdate::Swap(value)).is_none() {
+                return FaultAction::Unhandled;
+            }
+            return FaultAction::Emulated {
+                host_pc: host_pc.wrapping_add(4),
+                register: 31,
+                value: 0,
+            };
+        }
+        // LDAPUR (opc=1), LDAPURS{B,H,W} 64-bit (opc=2), LDAPURS{B,H} 32-bit (opc=3)
+        let Some(raw) = emulate_memory(
+            ea,
+            size,
+            AtomicUpdate::CompareExchange {
+                expected: 0,
+                replacement: 0,
+            },
+        ) else {
+            return FaultAction::Unhandled;
+        };
+        let value = match opc {
+            1 => raw,
+            2 => match size {
+                AtomicSize::Byte => (raw as i8) as i64 as u64,
+                AtomicSize::Word => (raw as i16) as i64 as u64,
+                AtomicSize::Dword => (raw as i32) as i64 as u64,
+                AtomicSize::Qword => return FaultAction::Unhandled,
+            },
+            3 => match size {
+                AtomicSize::Byte => u64::from(((raw as i8) as i32) as u32),
+                AtomicSize::Word => u64::from(((raw as i16) as i32) as u32),
+                AtomicSize::Dword | AtomicSize::Qword => return FaultAction::Unhandled,
+            },
+            _ => unreachable!(),
+        };
+        return FaultAction::Emulated {
+            host_pc: host_pc.wrapping_add(4),
+            register: rt,
+            value,
+        };
+    }
+
     if instruction & EXCLUSIVE_LOAD_MASK == EXCLUSIVE_LOAD
         || instruction & EXCLUSIVE_LOAD_MASK == ACQUIRE_LOAD
+        || instruction & EXCLUSIVE_LOAD_MASK == RCPC_LOAD
     {
         let Some(value) = emulate_memory(
             address,
@@ -593,5 +652,53 @@ mod tests {
             },
         );
         assert_eq!(unsafe { ptr::read_unaligned(address as *const u32) }, 7);
+    }
+
+    #[test]
+    fn resolve_native_alignment_emulates_unaligned_rcpc2_stlur_and_ldapur() {
+        // Reproduces Unknown #48: 4-byte STLUR at +0x3f crossing a 16-byte boundary (0x3f..0x42).
+        #[repr(align(16))]
+        struct Buf([u8; 128]);
+        let mut buf = Buf([0xaa; 128]);
+        let base = buf.0.as_mut_ptr() as u64;
+        let mut regs = Registers([0; 31]);
+        regs.0[8] = base;
+        regs.0[25] = 0x0030_3030;
+        let mut excl = NativeExclusiveState::default();
+
+        // stlur w25, [x8, #0x3f] == 0x9903_f119
+        let act = resolve_native_alignment(0x9903_f119, 0x1000, &regs, &mut excl);
+        assert_eq!(
+            act,
+            FaultAction::Emulated {
+                host_pc: 0x1004,
+                register: 31,
+                value: 0,
+            }
+        );
+        assert_eq!(&buf.0[0x3f..0x43], &[0x30, 0x30, 0x30, 0x00]);
+
+        // ldapur w0, [x8, #0x3f] == 0x9943_f100
+        let act2 = resolve_native_alignment(0x9943_f100, 0x1004, &regs, &mut excl);
+        assert_eq!(
+            act2,
+            FaultAction::Emulated {
+                host_pc: 0x1008,
+                register: 0,
+                value: 0x0030_3030,
+            }
+        );
+
+        // ldapr w2, [x8] with unaligned base+0x3f == 0xb8bf_c102
+        regs.0[8] = base + 0x3f;
+        let act3 = resolve_native_alignment(0xb8bf_c102, 0x1008, &regs, &mut excl);
+        assert_eq!(
+            act3,
+            FaultAction::Emulated {
+                host_pc: 0x100c,
+                register: 2,
+                value: 0x0030_3030,
+            }
+        );
     }
 }

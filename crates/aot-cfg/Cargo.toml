@@ -1,0 +1,11 @@
+[package]
+name = "aot-cfg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aarch64-ir = { workspace = true }
+x86-lifter = { workspace = true }
+iced-x86 = { workspace = true, features = ["decoder", "instr_info", "no_std"] }

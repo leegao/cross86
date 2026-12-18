@@ -995,6 +995,25 @@ pub(crate) fn module_path_for_address(address: *const c_void) -> Option<Vec<u16>
     unicode_string(unsafe { &(*entry).full_dll_name })
 }
 
+pub(crate) fn module_info_for_address(address: *const c_void) -> Option<(u64, u64, Vec<u16>)> {
+    let mut entry: *const LdrDataTableEntry = ptr::null();
+    if unsafe { LdrFindEntryForAddress(address, &mut entry) } < 0 || entry.is_null() {
+        return None;
+    }
+    let (base, size, path) = unsafe {
+        let e = &*entry;
+        (
+            e.dll_base as u64,
+            u64::from(e.size_of_image),
+            unicode_string(&e.full_dll_name)?,
+        )
+    };
+    if base == 0 || size == 0 {
+        return None;
+    }
+    Some((base, size, path))
+}
+
 fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
     if value.buffer.is_null() || value.length % size_of::<u16>() as u16 != 0 {
         return None;

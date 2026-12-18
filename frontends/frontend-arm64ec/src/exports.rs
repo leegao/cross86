@@ -93,6 +93,7 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
         return;
     };
     if after == 0 {
+        crate::aot_loader::log_termination_stats();
         process.begin_termination();
     } else {
         process.finish_termination();
@@ -222,6 +223,7 @@ pub extern "system" fn ThreadInit() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ThreadTerm(thread_handle: *mut c_void, _exit_code: i32) -> i32 {
+    crate::aot_loader::log_termination_stats();
     terminate_thread(thread_handle)
 }
 
