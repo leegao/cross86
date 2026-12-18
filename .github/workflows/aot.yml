@@ -16,6 +16,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      backend:
+        description: AOT compiler backend (llvm = LLVM 21 -O2, aot-jit = fast aarch64-codegen)
+        required: false
+        default: llvm
+        type: choice
+        options:
+          - llvm
+          - aot-jit
 
 permissions:
   # contents: write lets the screenshot-publish step push the final
@@ -187,14 +196,15 @@ jobs:
           fi
           ls -lh game/
 
-      - name: AOT-compile ${{ matrix.exe_name }}
+      - name: AOT-compile ${{ matrix.exe_name }} (${{ inputs.backend || 'llvm' }})
         env:
           CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
           EXE_NAME: ${{ matrix.exe_name }}
+          AOT_BACKEND: ${{ inputs.backend || 'llvm' }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
-          ./cross86_aot "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          ./cross86_aot "--backend=${AOT_BACKEND}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           ls -lh "game/${EXE_NAME}.aot.dll"
           python3 scripts/check_arm64ec_regs.py "game/${EXE_NAME}.aot.dll"
 
@@ -207,7 +217,7 @@ jobs:
           retention-days: 7
 
   test-aot:
-    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86 AOT)
+    name: ${{ matrix.display_name }} ${{ matrix.duration_seconds }}s (cross86 AOT-${{ inputs.backend || 'llvm' }})
     needs: [aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120

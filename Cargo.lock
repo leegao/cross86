@@ -108,6 +108,7 @@ dependencies = [
 name = "aot-llvm"
 version = "0.1.0"
 dependencies = [
+ "aarch64-asm",
  "aarch64-codegen",
  "aarch64-ir",
  "aot-cfg",

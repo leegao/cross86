@@ -1,3 +1,4 @@
+pub mod aot_jit;
 pub mod deopt;
 pub mod stackmap_packer;
 pub mod trampolines;

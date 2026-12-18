@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+aarch64-asm = { workspace = true }
 aarch64-ir = { workspace = true }
 aarch64-codegen = { path = "../aarch64-codegen" }
 x86-lifter = { workspace = true }
