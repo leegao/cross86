@@ -11,9 +11,49 @@ struct RawResult {
     error_msg: *mut c_char,
 }
 
+/// Calling conventions supported by `cross86` AOT LLVM IR emission (Phase 3.1).
+///
+/// Unknown #80: In Ubuntu LLVM 21.1.8 `CallingConv.h`, IDs `112..=123` are occupied
+/// by `RISCV_VLSCall_32..65536`. `Cross86Aot` therefore uses ID `124` (the first
+/// collision-free target CC slot below `MaxID = 1023`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallingConv {
+    C,
+    Fast,
+    Cross86Aot,
+}
+
+impl CallingConv {
+    pub const CROSS86_AOT_ID: u32 = 124;
+
+    pub const fn id(self) -> u32 {
+        match self {
+            CallingConv::C => 0,
+            CallingConv::Fast => 8,
+            CallingConv::Cross86Aot => Self::CROSS86_AOT_ID,
+        }
+    }
+
+    pub const fn ir_name(self) -> &'static str {
+        match self {
+            CallingConv::C => "",
+            CallingConv::Fast => "fastcc",
+            CallingConv::Cross86Aot => "cc 124",
+        }
+    }
+
+    pub fn effective_ir_name(self) -> &'static str {
+        match self {
+            CallingConv::Cross86Aot if !supports_cross86_aot_cc() => "fastcc",
+            _ => self.ir_name(),
+        }
+    }
+}
+
 unsafe extern "C" {
     fn c86_llvm_version_major() -> c_int;
     fn c86_llvm_version_string() -> *const c_char;
+    fn c86_llvm_supports_cross86_aot_cc() -> c_int;
     fn c86_llvm_init_aarch64();
     fn c86_llvm_compile_ir_ex(
         ir_text: *const c_char,
@@ -46,6 +86,11 @@ pub fn llvm_version_string() -> String {
     } else {
         unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
     }
+}
+
+/// Returns true if the linked LLVM 21 backend includes the `CC_Cross86_Aot` (`cc 124`) patch.
+pub fn supports_cross86_aot_cc() -> bool {
+    unsafe { c86_llvm_supports_cross86_aot_cc() != 0 }
 }
 
 pub fn init_aarch64() {
@@ -132,6 +177,19 @@ mod tests {
             "unexpected LLVM version string: {}",
             llvm_version_string()
         );
+    }
+
+    #[test]
+    fn test_calling_conv_cross86_aot_api() {
+        assert_eq!(CallingConv::C.id(), 0);
+        assert_eq!(CallingConv::Fast.id(), 8);
+        assert_eq!(CallingConv::Cross86Aot.id(), 124);
+        assert_eq!(CallingConv::Cross86Aot.ir_name(), "cc 124");
+        if supports_cross86_aot_cc() {
+            assert_eq!(CallingConv::Cross86Aot.effective_ir_name(), "cc 124");
+        } else {
+            assert_eq!(CallingConv::Cross86Aot.effective_ir_name(), "fastcc");
+        }
     }
 
     #[test]

@@ -113,6 +113,8 @@ dependencies = [
  "aarch64-ir",
  "aot-cfg",
  "aot-llvm-sys",
+ "aot-llvm-v2",
+ "aot-x86-ir",
  "iced-x86",
  "x86-lifter",
 ]

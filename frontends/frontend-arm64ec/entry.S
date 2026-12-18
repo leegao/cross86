@@ -829,3 +829,125 @@ native_func __cross86_deopt_trampoline
   bl "#cross86_deopt_unwind_and_reconstruct"
   mov sp, x0
   b __cross86_jit_to_aot_thunk_epilogue
+
+// Phase 3.6 External Call / JIT Bridge Trampoline.
+// Entered via tail-call `br x16` from `.aot.dll`'s `@__c86_ext_call(x0 = target_rip, x1 = st)`.
+// Preserves all ARM64EC-safe callee-saved GPRs and q8..q15 across `#cross86_aot_ext_call_bridge`.
+// Returns 0 in x0 for normal completion (resuming caller), or nonzero `thunk_sp` to unwind
+// back to `__cross86_jit_to_aot_thunk_epilogue` on bailout/exception.
+.p2align 4
+native_func __cross86_aot_to_jit_bridge
+  stp x19, x20, [sp, #-208]!
+  stp x21, x22, [sp, #16]
+  stp x25, x26, [sp, #32]
+  stp x27, x29, [sp, #48]
+  str x30,      [sp, #64]
+  stp q8,  q9,  [sp, #80]
+  stp q10, q11, [sp, #112]
+  stp q12, q13, [sp, #144]
+  stp q14, q15, [sp, #176]
+  bl "#cross86_aot_ext_call_bridge"
+  cbz x0, 1f
+  mov sp, x0
+  b __cross86_jit_to_aot_thunk_epilogue
+1:
+  ldp q14, q15, [sp, #176]
+  ldp q12, q13, [sp, #144]
+  ldp q10, q11, [sp, #112]
+  ldp q8,  q9,  [sp, #80]
+  ldr x30,      [sp, #64]
+  ldp x27, x29, [sp, #48]
+  ldp x25, x26, [sp, #32]
+  ldp x21, x22, [sp, #16]
+  ldp x19, x20, [sp], #208
+  ret
+
+// Phase 3.6 Direct ARM64EC Win32 DLL Invocation Bridge via `$ientry_thunk`.
+// ARM64EC-strict: uses ZERO forbidden registers (no x13, x14, x23, x24, x28, q16..q31).
+// Signature: void __cross86_aot_call_arm64ec(uint64_t ec_target /*x0*/, MiniGuestState* st /*x1*/)
+// Re-entrancy safe: saves/lowers CpuArea.emulator_stack_base below this frame before setting
+// in_simulation = 0 and switching sp to the 16-byte aligned guest stack for `blr x16`.
+// Note: `blr x16` (0xd63f0200) MUST immediately precede `.Laot_ec_ret:` so `RetToEntryThunk` ->
+// `cross86_exit_to_ec` branches straight back here with x8=RAX and q0=XMM0 intact.
+.p2align 4
+native_func __cross86_aot_call_arm64ec
+  sub sp, sp, #240
+  stp x19, x20, [sp, #0]
+  stp x21, x22, [sp, #16]
+  stp x25, x26, [sp, #32]
+  stp x27, x29, [sp, #48]
+  stp x30, x1,  [sp, #64]
+  stp q8,  q9,  [sp, #96]
+  stp q10, q11, [sp, #128]
+  stp q12, q13, [sp, #160]
+  stp q14, q15, [sp, #192]
+  ldr x15, [x18, #0x1788]
+  ldr x16, [x15, #0x08]
+  ldr x17, [x1,  #0x20]
+  stp x16, x17, [sp, #80]
+  mov x16, sp
+  str x16, [x15, #0x08]
+  strb wzr, [x15, #0x00]
+  mov x9, x0
+  ldursw x10, [x9, #-4]
+  and x10, x10, #-4
+  add x11, x9, x10
+  add x4, x17, #8
+  and x12, x4, #-16
+  mov sp, x12
+  add x12, x1, #0xc0
+  ldp q0,  q1,  [x12, #0x00]
+  ldp q2,  q3,  [x12, #0x20]
+  ldp q4,  q5,  [x12, #0x40]
+  ldp q6,  q7,  [x12, #0x60]
+  ldp q8,  q9,  [x12, #0x80]
+  ldp q10, q11, [x12, #0xa0]
+  ldp q12, q13, [x12, #0xc0]
+  ldp q14, q15, [x12, #0xe0]
+  ldr x8,       [x1, #0x00]
+  ldr x27,      [x1, #0x18]
+  ldr x29,      [x1, #0x28]
+  ldp x25, x26, [x1, #0x30]
+  ldp x2,  x3,  [x1, #0x40]
+  ldp x19, x20, [x1, #0x60]
+  ldp x21, x22, [x1, #0x70]
+  mov x16, x11
+  ldp x0,  x1,  [x1, #0x08]
+  blr x16
+.Laot_ec_ret:
+  ldr x15, [x18, #0x1788]
+  mov w16, #1
+  strb w16, [x15, #0x00]
+  ldr x16, [x15, #0x08]
+  mov sp, x16
+  ldr x12, [sp, #72]
+  ldp x16, x17, [sp, #80]
+  str x16, [x15, #0x08]
+  str x8,  [x12, #0x00]
+  str x27, [x12, #0x18]
+  add x17, x17, #8
+  str x17, [x12, #0x20]
+  str x29, [x12, #0x28]
+  stp x25, x26, [x12, #0x30]
+  stp x19, x20, [x12, #0x60]
+  stp x21, x22, [x12, #0x70]
+  add x11, x12, #0xc0
+  stp q0,  q1,  [x11, #0x00]
+  stp q2,  q3,  [x11, #0x20]
+  stp q4,  q5,  [x11, #0x40]
+  stp q6,  q7,  [x11, #0x60]
+  stp q8,  q9,  [x11, #0x80]
+  stp q10, q11, [x11, #0xa0]
+  stp q12, q13, [x11, #0xc0]
+  stp q14, q15, [x11, #0xe0]
+  ldp q14, q15, [sp, #192]
+  ldp q12, q13, [sp, #160]
+  ldp q10, q11, [sp, #128]
+  ldp q8,  q9,  [sp, #96]
+  ldp x27, x29, [sp, #48]
+  ldr x30,      [sp, #64]
+  ldp x25, x26, [sp, #32]
+  ldp x21, x22, [sp, #16]
+  ldp x19, x20, [sp, #0]
+  add sp, sp, #240
+  ret

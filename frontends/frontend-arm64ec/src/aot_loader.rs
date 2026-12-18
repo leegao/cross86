@@ -173,6 +173,13 @@ struct MiniGuestState {
     xmm: [[u8; 16]; 16],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<MiniGuestState>() == 0x1c0);
+    assert!(core::mem::offset_of!(MiniGuestState, gpr) == 0x00);
+    assert!(core::mem::offset_of!(MiniGuestState, nzcv) == 0x80);
+    assert!(core::mem::offset_of!(MiniGuestState, xmm) == 0xc0);
+};
+
 struct AotModuleState {
     guest_base: u64,
     guest_size: u64,
@@ -212,6 +219,7 @@ static AOT_EXEC_HITS: AtomicU64 = AtomicU64::new(0);
 static AOT_FAST_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static AOT_SMC_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
 static AOT_DEOPT_HITS: AtomicU64 = AtomicU64::new(0);
+static AOT_EXT_CALLS: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" {
     #[link_name = "#__cross86_jit_to_aot_thunk"]
@@ -225,15 +233,20 @@ unsafe extern "C" {
     );
     #[link_name = "#__cross86_deopt_trampoline"]
     fn cross86_deopt_trampoline();
+    #[link_name = "#__cross86_aot_to_jit_bridge"]
+    fn cross86_aot_to_jit_bridge();
+    #[link_name = "#__cross86_aot_call_arm64ec"]
+    fn cross86_aot_call_arm64ec(ec_target: u64, state: *mut MiniGuestState);
 }
 
-/// Phase 3.4 per-thread anchor linking an active AOT invocation to its `MiniGuestState`
-/// and the saved host `sp` inside `__cross86_jit_to_aot[_shape]_thunk`.
+/// Phase 3.4 per-thread anchor linking an active AOT invocation to its `MiniGuestState`,
+/// saved host `sp` inside `__cross86_jit_to_aot[_shape]_thunk`, and owning `ThreadState`.
 #[repr(C)]
 struct AotDeoptAnchor {
     teb: u64,
     state_ptr: *mut MiniGuestState,
     thunk_sp: u64,
+    thread_state: *mut crate::thread::ThreadState,
     prev: *mut AotDeoptAnchor,
 }
 
@@ -290,14 +303,16 @@ impl Drop for DeoptAnchorGuard {
     }
 }
 
-fn find_active_deopt_anchor(teb: u64) -> Option<(*mut MiniGuestState, u64)> {
+fn find_active_deopt_anchor(
+    teb: u64,
+) -> Option<(*mut MiniGuestState, u64, *mut crate::thread::ThreadState)> {
     lock_deopt_anchors();
     let mut cur = DEOPT_ANCHOR_HEAD.load(Ordering::Acquire);
     let mut found = None;
     while !cur.is_null() {
         let node = unsafe { &*cur };
         if node.teb == teb {
-            found = Some((node.state_ptr, node.thunk_sp));
+            found = Some((node.state_ptr, node.thunk_sp, node.thread_state));
             break;
         }
         cur = node.prev;
@@ -487,43 +502,31 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 pdata_size = vsize as u32;
             }
         }
-        // Patch exported `c86_deopt_handler_ptr` in `.data` with `__cross86_deopt_trampoline` (Unknown #63).
-        let mut patched = false;
-        if opt_magic == 0x20b && opt_size >= 120 {
-            let exp_rva = opt_base.add(112).cast::<u32>().read() as usize;
-            let exp_size = opt_base.add(116).cast::<u32>().read() as usize;
-            if exp_rva != 0 && exp_size >= 40 {
-                let exp = base_ptr.add(exp_rva);
-                let num_names = exp.add(24).cast::<u32>().read() as usize;
-                let funcs_rva = exp.add(28).cast::<u32>().read() as usize;
-                let names_rva = exp.add(32).cast::<u32>().read() as usize;
-                let ords_rva = exp.add(36).cast::<u32>().read() as usize;
-                let funcs = base_ptr.add(funcs_rva).cast::<u32>();
-                let names = base_ptr.add(names_rva).cast::<u32>();
-                let ords = base_ptr.add(ords_rva).cast::<u16>();
-                const TARGET_EXPORT: &[u8] = b"c86_deopt_handler_ptr";
-                for i in 0..num_names {
-                    let name_rva = names.add(i).read() as usize;
-                    let cstr = base_ptr.add(name_rva);
-                    let mut matched = true;
-                    for (j, &b) in TARGET_EXPORT.iter().enumerate() {
-                        if cstr.add(j).read() != b {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if matched && cstr.add(TARGET_EXPORT.len()).read() == 0 {
-                        let ord = ords.add(i).read() as usize;
-                        let sym_rva = funcs.add(ord).read() as usize;
-                        let slot_ptr = (dll_base as *mut u8).add(sym_rva).cast::<u64>();
-                        slot_ptr.write(cross86_deopt_trampoline as *const () as u64);
-                        patched = true;
-                        break;
-                    }
-                }
-            }
-        }
-        (meta, text, size_of_image, llvm_st, patched, pdata_rva, pdata_size)
+        // Patch exported `c86_deopt_handler_ptr` and `c86_ext_call_handler_ptr` in `.data`
+        // at DLL load time (Unknown #63 & Phase 3.6).
+        let deopt_patched = unsafe {
+            patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_deopt_handler_ptr",
+                cross86_deopt_trampoline as *const () as u64,
+            )
+        };
+        let _ext_call_patched = unsafe {
+            patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_ext_call_handler_ptr",
+                cross86_aot_to_jit_bridge as *const () as u64,
+            )
+        };
+        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
         crate::deopt_unwinder::parse_concatenated_llvm_stackmaps_to_c86deopt(raw, dll_base)
@@ -1003,10 +1006,59 @@ pub fn has_aot_entry(guest_rip: u64) -> bool {
     }
 }
 
-/// Attempt to execute `context.rip` via any loaded companion `.aot.dll` and `__cross86_jit_to_aot_thunk`.
-/// Returns `true` if handled by AOT (with `context` updated to the return address).
-pub fn try_execute_aot(context: &mut GuestContext) -> bool {
-    let (target, image_slide, smc_epoch_ptr) = match lookup_aot_fn(context.rip) {
+fn sync_guest_to_mini(
+    context: &GuestContext,
+    st: &mut MiniGuestState,
+    image_slide: u64,
+    smc_epoch_ptr: u64,
+    next_rip_override: Option<u64>,
+) {
+    let rf = context.arithmetic_flags as u64;
+    let n_bit = (rf >> 7) & 1;
+    let z_bit = (rf >> 6) & 1;
+    let c_inv = ((rf & 1) ^ 1) & 1;
+    let v_bit = (rf >> 11) & 1;
+    let nzcv_in = (n_bit << 31) | (z_bit << 30) | (c_inv << 29) | (v_bit << 28);
+    let pf_in = ((rf >> 2) & 1) ^ 1;
+    let af_in = rf & 0x10;
+    st.gpr = context.gpr;
+    st.nzcv = nzcv_in;
+    st.gs_base = current_teb() as u64;
+    st.pf = pf_in;
+    st.af = af_in;
+    if let Some(rip) = next_rip_override {
+        st.next_rip = rip;
+    }
+    st.image_slide = image_slide;
+    st.df_step = context.df_step as u64;
+    st.smc_epoch_ptr = smc_epoch_ptr;
+    st.xmm = context.xmm;
+}
+
+fn sync_mini_to_guest(st: &MiniGuestState, context: &mut GuestContext, rip_out: u64) {
+    context.gpr = st.gpr;
+    context.xmm = st.xmm;
+    let new_df = if (st.df_step as u32) == runtime::context::DF_STEP_BACKWARD {
+        1
+    } else {
+        0
+    };
+    context.set_df(new_df);
+    let cf_out = (((st.nzcv >> 29) & 1) ^ 1) as u32;
+    let zf_out = (((st.nzcv >> 30) & 1) as u32) << 6;
+    let sf_out = (((st.nzcv >> 31) & 1) as u32) << 7;
+    let of_out = (((st.nzcv >> 28) & 1) as u32) << 11;
+    let pf_out = ((((st.pf as u8).count_ones() & 1) == 0) as u32) << 2;
+    let af_out = (st.af as u32) & 0x10;
+    context.arithmetic_flags = cf_out | pf_out | af_out | zf_out | sf_out | of_out;
+    context.rip = rip_out;
+}
+
+/// Attempt to execute `thread.context.rip` via any loaded companion `.aot.dll` and `__cross86_jit_to_aot_thunk`.
+/// Returns `true` if handled by AOT (with `thread.context` updated to the return address).
+pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
+    let entry_rip = thread.context.rip;
+    let (target, image_slide, smc_epoch_ptr) = match lookup_aot_fn(entry_rip) {
         LookupResult::Hit {
             target,
             image_slide,
@@ -1014,8 +1066,8 @@ pub fn try_execute_aot(context: &mut GuestContext) -> bool {
         } => (target, image_slide, smc_epoch_ptr),
         LookupResult::MissInKnownModule => return false,
         LookupResult::UnknownModule => {
-            probe_and_register_module(context.rip);
-            match lookup_aot_fn(context.rip) {
+            probe_and_register_module(entry_rip);
+            match lookup_aot_fn(entry_rip) {
                 LookupResult::Hit {
                     target,
                     image_slide,
@@ -1026,41 +1078,45 @@ pub fn try_execute_aot(context: &mut GuestContext) -> bool {
         }
     };
 
-    let old_rsp = context.gpr[4];
-    let entry_rip = context.rip;
-    let rf = context.arithmetic_flags as u64;
-    let n_bit = (rf >> 7) & 1;
-    let z_bit = (rf >> 6) & 1;
-    let c_inv = ((rf & 1) ^ 1) & 1;
-    let v_bit = (rf >> 11) & 1;
-    let nzcv_in = (n_bit << 31) | (z_bit << 30) | (c_inv << 29) | (v_bit << 28);
-    let pf_in = ((rf >> 2) & 1) ^ 1;
-    let af_in = rf & 0x10;
+    let old_rsp = thread.context.gpr[4];
     let mut st = MiniGuestState {
-        gpr: context.gpr,
-        nzcv: nzcv_in,
-        gs_base: current_teb() as u64,
-        pf: pf_in,
-        af: af_in,
+        gpr: [0; 16],
+        nzcv: 0,
+        gs_base: 0,
+        pf: 0,
+        af: 0,
         next_rip: 0,
         image_slide,
-        df_step: context.df_step as u64,
+        df_step: 0,
         smc_epoch_ptr,
-        xmm: context.xmm,
+        xmm: [[0; 16]; 16],
     };
     // Unknown #66: Under v2 direct-shape bodies (Shapes 0..30), normal return leaves
     // `st.next_rip` untouched; pre-populate it with the caller's guest return address at `[old_rsp]`.
     // Cold deopt (`@__c86_deopt_exit`) or Shape-31 legacy thunks overwrite `st.next_rip` as needed.
-    if matches!(target, DispatchTarget::V2Shape { .. }) && old_rsp != 0 {
-        st.next_rip = unsafe { (old_rsp as *const u64).read_unaligned() };
-    }
+    let initial_next_rip = if matches!(target, DispatchTarget::V2Shape { .. }) && old_rsp != 0 {
+        unsafe { (old_rsp as *const u64).read_unaligned() }
+    } else {
+        0
+    };
+    sync_guest_to_mini(
+        &thread.context,
+        &mut st,
+        image_slide,
+        smc_epoch_ptr,
+        Some(initial_next_rip),
+    );
+    // Convert `thread` into raw pointer before pushing anchor / entering assembly thunks so
+    // any re-entrant `#cross86_aot_ext_call_bridge` call has exclusive access without aliasing.
+    let thread_ptr: *mut crate::thread::ThreadState = thread;
     let mut anchor = AotDeoptAnchor {
         teb: current_teb() as u64,
         state_ptr: &mut st as *mut MiniGuestState,
         thunk_sp: 0,
+        thread_state: thread_ptr,
         prev: core::ptr::null_mut(),
     };
-    let _anchor_guard = unsafe { DeoptAnchorGuard::push(&mut anchor as *mut AotDeoptAnchor) };
+    let anchor_guard = unsafe { DeoptAnchorGuard::push(&mut anchor as *mut AotDeoptAnchor) };
     let aot_fn = match target {
         DispatchTarget::V1Direct(fn_ptr) => {
             unsafe { jit_to_aot_thunk(fn_ptr, &mut st, &mut anchor.thunk_sp as *mut u64) };
@@ -1078,7 +1134,7 @@ pub fn try_execute_aot(context: &mut GuestContext) -> bool {
             body_fn
         }
     };
-    drop(_anchor_guard);
+    drop(anchor_guard);
     // Unknown #67: Only treat `st.next_rip == entry_rip` as an unexecuted entry-bailout when
     // guest RSP is unchanged (`st.gpr[4] == old_rsp`). A recursive deopt back at `entry_rip`
     // has mutated guest stack state and MUST commit `st` to `context`.
@@ -1087,22 +1143,8 @@ pub fn try_execute_aot(context: &mut GuestContext) -> bool {
         // fall through to JIT without updating context or looping in prepare_dispatch.
         return false;
     }
-    context.gpr = st.gpr;
-    context.xmm = st.xmm;
-    let new_df = if (st.df_step as u32) == runtime::context::DF_STEP_BACKWARD {
-        1
-    } else {
-        0
-    };
-    context.set_df(new_df);
-    let cf_out = (((st.nzcv >> 29) & 1) ^ 1) as u32;
-    let zf_out = (((st.nzcv >> 30) & 1) as u32) << 6;
-    let sf_out = (((st.nzcv >> 31) & 1) as u32) << 7;
-    let of_out = (((st.nzcv >> 28) & 1) as u32) << 11;
-    let pf_out = ((((st.pf as u8).count_ones() & 1) == 0) as u32) << 2;
-    let af_out = (st.af as u32) & 0x10;
-    context.arithmetic_flags = cf_out | pf_out | af_out | zf_out | sf_out | of_out;
-    context.rip = st.next_rip;
+    let context = unsafe { &mut (*thread_ptr).context };
+    sync_mini_to_guest(&st, context, st.next_rip);
     let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     if hits <= 5 || hits == 10 || hits == 50 || hits == 100 || (hits % 250 == 0) {
         let mut msg = String::new();
@@ -1127,12 +1169,13 @@ pub fn log_termination_stats() {
     let fhits = AOT_FAST_CACHE_HITS.load(Ordering::Relaxed);
     let smc = AOT_SMC_INVALIDATIONS.load(Ordering::Relaxed);
     let deopts = AOT_DEOPT_HITS.load(Ordering::Relaxed);
+    let ext_calls = AOT_EXT_CALLS.load(Ordering::Relaxed);
     let native = AOT_NATIVE_COUNT.load(Ordering::Relaxed);
     let mut msg = String::new();
     let _ = write!(
         &mut msg,
-        "AOT stats loaded_modules={} neg_cached={} native_funcs={} aot_exec_hits={} fast_cache_hits={} smc_invalidations={} aot_deopt_hits={}",
-        loaded, neg, native, hits, fhits, smc, deopts
+        "AOT stats loaded_modules={} neg_cached={} native_funcs={} aot_exec_hits={} fast_cache_hits={} smc_invalidations={} aot_deopt_hits={} aot_ext_calls={}",
+        loaded, neg, native, hits, fhits, smc, deopts, ext_calls
     );
     ntdll::debug_print(&msg);
     if is_aot_strict() && hits == 0 {
@@ -1199,7 +1242,7 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
 ) -> u64 {
     let hit_no = AOT_DEOPT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     let teb = current_teb() as u64;
-    let Some((state_ptr, thunk_sp)) = find_active_deopt_anchor(teb) else {
+    let Some((state_ptr, thunk_sp, _thread_state)) = find_active_deopt_anchor(teb) else {
         strict_abort("Phase 3.4 deopt trampoline entered without active AotDeoptAnchor");
     };
     if state_ptr.is_null() || thunk_sp == 0 || regs.is_null() {
@@ -1377,4 +1420,238 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     }
 
     thunk_sp
+}
+
+unsafe fn patch_exported_handler(
+    base_ptr: *const u8,
+    dll_base: u64,
+    opt_base: *const u8,
+    opt_magic: u16,
+    opt_size: usize,
+    export_name: &[u8],
+    handler_addr: u64,
+) -> bool {
+    if opt_magic != 0x20b || opt_size < 120 {
+        return false;
+    }
+    let exp_rva = unsafe { opt_base.add(112).cast::<u32>().read() } as usize;
+    let exp_size = unsafe { opt_base.add(116).cast::<u32>().read() } as usize;
+    if exp_rva == 0 || exp_size < 40 {
+        return false;
+    }
+    let exp = unsafe { base_ptr.add(exp_rva) };
+    let num_names = unsafe { exp.add(24).cast::<u32>().read() } as usize;
+    let funcs_rva = unsafe { exp.add(28).cast::<u32>().read() } as usize;
+    let names_rva = unsafe { exp.add(32).cast::<u32>().read() } as usize;
+    let ords_rva = unsafe { exp.add(36).cast::<u32>().read() } as usize;
+    let funcs = unsafe { base_ptr.add(funcs_rva).cast::<u32>() };
+    let names = unsafe { base_ptr.add(names_rva).cast::<u32>() };
+    let ords = unsafe { base_ptr.add(ords_rva).cast::<u16>() };
+    for i in 0..num_names {
+        let name_rva = unsafe { names.add(i).read() } as usize;
+        let cstr = unsafe { base_ptr.add(name_rva) };
+        let mut matched = true;
+        for (j, &b) in export_name.iter().enumerate() {
+            if unsafe { cstr.add(j).read() } != b {
+                matched = false;
+                break;
+            }
+        }
+        if matched && unsafe { cstr.add(export_name.len()).read() } == 0 {
+            let ord = unsafe { ords.add(i).read() } as usize;
+            let sym_rva = unsafe { funcs.add(ord).read() } as usize;
+            let slot_ptr = unsafe { (dll_base as *mut u8).add(sym_rva).cast::<u64>() };
+            unsafe { slot_ptr.write(handler_addr) };
+            return true;
+        }
+    }
+    false
+}
+
+fn is_readable_guest_range(addr: u64, len: usize) -> bool {
+    if addr < 0x1_0000 || len == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return false;
+    };
+    ntdll::query(addr as usize).is_ok_and(|info| {
+        let prot = info.protection & 0xff;
+        let region_start = info.base_address as usize as u64;
+        let region_end = region_start.saturating_add(info.region_size as u64);
+        info.state == ntdll::MEM_COMMIT
+            && prot != 0
+            && prot != ntdll::PAGE_NOACCESS
+            && (info.protection & ntdll::PAGE_GUARD) == 0
+            && end <= region_end
+    })
+}
+
+fn safe_read_guest_u32(addr: u64) -> Option<u32> {
+    is_readable_guest_range(addr, 4).then(|| unsafe { (addr as *const u32).read_unaligned() })
+}
+
+fn safe_read_guest_u64(addr: u64) -> Option<u64> {
+    is_readable_guest_range(addr, 8).then(|| unsafe { (addr as *const u64).read_unaligned() })
+}
+
+fn safe_read_guest_bytes<const N: usize>(addr: u64) -> Option<[u8; N]> {
+    if !is_readable_guest_range(addr, N) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    unsafe {
+        core::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr(), N);
+    }
+    Some(out)
+}
+
+fn has_valid_ientry_thunk(ec_addr: u64) -> bool {
+    let Some(word) = ec_addr.checked_sub(4).and_then(safe_read_guest_u32) else {
+        return false;
+    };
+    // Reject `blr x16` (0xd63f0200), `br x16` forwarder stubs (0xd61f0200), or words without `$ientry_thunk` bit 0.
+    if word == 0xd63f_0200 || word == 0xd61f_0200 || (word & 1) == 0 {
+        return false;
+    }
+    let offset = ((word as i32 as i64) & !3) as u64;
+    let thunk = ec_addr.wrapping_add(offset);
+    ntdll::is_ec_code(thunk as usize) || is_readable_guest_range(thunk, 16)
+}
+
+fn resolve_direct_ec_target(target_rip: u64, st: &mut MiniGuestState) -> Option<u64> {
+    let mut cur = target_rip;
+    let mut pending_rbx_home_write = false;
+    for _ in 0..3 {
+        if matches!(
+            crate::abi::classify_code_target(cur),
+            crate::abi::CodeTarget::Arm64Ec(_)
+        ) {
+            if !has_valid_ientry_thunk(cur) {
+                return None;
+            }
+            if pending_rbx_home_write && st.gpr[4] >= 0x1_0000 {
+                if let Some(slot) = st.gpr[4].checked_add(0x20) {
+                    if is_readable_guest_range(slot, 8) {
+                        unsafe { (slot as *mut u64).write_unaligned(st.gpr[3]) };
+                    }
+                }
+            }
+            return Some(cur);
+        }
+        // Check x64 IAT jump: `ff 25 <disp32>` (`jmp qword ptr [rip + disp32]`).
+        if let Some(b6) = safe_read_guest_bytes::<6>(cur) {
+            if b6[0] == 0xff && b6[1] == 0x25 {
+                let disp = i32::from_le_bytes([b6[2], b6[3], b6[4], b6[5]]) as i64;
+                let iat_slot = cur.wrapping_add(6).wrapping_add(disp as u64);
+                if let Some(next) = safe_read_guest_u64(iat_slot) {
+                    cur = next;
+                    continue;
+                }
+            }
+        }
+        // Check ARM64X `.hexpthk`: `mov rax, rsp; mov [rax+0x20], rbx; push rbp; pop rbp; jmp rel32`.
+        if let Some(b14) = safe_read_guest_bytes::<14>(cur) {
+            if b14[0..10] == [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9] {
+                let rel = i32::from_le_bytes([b14[10], b14[11], b14[12], b14[13]]) as i64;
+                cur = cur.wrapping_add(14).wrapping_add(rel as u64);
+                pending_rbx_home_write = true;
+                continue;
+            }
+        }
+        break;
+    }
+    None
+}
+
+pub(crate) fn call_arm64ec_direct_from_context(
+    ec_addr: u64,
+    context: &mut GuestContext,
+) -> Result<(), ()> {
+    if !has_valid_ientry_thunk(ec_addr) {
+        return Err(());
+    }
+    let popped_rip = safe_read_guest_u64(context.gpr[4]).ok_or(())?;
+    let mut tmp = MiniGuestState {
+        gpr: [0; 16],
+        nzcv: 0,
+        gs_base: 0,
+        pf: 0,
+        af: 0,
+        next_rip: popped_rip,
+        image_slide: 0,
+        df_step: 0,
+        smc_epoch_ptr: 0,
+        xmm: [[0; 16]; 16],
+    };
+    sync_guest_to_mini(context, &mut tmp, 0, 0, Some(popped_rip));
+    unsafe { cross86_aot_call_arm64ec(ec_addr, &mut tmp as *mut MiniGuestState) };
+    sync_mini_to_guest(&tmp, context, popped_rip);
+    Ok(())
+}
+
+/// Phase 3.6 external-call callback invoked by `__cross86_aot_to_jit_bridge`.
+///
+/// Fast-paths direct ARM64EC Win32 DLL targets via `__cross86_aot_call_arm64ec` (`$ientry_thunk`);
+/// otherwise runs guest x86-64 / JIT code synchronously via `ThreadState::run_jit_call_until` until
+/// `(return_rip, old_rsp + 8)` and returns `0`, or returns `thunk_sp` on exception/longjmp bailout.
+#[unsafe(export_name = "#cross86_aot_ext_call_bridge")]
+pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
+    target_rip: u64,
+    st_ptr: *mut MiniGuestState,
+) -> u64 {
+    AOT_EXT_CALLS.fetch_add(1, Ordering::Relaxed);
+    if st_ptr.is_null() {
+        strict_abort("Phase 3.6 ext_call bridge entered with null MiniGuestState");
+    }
+    let st = unsafe { &mut *st_ptr };
+    if let Some(ec_target) = resolve_direct_ec_target(target_rip, st) {
+        unsafe { cross86_aot_call_arm64ec(ec_target, st_ptr) };
+        return 0;
+    }
+
+    let teb = current_teb() as u64;
+    let Some((outer_state_ptr, thunk_sp, thread_ptr)) = find_active_deopt_anchor(teb) else {
+        strict_abort("Phase 3.6 ext_call bridge entered without active AotDeoptAnchor");
+    };
+    if outer_state_ptr.is_null() || thunk_sp == 0 || thread_ptr.is_null() {
+        strict_abort("Phase 3.6 ext_call bridge observed null anchor state/thread/thunk_sp");
+    }
+
+    let call_rsp = st.gpr[4];
+    let Some(return_rip) = safe_read_guest_u64(call_rsp) else {
+        let ts = unsafe { &mut *thread_ptr };
+        sync_mini_to_guest(st, &mut ts.context, target_rip);
+        let outer = unsafe { &mut *outer_state_ptr };
+        sync_guest_to_mini(
+            &ts.context,
+            outer,
+            outer.image_slide,
+            outer.smc_epoch_ptr,
+            Some(target_rip),
+        );
+        return thunk_sp;
+    };
+
+    let expected_rsp = call_rsp.wrapping_add(8);
+    let ts = unsafe { &mut *thread_ptr };
+    sync_mini_to_guest(st, &mut ts.context, target_rip);
+    match ts.run_jit_call_until(return_rip, expected_rsp) {
+        Ok(()) => {
+            sync_guest_to_mini(&ts.context, st, st.image_slide, st.smc_epoch_ptr, None);
+            0
+        }
+        Err(()) => {
+            let resume_rip = ts.context.rip;
+            let outer = unsafe { &mut *outer_state_ptr };
+            sync_guest_to_mini(
+                &ts.context,
+                outer,
+                outer.image_slide,
+                outer.smc_epoch_ptr,
+                Some(resume_rip),
+            );
+            thunk_sp
+        }
+    }
 }

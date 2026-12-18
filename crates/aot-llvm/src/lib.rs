@@ -275,14 +275,27 @@ pub fn lift_x86_snippet(
 }
 
 
+/// Standard LLVM IR declaration for Phase 3.6 external-call native/JIT bridge.
+pub const EXT_CALL_DECL: &str = "declare void @__c86_ext_call(i64, ptr) noinline\n";
+
 /// Emit standard LLVM intrinsic declarations needed by translated modules.
 pub fn emit_llvm_declarations(ir: &mut String) {
-    emit_llvm_declarations_ex(ir, true);
+    emit_llvm_declarations_with(ir, true, true);
 }
 
 /// Emit standard LLVM intrinsic declarations, optionally omitting `@__c86_deopt_exit`
 /// when the same module defines it directly.
 pub fn emit_llvm_declarations_ex(ir: &mut String, emit_deopt_decl: bool) {
+    emit_llvm_declarations_with(ir, emit_deopt_decl, true);
+}
+
+/// Emit standard LLVM intrinsic declarations, optionally omitting `@__c86_deopt_exit`
+/// and/or `@__c86_ext_call` when the same module defines them directly.
+pub fn emit_llvm_declarations_with(
+    ir: &mut String,
+    emit_deopt_decl: bool,
+    emit_ext_call_decl: bool,
+) {
     for w in [8, 16, 32, 64] {
         let _ = writeln!(ir, "declare {{i{w}, i1}} @llvm.uadd.with.overflow.i{w}(i{w}, i{w})");
         let _ = writeln!(ir, "declare {{i{w}, i1}} @llvm.sadd.with.overflow.i{w}(i{w}, i{w})");
@@ -321,6 +334,7 @@ pub fn emit_llvm_declarations_ex(ir: &mut String, emit_deopt_decl: bool) {
         let _ = writeln!(ir, "declare <{n} x i{w}> @llvm.abs.v{n}i{w}(<{n} x i{w}>, i1)");
     }
     if emit_deopt_decl { ir.push_str(deopt::DEOPT_EXIT_DECL); }
+    if emit_ext_call_decl { ir.push_str(EXT_CALL_DECL); }
     abi::emit_early_exit_spill_helper(ir);
     let _ = writeln!(ir, "!0 = !{{!\"branch_weights\", i32 2000, i32 1}}");
     let _ = writeln!(ir, "!1 = !{{}}");

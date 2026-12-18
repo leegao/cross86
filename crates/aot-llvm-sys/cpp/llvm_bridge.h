@@ -19,6 +19,8 @@ typedef struct C86LlvmResult {
 // Linked LLVM version queries (Phase 0.1 toolchain pin).
 int32_t c86_llvm_version_major(void);
 const char* c86_llvm_version_string(void);
+// Returns 1 if LLVM was built with the custom Cross86Aot calling convention (cc 124), else 0.
+int32_t c86_llvm_supports_cross86_aot_cc(void);
 
 // Initialize AArch64 LLVM target (idempotent, thread-safe).
 void c86_llvm_init_aarch64(void);

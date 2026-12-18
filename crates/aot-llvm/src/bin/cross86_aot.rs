@@ -8,10 +8,9 @@ use std::time::Instant;
 
 use aot_cfg::PeImage;
 use aot_llvm::{
-    EmitLinkage, SuperBlockMetadata, TranslateOptions, aot_jit, emit_llvm_declarations,
-    emit_llvm_declarations_ex, extract_post_call_continuations, fast_abi_param_types,
-    fast_abi_ret_type_ex, is_cross_shard_fast_eligible_ex, toolchain,
-    translate_superblock_with_meta,
+    EmitLinkage, SuperBlockMetadata, TranslateOptions, aot_jit, emit_llvm_declarations_with,
+    extract_post_call_continuations, fast_abi_param_types, fast_abi_ret_type_ex,
+    is_cross_shard_fast_eligible_ex, toolchain, translate_superblock_with_meta,
 };
 
 /// Entry flags in `.c86meta`:
@@ -292,7 +291,7 @@ fn run() -> Result<(), String> {
         );
     }
 
-    if v2_deopt && !keep_continuations {
+    if (v2_deopt || use_v2_ir) && !keep_continuations {
         enable_continuations = false;
     }
     let input_pe = positional[0];
@@ -608,6 +607,7 @@ fn run() -> Result<(), String> {
         v2_rai_bare_ret,
         v2_c86meta,
         v2_deopt,
+        use_v2_ir,
         fn_shape_ids: &fn_shape_ids,
         use_aot_jit,
         enable_rcpc2,
@@ -749,7 +749,16 @@ fn run() -> Result<(), String> {
         let mut meta_ir = String::new();
         writeln!(meta_ir, "; cross86-aot ARM64EC metadata module for {input_pe}").unwrap();
         writeln!(meta_ir, "target triple = \"{target_triple}\"\n").unwrap();
-        emit_meta_sections(&mut meta_ir, &pe, &entries, true, enable_rcpc2, v2_c86meta, v2_deopt);
+        emit_meta_sections(
+            &mut meta_ir,
+            &pe,
+            &entries,
+            true,
+            enable_rcpc2,
+            v2_c86meta,
+            v2_deopt,
+            v2_deopt || use_v2_ir,
+        );
         let compile_out = aot_llvm_sys::compile_ir_ex(
             &meta_ir,
             target_triple,
@@ -889,6 +898,7 @@ fn emit_meta_sections(
     enable_rcpc2: bool,
     v2_c86meta: bool,
     v2_deopt: bool,
+    emit_ext_call_stub: bool,
 ) {
     if v2_deopt {
         // Unknown #63: Cross-DLL deopt handler pointer (patched by aot_loader at DLL load time)
@@ -897,6 +907,15 @@ fn emit_meta_sections(
         writeln!(ir, "define dso_local void @__c86_deopt_exit(i64 %target_rip) naked noinline cold noreturn uwtable {{").unwrap();
         writeln!(ir, "  call void asm sideeffect \"adrp x16, c86_deopt_handler_ptr\\0Aldr x16, [x16, :lo12:c86_deopt_handler_ptr]\\0Abr x16\", \"\"()").unwrap();
         writeln!(ir, "  unreachable").unwrap();
+        writeln!(ir, "}}\n").unwrap();
+    }
+    if emit_ext_call_stub {
+        // Phase 3.6: Cross-DLL external-call bridge pointer (patched by aot_loader at DLL load time)
+        // + 3-instruction unmangled naked tail-call stub to `__cross86_aot_to_jit_bridge(target_rip, state)`.
+        writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8\n").unwrap();
+        writeln!(ir, "define dso_local void @__c86_ext_call(i64 %target_rip, ptr %state) naked noinline uwtable {{").unwrap();
+        writeln!(ir, "  call void asm sideeffect \"adrp x16, c86_ext_call_handler_ptr\\0Aldr x16, [x16, :lo12:c86_ext_call_handler_ptr]\\0Abr x16\", \"\"()").unwrap();
+        writeln!(ir, "  ret void").unwrap();
         writeln!(ir, "}}\n").unwrap();
     }
     if emit_decls && !v2_c86meta {
@@ -1009,6 +1028,10 @@ fn emit_meta_sections(
         used_ptrs.push("ptr @c86_deopt_handler_ptr");
         used_ptrs.push("ptr @__c86_deopt_exit");
     }
+    if emit_ext_call_stub {
+        used_ptrs.push("ptr @c86_ext_call_handler_ptr");
+        used_ptrs.push("ptr @__c86_ext_call");
+    }
     writeln!(
         ir,
         "@llvm.used = appending global [{} x ptr] [{}], section \"llvm.metadata\"\n",
@@ -1042,6 +1065,7 @@ struct ShardCompileContext<'a> {
     v2_rai_bare_ret: bool,
     v2_c86meta: bool,
     v2_deopt: bool,
+    use_v2_ir: bool,
     fn_shape_ids: &'a BTreeMap<u64, (u8, u16)>,
     use_aot_jit: bool,
     enable_rcpc2: bool,
@@ -1421,7 +1445,7 @@ fn compile_shard(
                 }
             }
             ir.push_str(&ext_decls);
-            emit_llvm_declarations(&mut ir);
+            emit_llvm_declarations_with(&mut ir, true, true);
             if ir.contains("!invariant.load !99") {
                 let _ = writeln!(ir, "!99 = !{{}}");
             }
@@ -1450,8 +1474,18 @@ fn compile_shard(
         }
     } else {
         dedup_and_sort_meta_entries(&mut entries);
-        emit_meta_sections(&mut ir, ctx.pe, &entries, false, ctx.enable_rcpc2, ctx.v2_c86meta, ctx.v2_deopt);
-        emit_llvm_declarations_ex(&mut ir, !ctx.v2_deopt);
+        let emit_ext_call_stub = ctx.v2_deopt || ctx.use_v2_ir;
+        emit_meta_sections(
+            &mut ir,
+            ctx.pe,
+            &entries,
+            false,
+            ctx.enable_rcpc2,
+            ctx.v2_c86meta,
+            ctx.v2_deopt,
+            emit_ext_call_stub,
+        );
+        emit_llvm_declarations_with(&mut ir, !ctx.v2_deopt, !emit_ext_call_stub);
         if ir.contains("!invariant.load !99") {
             let _ = writeln!(ir, "!99 = !{{}}");
         }

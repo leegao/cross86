@@ -90,24 +90,71 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", llvm_lib.display());
     println!("cargo:rustc-link-lib=static=c86_llvm_bridge");
 
-    let mut llvm_names: Vec<String> = fs::read_dir(&llvm_lib)
-        .expect("failed to read LLVM lib dir")
-        .map(|e| e.expect("failed to read entry in LLVM lib dir"))
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("libLLVM") && name.ends_with(".a") {
-                Some(name[3..name.len() - 2].to_string())
-            } else {
-                None
+    let mut llvm_names: Vec<String> = Vec::new();
+    let llvm_config = PathBuf::from(&llvm_dir).join("bin").join("llvm-config");
+    if llvm_config.is_file() {
+        let out = Command::new(&llvm_config)
+            .args([
+                "--link-static",
+                "--libs",
+                "aarch64",
+                "core",
+                "irreader",
+                "passes",
+                "asmparser",
+                "support",
+                "target",
+                "targetparser",
+                "mc",
+                "bitwriter",
+                "object",
+                "analysis",
+                "scalaropts",
+                "ipo",
+                "vectorize",
+                "instcombine",
+                "transformutils",
+                "codegen",
+                "selectiondag",
+                "asmprinter",
+                "globalisel",
+                "mcdisassembler",
+            ])
+            .output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for tok in stdout.split_whitespace() {
+                    if let Some(lib) = tok.strip_prefix("-l") {
+                        let static_candidate = llvm_lib.join(format!("lib{lib}.a"));
+                        if static_candidate.is_file() {
+                            llvm_names.push(lib.to_string());
+                        }
+                    }
+                }
             }
-        })
-        .collect();
+        }
+    }
+    if llvm_names.is_empty() {
+        llvm_names = fs::read_dir(&llvm_lib)
+            .expect("failed to read LLVM lib dir")
+            .map(|e| e.expect("failed to read entry in LLVM lib dir"))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("libLLVM") && name.ends_with(".a") {
+                    Some(name[3..name.len() - 2].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        llvm_names.sort();
+    }
     assert!(
         !llvm_names.is_empty(),
         "no libLLVM*.a static libraries found in {}",
         llvm_lib.display()
     );
-    llvm_names.sort();
     for name in &llvm_names {
         println!("cargo:rustc-link-lib=static:-bundle={name}");
     }

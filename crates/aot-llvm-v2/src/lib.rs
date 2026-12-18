@@ -1368,15 +1368,29 @@ mod tests {
     }
 
     fn disassemble_coff(obj_bytes: &[u8], tag: &str) -> String {
-        let llvm_mingw = std::env::var("CROSS86_LLVM_MINGW")
-            .unwrap_or_else(|_| "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw".to_string());
-        let objdump = format!("{llvm_mingw}/bin/llvm-objdump");
+        let objdump = if let Ok(llvm_mingw) = std::env::var("CROSS86_LLVM_MINGW") {
+            let p = std::path::PathBuf::from(&llvm_mingw)
+                .join("bin")
+                .join("llvm-objdump");
+            assert!(
+                p.is_file(),
+                "CROSS86_LLVM_MINGW='{}' does not contain bin/llvm-objdump",
+                llvm_mingw
+            );
+            p.to_string_lossy().into_owned()
+        } else {
+            "llvm-objdump".to_string()
+        };
         let tmp_path = std::env::temp_dir().join(format!("aot_llvm_v2_{tag}.obj"));
         std::fs::write(&tmp_path, obj_bytes).expect("write temp obj");
         let out = std::process::Command::new(&objdump)
             .args(["-d", tmp_path.to_str().expect("utf8 path")])
             .output()
-            .expect("run llvm-objdump");
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to run '{objdump}' (set CROSS86_LLVM_MINGW or ensure llvm-objdump is on PATH): {e}"
+                )
+            });
         let _ = std::fs::remove_file(&tmp_path);
         assert!(out.status.success(), "llvm-objdump failed");
         String::from_utf8(out.stdout).expect("utf8 disasm")

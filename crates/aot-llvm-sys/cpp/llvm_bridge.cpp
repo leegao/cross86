@@ -94,6 +94,14 @@ extern "C" const char* c86_llvm_version_string(void) {
     return LLVM_VERSION_STRING;
 }
 
+extern "C" int32_t c86_llvm_supports_cross86_aot_cc(void) {
+#ifdef LLVM_HAS_CROSS86_AOT_CC
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 extern "C" void c86_llvm_init_aarch64(void) {
     static std::once_flag flag;
     std::call_once(flag, []() {

@@ -322,7 +322,7 @@ impl ThreadState {
                 return target;
             }
 
-            if crate::aot_loader::try_execute_aot(&mut self.context) {
+            if crate::aot_loader::try_execute_aot(self) {
                 continue;
             }
 
@@ -452,6 +452,63 @@ impl ThreadState {
         ControlFlow::Break(self.deliver_single_step())
     }
 
+    /// Execute guest x86-64/ARM64EC code synchronously inside an external-call bridge
+    /// until control returns cleanly to `(return_rip, expected_rsp)`.
+    pub(crate) fn run_jit_call_until(&mut self, return_rip: u64, expected_rsp: u64) -> Result<(), ()> {
+        loop {
+            if self.context.rip == return_rip && self.context.gpr[4] == expected_rsp {
+                return Ok(());
+            }
+            if self.context.gpr[4] > expected_rsp {
+                return Err(());
+            }
+            match classify_code_target(self.context.rip) {
+                CodeTarget::Arm64Ec(ec_addr) => {
+                    if crate::aot_loader::call_arm64ec_direct_from_context(
+                        ec_addr,
+                        &mut self.context,
+                    )
+                    .is_ok()
+                    {
+                        continue;
+                    }
+                    return Err(());
+                }
+                CodeTarget::X64(address) => self.context.rip = address,
+            }
+
+            if !self.pending_single_step
+                && (self.context.rflags_system & TF) == 0
+                && crate::aot_loader::try_execute_aot(self)
+            {
+                continue;
+            }
+            let runner = Self::ensure_runner(&mut self.runner);
+            let code_write_retry = runner.code_write_retry_pending();
+            let trap_flag_single_step = self.context.rflags_system & TF != 0;
+            let result = {
+                let _callbacks = unsafe { CallbackGuard::enter() };
+                if code_write_retry {
+                    runner.retry_code_write(&mut self.context)
+                } else if trap_flag_single_step {
+                    runner.run_block_single_step(&mut self.context)
+                } else {
+                    runner.run_block_with_prepare(&mut self.context, |runner, context| {
+                        let _callbacks = ntdll::translator_memory_guard();
+                        runner.prepare_block_execution(context)
+                    })
+                }
+                .unwrap_or_else(|error| failure::engine(&self.context, &error))
+            };
+            if self
+                .handle_execution(result, code_write_retry, trap_flag_single_step)
+                .is_break()
+            {
+                return Err(());
+            }
+        }
+    }
+
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
             match classify_code_target(self.context.rip) {
@@ -476,7 +533,10 @@ impl ThreadState {
                 }
             }
 
-            if !self.pending_single_step && (self.context.rflags_system & TF) == 0 && crate::aot_loader::try_execute_aot(&mut self.context) {
+            if !self.pending_single_step
+                && (self.context.rflags_system & TF) == 0
+                && crate::aot_loader::try_execute_aot(self)
+            {
                 continue;
             }
             let runner = Self::ensure_runner(&mut self.runner);
