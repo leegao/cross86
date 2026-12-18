@@ -12,18 +12,35 @@ name: AOT Benchmark (aot-jit vs aot-llvm-O2)
 on:
   workflow_dispatch:
     inputs:
-      exe_name:
-        description: Executable filename inside the downloaded file/archive
+      preset:
+        description: Benchmark preset (or "custom" to use exe_name/exe_url/exe_args below)
         required: false
-        default: coremark.exe
+        default: coremark
+        type: choice
+        options:
+          - coremark
+          - 7zip
+          - stockfish
+          - zstd
+          - cpu-fidelity-suite
+          - custom
+      exe_name:
+        description: "[custom] Executable filename inside the downloaded file/archive"
+        required: false
+        default: ""
         type: string
       exe_url:
-        description: Direct URL to the benchmark .exe (or .zip containing it)
+        description: "[custom] Direct URL to the benchmark .exe (or .zip/.7z archive)"
         required: false
-        default: https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe
+        default: ""
+        type: string
+      exe_args:
+        description: "[custom/override] Optional CLI arguments passed to the .exe (e.g. 'b', 'bench', '-b3')"
+        required: false
+        default: ""
         type: string
       archive:
-        description: Set to "zip" if exe_url points to a .zip archive, otherwise leave empty
+        description: '[custom] Archive format: "zip", "7z", or empty for raw .exe'
         required: false
         default: ""
         type: string
@@ -48,9 +65,83 @@ env:
 
 jobs:
   build-aot-compiler:
-    name: Build cross86_aot compiler
+    name: Build cross86_aot & resolve benchmark target
     runs-on: ubuntu-latest
+    outputs:
+      preset: ${{ steps.target.outputs.preset }}
+      exe_name: ${{ steps.target.outputs.exe_name }}
+      exe_url: ${{ steps.target.outputs.exe_url }}
+      exe_args: ${{ steps.target.outputs.exe_args }}
+      archive: ${{ steps.target.outputs.archive }}
     steps:
+      - name: Resolve benchmark preset
+        id: target
+        env:
+          PRESET: ${{ inputs.preset || 'coremark' }}
+          CUSTOM_NAME: ${{ inputs.exe_name || '' }}
+          CUSTOM_URL: ${{ inputs.exe_url || '' }}
+          CUSTOM_ARGS: ${{ inputs.exe_args || '' }}
+          CUSTOM_ARCHIVE: ${{ inputs.archive || '' }}
+        run: |
+          set -euo pipefail
+          case "$PRESET" in
+            coremark)
+              EXE_NAME="coremark.exe"
+              EXE_URL="https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe"
+              EXE_ARGS=""
+              ARCHIVE=""
+              ;;
+            7zip)
+              EXE_NAME="7za.exe"
+              EXE_URL="https://github.com/ip7z/7zip/releases/download/24.09/7z2409-extra.7z"
+              EXE_ARGS="b"
+              ARCHIVE="7z"
+              ;;
+            stockfish)
+              EXE_NAME="stockfish-windows-x86-64-universal.exe"
+              EXE_URL="https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-windows-x86-64-universal.zip"
+              EXE_ARGS="bench"
+              ARCHIVE="zip"
+              ;;
+            zstd)
+              EXE_NAME="zstd.exe"
+              EXE_URL="https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip"
+              EXE_ARGS="-b3 -i2"
+              ARCHIVE="zip"
+              ;;
+            cpu-fidelity-suite)
+              EXE_NAME="cpu_fidelity_suite.exe"
+              EXE_URL="https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/cpu_fidelity_suite.exe"
+              EXE_ARGS=""
+              ARCHIVE=""
+              ;;
+            custom)
+              EXE_NAME="$CUSTOM_NAME"
+              EXE_URL="$CUSTOM_URL"
+              EXE_ARGS="$CUSTOM_ARGS"
+              ARCHIVE="$CUSTOM_ARCHIVE"
+              if [[ -z "$EXE_NAME" || -z "$EXE_URL" ]]; then
+                echo "ERROR: preset=custom requires both exe_name and exe_url." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "ERROR: unknown preset '$PRESET'" >&2
+              exit 1
+              ;;
+          esac
+          if [[ -n "$CUSTOM_ARGS" ]]; then
+            EXE_ARGS="$CUSTOM_ARGS"
+          fi
+          {
+            echo "preset=$PRESET"
+            echo "exe_name=$EXE_NAME"
+            echo "exe_url=$EXE_URL"
+            echo "exe_args=$EXE_ARGS"
+            echo "archive=$ARCHIVE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved target: preset=$PRESET exe_name=$EXE_NAME exe_args='$EXE_ARGS' archive='$ARCHIVE'"
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -91,7 +182,7 @@ jobs:
           retention-days: 7
 
   aot-compile:
-    name: AOT compile (${{ matrix.mode }})
+    name: AOT compile ${{ needs.build-aot-compiler.outputs.exe_name }} (${{ matrix.mode }})
     needs: [build-aot-compiler]
     runs-on: ubuntu-latest
     strategy:
@@ -112,7 +203,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            python3 curl xz-utils unzip libzstd1 zlib1g
+            python3 curl xz-utils unzip p7zip-full libzstd1 zlib1g
 
       - name: Cache LLVM-MinGW
         id: cache-llvm-mingw
@@ -138,19 +229,27 @@ jobs:
 
       - name: Download benchmark binary
         env:
-          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
-          EXE_URL: ${{ inputs.exe_url || 'https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe' }}
-          ARCHIVE: ${{ inputs.archive || '' }}
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_URL: ${{ needs.build-aot-compiler.outputs.exe_url }}
+          ARCHIVE: ${{ needs.build-aot-compiler.outputs.archive }}
         run: |
           set -euo pipefail
           mkdir -p game
-          if [[ "$ARCHIVE" == "zip" ]]; then
-            curl -fSL -o game/download.zip "$EXE_URL"
-            unzip -o game/download.zip -d game
-            rm game/download.zip
+          if [[ "$ARCHIVE" == "zip" || "$ARCHIVE" == "7z" ]]; then
+            curl -fSL -o "game/download.$ARCHIVE" "$EXE_URL"
+            if [[ "$ARCHIVE" == "zip" ]]; then
+              unzip -o "game/download.zip" -d game
+            else
+              7z x -y "game/download.7z" -ogame
+            fi
+            rm -f "game/download.$ARCHIVE"
             rm -rf game/__MACOSX
             if [[ ! -f "game/$EXE_NAME" ]]; then
-              EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              # Prefer x64/ if present (e.g. 7z2409-extra.7z has both 7za.exe and x64/7za.exe)
+              EXE_PATH="$(find game/x64 -type f -name "$(basename "$EXE_NAME")" -print -quit 2>/dev/null || true)"
+              if [[ -z "$EXE_PATH" ]]; then
+                EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              fi
               EXE_DIR="$(dirname "$EXE_PATH")"
               if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
                 cp -a "$EXE_DIR"/. game/
@@ -163,10 +262,10 @@ jobs:
           fi
           ls -lh game/
 
-      - name: AOT-compile ${{ inputs.exe_name || 'coremark.exe' }} (${{ matrix.mode }})
+      - name: AOT-compile ${{ needs.build-aot-compiler.outputs.exe_name }} (${{ matrix.mode }})
         env:
           CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
-          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
           MODE: ${{ matrix.mode }}
           AOT_BACKEND: ${{ matrix.backend }}
           OPT_LEVEL: ${{ matrix.opt_level }}
@@ -190,15 +289,15 @@ jobs:
         with:
           name: benchmark-aot-${{ matrix.mode }}
           path: |
-            game/${{ inputs.exe_name || 'coremark.exe' }}.aot.dll
+            game/${{ needs.build-aot-compiler.outputs.exe_name }}.aot.dll
             game/compile_seconds_${{ matrix.mode }}.txt
             game/dll_bytes_${{ matrix.mode }}.txt
           if-no-files-found: error
           retention-days: 7
 
   benchmark:
-    name: Benchmark ${{ inputs.exe_name || 'coremark.exe' }} (aot-jit vs aot-llvm-O2)
-    needs: [aot-compile]
+    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (aot-jit vs aot-llvm-O2)
+    needs: [build-aot-compiler, aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -209,26 +308,33 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            python3 curl tar xz-utils zstd unzip xvfb \
+            python3 curl tar xz-utils zstd unzip p7zip-full xvfb \
             libpulse0 libasound2t64 libgl1 libvulkan1 \
             libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
             libxinerama1 libxxf86vm1 libfreetype6 fontconfig procps
 
       - name: Download benchmark binary
         env:
-          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
-          EXE_URL: ${{ inputs.exe_url || 'https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe' }}
-          ARCHIVE: ${{ inputs.archive || '' }}
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_URL: ${{ needs.build-aot-compiler.outputs.exe_url }}
+          ARCHIVE: ${{ needs.build-aot-compiler.outputs.archive }}
         run: |
           set -euo pipefail
           mkdir -p game
-          if [[ "$ARCHIVE" == "zip" ]]; then
-            curl -fSL -o game/download.zip "$EXE_URL"
-            unzip -o game/download.zip -d game
-            rm game/download.zip
+          if [[ "$ARCHIVE" == "zip" || "$ARCHIVE" == "7z" ]]; then
+            curl -fSL -o "game/download.$ARCHIVE" "$EXE_URL"
+            if [[ "$ARCHIVE" == "zip" ]]; then
+              unzip -o "game/download.zip" -d game
+            else
+              7z x -y "game/download.7z" -ogame
+            fi
+            rm -f "game/download.$ARCHIVE"
             rm -rf game/__MACOSX
             if [[ ! -f "game/$EXE_NAME" ]]; then
-              EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              EXE_PATH="$(find game/x64 -type f -name "$(basename "$EXE_NAME")" -print -quit 2>/dev/null || true)"
+              if [[ -z "$EXE_PATH" ]]; then
+                EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              fi
               EXE_DIR="$(dirname "$EXE_PATH")"
               if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
                 cp -a "$EXE_DIR"/. game/
@@ -314,7 +420,8 @@ jobs:
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
           CROSS86_AOT_STRICT: "1"
-          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
           ITERATIONS: ${{ inputs.iterations || '3' }}
           TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '120' }}
         run: |
@@ -339,6 +446,11 @@ jobs:
           cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
           cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
 
+          ARGS_ARR=()
+          if [[ -n "$EXE_ARGS" ]]; then
+            read -ra ARGS_ARR <<< "$EXE_ARGS"
+          fi
+
           run_mode() {
             local mode="$1"
             cp -f "aot_artifacts/${mode}/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
@@ -350,7 +462,7 @@ jobs:
               start_ns=$(date +%s%N)
               (
                 cd game
-                timeout "${TIMEOUT_SECONDS}" wine "$EXE_NAME" 2>&1 | tee "../$log" || true
+                timeout "${TIMEOUT_SECONDS}" wine "$EXE_NAME" "${ARGS_ARR[@]}" 2>&1 | tee "../$log" || true
               )
               end_ns=$(date +%s%N)
               wineserver -k 2>/dev/null || true
@@ -368,13 +480,17 @@ jobs:
 
       - name: Generate benchmark comparison summary
         env:
-          EXE_NAME: ${{ inputs.exe_name || 'coremark.exe' }}
+          PRESET: ${{ needs.build-aot-compiler.outputs.preset }}
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
           ITERATIONS: ${{ inputs.iterations || '3' }}
         run: |
           python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
           import os, statistics, json
 
+          preset = os.environ["PRESET"]
           exe_name = os.environ["EXE_NAME"]
+          exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
           modes = ["aot-jit", "aot-llvm-O2"]
           results = {}
@@ -399,7 +515,8 @@ jobs:
           with open("bench_logs/results.json", "w") as f:
               json.dump(results, f, indent=2)
 
-          print(f"## AOT Benchmark: `{exe_name}` ({iterations} iterations)\n")
+          cmd_str = f"{exe_name} {exe_args}".strip()
+          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, {iterations} iterations)\n")
           print("| Mode | Compile Time (s) | `.aot.dll` Size (MiB) | Min (s) | Median (s) | Mean (s) | Max (s) | Runs (s) |")
           print("|------|-----------------:|----------------------:|--------:|-----------:|---------:|--------:|----------|")
           for mode in modes:
@@ -421,7 +538,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: benchmark-results
+          name: benchmark-results-${{ needs.build-aot-compiler.outputs.preset }}
           path: |
             bench_logs/
             benchmark_summary.md
