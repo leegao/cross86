@@ -4,7 +4,7 @@
 #include <cstring>
 
 static const char* kSampleIR = R"(
-define dso_local i64 @c86_smoke_add_loop(i64 %a, i64 %b, i64 %n) local_unnamed_addr {
+define dso_local i64 @c86_smoke_add_loop(i64 %a, i64 %b, i64 %n) local_unnamed_addr uwtable {
 entry:
   %acc = alloca i64, align 8
   %i = alloca i64, align 8
@@ -32,7 +32,11 @@ exit:
 )";
 
 int main(int argc, char** argv) {
-    const char* out_path = (argc > 1) ? argv[1] : "/working_dir/c_4a0814259d6261f0/artifacts/tmp/smoke_arm64ec.obj";
+    if (argc < 2) {
+        std::fprintf(stderr, "Usage: %s <out.obj>\n", argv[0]);
+        return 1;
+    }
+    const char* out_path = argv[1];
     C86LlvmResult r = c86_llvm_compile_ir(
         kSampleIR,
         std::strlen(kSampleIR),

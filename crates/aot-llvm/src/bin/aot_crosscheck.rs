@@ -1,21 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aot_llvm::{
-    EmitLinkage, TranslateOptions, emit_llvm_declarations, lift_x86_snippet,
+    EmitLinkage, TranslateOptions, emit_llvm_declarations, lift_x86_snippet, toolchain,
     translate_superblock_to_llvm_ir,
 };
-
-const CLANG: &str = "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/clang";
-const OBJCOPY: &str = "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/llvm-objcopy";
-const X64_CLANG: &str =
-    "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/x86_64-w64-mingw32uwp-clang";
-const EC_CLANG: &str =
-    "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/arm64ec-w64-mingw32-clang";
-const RUN_HANGOVER: &str = "/working_dir/c_0df5b0716ec8cf89/hangover_bundle/run_cross86_exe.sh";
 
 #[derive(Debug, Default)]
 struct ParsedCase {
@@ -230,12 +222,18 @@ fn nasm_to_gas_intel(body: &str) -> Option<String> {
     ))
 }
 
-fn assemble_x64(gas: &str, tmp_dir: &Path, id: usize) -> Option<Vec<u8>> {
+fn assemble_x64(
+    clang: &Path,
+    objcopy: &Path,
+    gas: &str,
+    tmp_dir: &Path,
+    id: usize,
+) -> Option<Vec<u8>> {
     let s_path = tmp_dir.join(format!("c_{id}.s"));
     let o_path = tmp_dir.join(format!("c_{id}.o"));
     let bin_path = tmp_dir.join(format!("c_{id}.bin"));
     fs::write(&s_path, gas).ok()?;
-    let st = Command::new(CLANG)
+    let st = Command::new(clang)
         .args(["-target", "x86_64-linux-gnu", "-c"])
         .arg(&s_path)
         .arg("-o")
@@ -245,7 +243,7 @@ fn assemble_x64(gas: &str, tmp_dir: &Path, id: usize) -> Option<Vec<u8>> {
     if !st.status.success() {
         return None;
     }
-    let st2 = Command::new(OBJCOPY)
+    let st2 = Command::new(objcopy)
         .args(["-O", "binary", "--only-section=.text"])
         .arg(&o_path)
         .arg(&bin_path)
@@ -264,7 +262,55 @@ fn sanitize_ident(s: &str) -> String {
 }
 
 fn main() {
-    let tmp_dir = PathBuf::from("/working_dir/c_4a0814259d6261f0/artifacts/tmp/crosscheck_m1");
+    let args: Vec<String> = std::env::args().collect();
+    let mut llvm_mingw_override: Option<String> = None;
+    let mut hangover_override: Option<String> = None;
+    let mut skip_manifest_path = PathBuf::from("crates/aot-llvm/crosscheck_expected_skips.txt");
+    let mut update_skip_manifest = false;
+    for a in args.iter().skip(1) {
+        if let Some(v) = a.strip_prefix("--llvm-mingw=") {
+            llvm_mingw_override = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--hangover-runner=") {
+            hangover_override = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--skip-manifest=") {
+            skip_manifest_path = PathBuf::from(v);
+        } else if a == "--update-skip-manifest" {
+            update_skip_manifest = true;
+        } else {
+            eprintln!("Unknown flag: {a}");
+            std::process::exit(1);
+        }
+    }
+
+    let llvm_mingw_dir = toolchain::require_llvm_mingw(llvm_mingw_override.as_deref())
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    let versions = toolchain::verify_toolchain_versions(&llvm_mingw_dir)
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    let clang_path = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "clang")
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    let objcopy_path = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "llvm-objcopy")
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    let x64_clang_path = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "x86_64-w64-mingw32uwp-clang")
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    let ec_clang_path = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "arm64ec-w64-mingw32-clang")
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    let run_hangover_path = toolchain::require_hangover_runner(hangover_override.as_deref())
+        .unwrap_or_else(|e| { eprintln!("ERROR: {e}"); std::process::exit(1); });
+    eprintln!(
+        "=== aot_crosscheck toolchain: llvm={} lld='{}' runner={} ===",
+        versions.llvm_version,
+        versions.lld_version,
+        run_hangover_path.display()
+    );
+
+    let tmp_dir = std::env::var("CROSS86_TMP_DIR")
+        .map(|d| PathBuf::from(d).join("crosscheck_m1"))
+        .unwrap_or_else(|_| {
+            std::env::current_dir()
+                .expect("failed to resolve current_dir")
+                .join("artifacts/tmp/crosscheck_m1")
+        });
+    // INTENTIONAL: clean stale temp dir before recreating
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -413,6 +459,7 @@ fn main() {
     let mut skipped_asm = 0usize;
     let mut skipped_lift = 0usize;
     let mut skipped_tr: BTreeMap<String, usize> = BTreeMap::new();
+    let mut actual_skips: BTreeSet<String> = BTreeSet::new();
     let mut module_ir = String::new();
 
     for (idx, c) in parsed_cases.into_iter().enumerate() {
@@ -423,32 +470,36 @@ fn main() {
             || c.init_reg.contains_key("rsp")
             || c.expect_reg.contains_key("rsp")
         {
-            // Keep stack tests separate if they expect exact rsp; wait - let's allow stack tests if init_map covers rsp!
             if !c.init_reg.contains_key("rsp") {
+                actual_skips.insert(format!("stack_filter:{}", c.name));
                 continue;
             }
         }
         let Some(gas) = nasm_to_gas_intel(&c.asm_body) else {
             skipped_asm += 1;
+            actual_skips.insert(format!("asm_convert:{}", c.name));
             continue;
         };
-        let Some(code) = assemble_x64(&gas, &tmp_dir, idx) else {
+        let Some(code) = assemble_x64(&clang_path, &objcopy_path, &gas, &tmp_dir, idx) else {
             skipped_asm += 1;
+            actual_skips.insert(format!("asm_assemble:{}", c.name));
             continue;
         };
-        // Strip trailing `ret` (0xC3) before lifting into SuperBlock so AOT doesn't pop from RSP!
         let lift_slice = if code.last() == Some(&0xC3) {
             &code[..code.len() - 1]
         } else {
             &code[..]
         };
         if lift_slice.is_empty() {
+            actual_skips.insert(format!("empty_code:{}", c.name));
             continue;
         }
         let sb = match lift_x86_snippet(lift_slice, 0x2000_0000, c.has_vol_meta) {
             Ok(sb) => sb,
-            Err(_) => {
+            Err(e) => {
                 skipped_lift += 1;
+                let key = e.lines().next().unwrap_or("lift_err").to_string();
+                actual_skips.insert(format!("lift:{}:{}", c.name, key));
                 continue;
             }
         };
@@ -460,7 +511,7 @@ fn main() {
                 has_volatile_metadata: c.has_vol_meta,
                 linkage: EmitLinkage::ExternalArm64ec,
                 omit_declarations: true,
-                                    noinline_thunk_call: false,
+                noinline_thunk_call: false,
                 ..Default::default()
             },
         ) {
@@ -475,8 +526,49 @@ fn main() {
             }
             Err(e) => {
                 let key = e.lines().next().unwrap_or("err").to_string();
-                *skipped_tr.entry(key).or_default() += 1;
+                *skipped_tr.entry(key.clone()).or_default() += 1;
+                actual_skips.insert(format!("translate:{}:{}", c.name, key));
             }
+        }
+    }
+
+    if update_skip_manifest {
+        let mut content = String::from("# Version-controlled expected skips for aot_crosscheck (Phase 0.2)
+");
+        for entry in &actual_skips {
+            writeln!(content, "{entry}").unwrap();
+        }
+        fs::write(&skip_manifest_path, content).expect("failed to write skip manifest");
+        eprintln!(
+            "Updated skip manifest '{}' with {} entries",
+            skip_manifest_path.display(),
+            actual_skips.len()
+        );
+    } else {
+        let manifest_txt = fs::read_to_string(&skip_manifest_path).unwrap_or_else(|e| {
+            eprintln!(
+                "ERROR: missing crosscheck skip manifest '{}' ({e}). Run with --update-skip-manifest to initialize.",
+                skip_manifest_path.display()
+            );
+            std::process::exit(1);
+        });
+        let expected_skips: BTreeSet<String> = manifest_txt
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.to_string())
+            .collect();
+        let unexpected: Vec<&String> = actual_skips.difference(&expected_skips).collect();
+        if !unexpected.is_empty() {
+            eprintln!(
+                "ERROR: {} UNEXPECTED crosscheck skip(s) not listed in '{}':",
+                unexpected.len(),
+                skip_manifest_path.display()
+            );
+            for u in &unexpected {
+                eprintln!("  UNEXPECTED SKIP: {u}");
+            }
+            std::process::exit(1);
         }
     }
 
@@ -694,7 +786,7 @@ typedef struct __attribute__((aligned(16))) {{
     let aot_exe_path = tmp_dir.join("aot_runner.exe");
     fs::write(&aot_c_path, &aot_c).unwrap();
 
-    let link_out = Command::new(EC_CLANG)
+    let link_out = Command::new(&ec_clang_path)
         .args(["-O2"])
         .arg(&aot_c_path)
         .arg(&obj_path)
@@ -887,7 +979,7 @@ int main(void) {{
     );
 
     // 2. cross86 JIT under Hangover 11.16 (skipped if x64 mingw sysroot absent)
-    if false { let st_jit = Command::new(X64_CLANG)
+    if false { let st_jit = Command::new(&x64_clang_path)
         .args(["-O1"])
         .arg(&x64_c_path)
         .arg("-o")
@@ -899,7 +991,7 @@ int main(void) {{
         "x64-mingw clang failed: {}",
         String::from_utf8_lossy(&st_jit.stderr)
     );
-    let jit_run = Command::new("timeout").args(["20", RUN_HANGOVER]).arg(&jit_exe).output().unwrap();
+    let jit_run = Command::new("timeout").arg("20").arg(&run_hangover_path).arg(&jit_exe).output().unwrap();
     println!(
         "=== ORACLE 2: cross86 JIT / Hangover 11.16 (exit={}) ===\n{}",
         jit_run.status.code().unwrap_or(-1),
@@ -907,10 +999,22 @@ int main(void) {{
     ); }
 
     // 3. cross86 LLVM-AOT under Hangover 11.16
-    let aot_run = Command::new("timeout").args(["20", RUN_HANGOVER]).arg(&aot_exe_path).output().unwrap();
+    let aot_run = Command::new("timeout").arg("20").arg(&run_hangover_path).arg(&aot_exe_path).output().unwrap();
     println!(
         "=== ORACLE 3: cross86 LLVM-AOT / Hangover 11.16 (exit={}) ===\n{}",
         aot_run.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&aot_run.stdout)
     );
+    let aot_stdout = String::from_utf8_lossy(&aot_run.stdout);
+    let aot_ok = aot_run.status.success()
+        && aot_stdout.contains("AOT_SUMMARY ")
+        && aot_stdout.contains("fail=0");
+    if !aot_ok {
+        eprintln!(
+            "ERROR: aot_crosscheck Oracle 3 (LLVM-AOT / Hangover) FAILED (aot_exit={:?})\nstderr:\n{}",
+            aot_run.status.code(),
+            String::from_utf8_lossy(&aot_run.stderr)
+        );
+        std::process::exit(1);
+    }
 }

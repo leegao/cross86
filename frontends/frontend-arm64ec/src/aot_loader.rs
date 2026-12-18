@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use runtime::context::GuestContext;
 
@@ -27,6 +27,54 @@ const C86_META_MAGIC: u32 = 0x4d36_3843; // "C86M"
 const C86_META_VERSION: u32 = 1;
 const AOT_FLAG_NATIVE_BODY: u32 = 1 << 0;
 const C86_GLOBAL_FLAG_REQUIRES_RCPC2: u32 = 1 << 1;
+const STATUS_AOT_STRICT_FAILURE: i32 = 0xC000_0001u32 as i32; // STATUS_UNSUCCESSFUL
+
+static AOT_STRICT_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
+
+/// Returns true when `CROSS86_AOT_STRICT=1` (or `true`/`yes`) is set in the process environment.
+/// In strict mode, missing `.aot.dll` for a guest EXE, header/ABI/feature mismatches, or
+/// zero AOT execution hits at termination abort loudly instead of silently falling back to JIT.
+fn is_aot_strict() -> bool {
+    let cached = AOT_STRICT_CACHE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let enabled = match windows_aarch64::config::environment_variable_ascii(b"CROSS86_AOT_STRICT") {
+        Some(val) => {
+            let decoded = String::from_utf16_lossy(&val);
+            let trimmed = decoded.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    };
+    AOT_STRICT_CACHE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    enabled
+}
+
+fn strict_abort(reason: &str) -> ! {
+    let mut msg = String::new();
+    // INTENTIONAL: core::fmt::Write on String is infallible
+    let _ = write!(&mut msg, "CROSS86_AOT_STRICT FATAL: {reason}");
+    ntdll::debug_print(&msg);
+    ntdll::terminate_process(STATUS_AOT_STRICT_FAILURE);
+}
+
+fn utf16_lossy_preview(slice: &[u16]) -> String {
+    let mut out = String::with_capacity(slice.len());
+    for &u in slice {
+        if u == 0 {
+            break;
+        }
+        if u < 0x80 {
+            out.push(u as u8 as char);
+        } else {
+            out.push('?');
+        }
+    }
+    out
+}
 
 /// Check host ARMv8.4-RCPC2 (`ldapur`/`stlur`) support.
 /// Uses `windows_aarch64::host_features()` first (native Windows ARM64 + registry/EL1 query),
@@ -213,12 +261,17 @@ fn build_companion_candidates(full_path: &[u16]) -> Vec<Vec<u16>> {
     candidates
 }
 
-fn try_load_companion_aot(guest_base: u64, full_path: &[u16]) -> Option<AotModuleState> {
+fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -> Option<AotModuleState> {
     let candidates = build_companion_candidates(full_path);
     if candidates.is_empty() {
         return None;
     }
-    let ldr_load_dll_addr = call_checker::native_ntdll_export(b"LdrLoadDll")?;
+    let Some(ldr_load_dll_addr) = call_checker::native_ntdll_export(b"LdrLoadDll") else {
+        if is_aot_strict() {
+            strict_abort("failed to resolve ntdll!LdrLoadDll for companion .aot.dll loading");
+        }
+        return None;
+    };
     type LdrLoadDllFn = unsafe extern "system" fn(
         *const u16,
         *const u32,
@@ -247,17 +300,41 @@ fn try_load_companion_aot(guest_base: u64, full_path: &[u16]) -> Option<AotModul
         }
     }
     if hmod.is_null() {
+        if is_aot_strict() && ends_with_ascii_ci(full_path, b".exe") {
+            let mut msg = String::new();
+            // INTENTIONAL: core::fmt::Write on String is infallible
+            let _ = write!(
+                &mut msg,
+                "missing companion .aot.dll for guest EXE '{}' (expected side-by-side <exe>.aot.dll or <stem>.aot.dll)",
+                utf16_lossy_preview(full_path)
+            );
+            strict_abort(&msg);
+        }
         return None;
     }
 
     let dll_base = hmod as u64;
     let base_ptr = dll_base as *const u8;
     let (meta_ptr, text_va) = unsafe {
-        if base_ptr.cast::<u16>().read() != 0x5a4d {
+        let mz = base_ptr.cast::<u16>().read();
+        if mz != 0x5a4d {
+            if is_aot_strict() {
+                let mut msg = String::new();
+                // INTENTIONAL: core::fmt::Write on String is infallible
+                let _ = write!(&mut msg, "AOT DLL invalid MZ header: expected 0x5a4d, got {mz:#x}");
+                strict_abort(&msg);
+            }
             return None;
         }
         let lfanew = base_ptr.add(0x3c).cast::<u32>().read() as usize;
-        if base_ptr.add(lfanew).cast::<u32>().read() != 0x0000_4550 {
+        let pe_sig = base_ptr.add(lfanew).cast::<u32>().read();
+        if pe_sig != 0x0000_4550 {
+            if is_aot_strict() {
+                let mut msg = String::new();
+                // INTENTIONAL: core::fmt::Write on String is infallible
+                let _ = write!(&mut msg, "AOT DLL invalid PE signature: expected 0x4550, got {pe_sig:#x}");
+                strict_abort(&msg);
+            }
             return None;
         }
         let num_sec = base_ptr.add(lfanew + 6).cast::<u16>().read() as usize;
@@ -279,16 +356,47 @@ fn try_load_companion_aot(guest_base: u64, full_path: &[u16]) -> Option<AotModul
     };
 
     if meta_ptr.is_null() {
+        if is_aot_strict() {
+            strict_abort("AOT DLL missing required .c86meta section");
+        }
         ntdll::debug_print("AOT DLL missing .c86meta section");
         return None;
     }
     let hdr = unsafe { meta_ptr.read() };
     if hdr.magic != C86_META_MAGIC || hdr.version != C86_META_VERSION {
-        ntdll::debug_print("AOT DLL .c86meta magic/version mismatch");
+        let mut msg = String::new();
+        // INTENTIONAL: core::fmt::Write on String is infallible
+        let _ = write!(
+            &mut msg,
+            "AOT DLL .c86meta magic/version mismatch: expected magic={:#x} ver={}, got magic={:#x} ver={}",
+            C86_META_MAGIC, C86_META_VERSION, hdr.magic, hdr.version
+        );
+        if is_aot_strict() {
+            strict_abort(&msg);
+        }
+        ntdll::debug_print(&msg);
+        return None;
+    }
+    if guest_size != 0 && hdr.guest_image_size != 0 && hdr.guest_image_size != guest_size {
+        let mut msg = String::new();
+        // INTENTIONAL: core::fmt::Write on String is infallible
+        let _ = write!(
+            &mut msg,
+            "AOT DLL guest_image_size mismatch (stale .aot.dll?): compiled={:#x}, loaded_pe={:#x}",
+            hdr.guest_image_size, guest_size
+        );
+        if is_aot_strict() {
+            strict_abort(&msg);
+        }
+        ntdll::debug_print(&msg);
         return None;
     }
     if (hdr.flags & C86_GLOBAL_FLAG_REQUIRES_RCPC2) != 0 && !host_supports_rcpc2() {
-        ntdll::debug_print("AOT DLL requires ARMv8.4 RCPC2 (LRCPC >= 2), unsupported on host; falling back to JIT");
+        let msg = "AOT DLL requires ARMv8.4 RCPC2 (LRCPC >= 2), unsupported on host";
+        if is_aot_strict() {
+            strict_abort(msg);
+        }
+        ntdll::debug_print(msg);
         return None;
     }
 
@@ -400,7 +508,7 @@ fn probe_and_register_module(guest_rip: u64) {
     let mod_info = ntdll::module_info_for_address(guest_rip as *const c_void);
     if let Some((guest_base, guest_size, full_path)) = mod_info {
         let guest_end = guest_base.saturating_add(guest_size);
-        let aot = try_load_companion_aot(guest_base, &full_path);
+        let aot = try_load_companion_aot(guest_base, guest_size, &full_path);
         if let Some(ref m) = aot {
             AOT_LOADED_COUNT.fetch_add(1, Ordering::Relaxed);
             AOT_NATIVE_COUNT.fetch_add(m.native_count, Ordering::Relaxed);
@@ -531,7 +639,8 @@ fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(u64, u64, u64
         }
     }
 
-    let idx = entries.binary_search_by_key(&rva, |e| e.guest_rva).ok()?;
+    // INTENTIONAL: RVA not present in sorted .c86meta table -> normal JIT lookup miss
+    let idx = entries.binary_search_by_key(&rva, |e| e.guest_rva).ok()?; // INTENTIONAL: non-entry RVAs legitimately miss sorted AOT table
     if is_entry_invalid(m, idx) {
         return None;
     }
@@ -686,4 +795,7 @@ pub fn log_termination_stats() {
         loaded, neg, native, hits, fhits, smc
     );
     ntdll::debug_print(&msg);
+    if is_aot_strict() && hits == 0 {
+        strict_abort("aot_exec_hits == 0 at process termination (silent JIT fallback detected)");
+    }
 }

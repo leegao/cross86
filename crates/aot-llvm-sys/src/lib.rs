@@ -12,6 +12,8 @@ struct RawResult {
 }
 
 unsafe extern "C" {
+    fn c86_llvm_version_major() -> c_int;
+    fn c86_llvm_version_string() -> *const c_char;
     fn c86_llvm_init_aarch64();
     fn c86_llvm_compile_ir_ex(
         ir_text: *const c_char,
@@ -29,6 +31,21 @@ unsafe extern "C" {
 pub struct CompileOutput {
     pub object_bytes: Vec<u8>,
     pub optimized_ir: String,
+}
+
+/// Returns the major version of the statically linked LLVM library (expected: 21).
+pub fn llvm_version_major() -> i32 {
+    unsafe { c86_llvm_version_major() }
+}
+
+/// Returns the full version string of the statically linked LLVM library (e.g. `"21.1.8"`).
+pub fn llvm_version_string() -> String {
+    let ptr = unsafe { c86_llvm_version_string() };
+    if ptr.is_null() {
+        "unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+    }
 }
 
 pub fn init_aarch64() {
@@ -54,6 +71,9 @@ pub fn compile_ir_ex(
     has_volatile_metadata: bool,
     run_cross86_passes: bool,
 ) -> Result<CompileOutput, String> {
+    if target_triple.is_empty() {
+        return Err("target_triple must not be empty".to_string());
+    }
     let c_triple = CString::new(target_triple).map_err(|e| e.to_string())?;
     let c_cpu = CString::new(cpu).map_err(|e| e.to_string())?;
     let c_features = CString::new(features).map_err(|e| e.to_string())?;
@@ -72,20 +92,21 @@ pub fn compile_ir_ex(
     };
 
     let result = if raw.ok != 0 {
-        let object_bytes = if raw.obj_data.is_null() || raw.obj_len == 0 {
-            Vec::new()
+        if raw.obj_data.is_null() || raw.obj_len == 0 {
+            Err("LLVM reported ok=1 but emitted 0 object bytes".to_string())
         } else {
-            unsafe { std::slice::from_raw_parts(raw.obj_data, raw.obj_len).to_vec() }
-        };
-        let optimized_ir = if raw.opt_ir.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(raw.opt_ir).to_string_lossy().into_owned() }
-        };
-        Ok(CompileOutput {
-            object_bytes,
-            optimized_ir,
-        })
+            let object_bytes =
+                unsafe { std::slice::from_raw_parts(raw.obj_data, raw.obj_len).to_vec() };
+            let optimized_ir = if raw.opt_ir.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(raw.opt_ir).to_string_lossy().into_owned() }
+            };
+            Ok(CompileOutput {
+                object_bytes,
+                optimized_ir,
+            })
+        }
     } else {
         let msg = if raw.error_msg.is_null() {
             "unknown LLVM error".to_string()
@@ -104,9 +125,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_llvm_version_pinned_21() {
+        assert_eq!(llvm_version_major(), 21, "expected LLVM 21.x");
+        assert!(
+            llvm_version_string().starts_with("21."),
+            "unexpected LLVM version string: {}",
+            llvm_version_string()
+        );
+    }
+
+    #[test]
+    fn test_missing_uwtable_fails_loud() {
+        let ir = r#"
+define dso_local i64 @c86_no_uwtable(i64 %x) {
+entry:
+  ret i64 %x
+}
+"#;
+        let err = compile_ir(ir, "arm64ec-pc-windows-msvc", "generic", "", 2)
+            .err()
+            .expect("missing uwtable MUST fail loud");
+        assert!(
+            err.contains("uwtable"),
+            "error should mention uwtable, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_invalid_ir_fails_verify_module_loud() {
+        let ir = r#"
+define dso_local i64 @c86_bad_ir(i64 %x) uwtable {
+entry:
+  %bad = add i64 %x, %undefined_ssa_val
+  ret i64 %bad
+}
+"#;
+        let err = compile_ir(ir, "arm64ec-pc-windows-msvc", "generic", "", 2)
+            .err()
+            .expect("invalid IR MUST fail loud");
+        assert!(
+            err.contains("parse failed") || err.contains("verifyModule"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn test_emit_arm64ec_coff_o2() {
         let ir = r#"
-define dso_local i64 @c86_test_fn(i64 %x, i64 %y) {
+define dso_local i64 @c86_test_fn(i64 %x, i64 %y) uwtable {
 entry:
   %sum = add i64 %x, %y
   %doubled = shl i64 %sum, 1
@@ -123,11 +189,8 @@ entry:
 
     #[test]
     fn test_cross86_flag_simplify_pass_interblock() {
-        // BB0 computes dead flag value (%dead_flag = xor %x, 12345) and stores into %nzcv;
-        // both branches BB1 and BB2 unconditionally overwrite %nzcv before reading it in BB3.
-        // Running Cross86FlagSimplifyPass alone (opt_level=0) MUST eliminate the BB0 store and %dead_flag!
         let ir = r#"
-define dso_local i64 @c86_flag_test(i64 %x, i1 %cond) {
+define dso_local i64 @c86_flag_test(i64 %x, i1 %cond) uwtable {
 entry:
   %nzcv = alloca i64, align 8
   %dead_flag = xor i64 %x, 12345
@@ -164,7 +227,7 @@ merge:
     #[test]
     fn test_cross86_tso_relax_pass_gating() {
         let ir = r#"
-define dso_local i64 @c86_tso_test(ptr %p1, ptr %p2) {
+define dso_local i64 @c86_tso_test(ptr %p1, ptr %p2) uwtable {
 entry:
   %v1 = load atomic i64, ptr %p1 acquire, align 8
   %v2 = load atomic i64, ptr %p2 acquire, align 8, !cross86.volatile_mem !0
@@ -174,7 +237,6 @@ entry:
 }
 !0 = !{}
 "#;
-        // Case A: has_volatile_metadata == false -> MUST refuse to relax ANY acquire/release!
         let strict = compile_ir_ex(ir, "arm64ec-pc-windows-msvc", "generic", "+lse", 0, false, true)
             .expect("strict TSO pass failed");
         assert_eq!(
@@ -190,7 +252,6 @@ entry:
             strict.optimized_ir
         );
 
-        // Case B: has_volatile_metadata == true -> relaxes untagged load/store, preserves !cross86.volatile_mem!
         let relaxed = compile_ir_ex(ir, "arm64ec-pc-windows-msvc", "generic", "+lse", 0, true, true)
             .expect("relaxed TSO pass failed");
         assert_eq!(
@@ -209,10 +270,9 @@ entry:
 
     #[test]
     fn test_cross86_ctx_lower_pass_lazy_hoist() {
-        // Case A: needs_ctx == false -> ZERO TEB loads!
         let ir_no_ctx = r#"
 declare ptr @__cross86_get_ctx()
-define dso_local i64 @c86_no_ctx(i64 %a, i64 %b) {
+define dso_local i64 @c86_no_ctx(i64 %a, i64 %b) uwtable {
 entry:
   %r = add i64 %a, %b
   ret i64 %r
@@ -226,10 +286,9 @@ entry:
             out_no.optimized_ir
         );
 
-        // Case B: needs_ctx == true (3 calls across 2 blocks/loop) -> EXACTLY 1 hoisted entry TEB load!
         let ir_with_ctx = r#"
 declare ptr @__cross86_get_ctx()
-define dso_local i64 @c86_with_ctx(i64 %n) {
+define dso_local i64 @c86_with_ctx(i64 %n) uwtable {
 entry:
   %c0 = call ptr @__cross86_get_ctx()
   %v0 = load i64, ptr %c0, align 8
@@ -284,7 +343,7 @@ target triple = "arm64ec-pc-windows-msvc"
 define internal %FastRet5 @callee_ccc(
     ptr %ctx, i64 %rsp, i64 %rcx, i64 %rdx, i64 %r8, i64 %r9, i64 %rax, i64 %rbp,
     <2 x i64> %xmm0, <2 x i64> %xmm1, <2 x i64> %xmm2, <2 x i64> %xmm3
-) noinline {
+) noinline uwtable {
 entry:
   %a = add i64 %rcx, %rdx
   %b = xor i64 %r8, %r9
@@ -305,7 +364,7 @@ entry:
 define internal fastcc %FastRet5 @callee_fastcc(
     ptr %ctx, i64 %rsp, i64 %rcx, i64 %rdx, i64 %r8, i64 %r9, i64 %rax, i64 %rbp,
     <2 x i64> %xmm0, <2 x i64> %xmm1, <2 x i64> %xmm2, <2 x i64> %xmm3
-) noinline {
+) noinline uwtable {
 entry:
   %a = add i64 %rcx, %rdx
   %b = xor i64 %r8, %r9
@@ -323,7 +382,7 @@ entry:
   ret %FastRet5 %r5
 }
 
-define dso_local i64 @caller_test(ptr %ctx, i64 %rsp, i64 %x, i64 %y, i64 %z0, i64 %w) {
+define dso_local i64 @caller_test(ptr %ctx, i64 %rsp, i64 %x, i64 %y, i64 %z0, i64 %w) uwtable {
 entry:
   %zv = insertelement <2 x i64> zeroinitializer, i64 %x, i32 0
   %res2 = call fastcc %FastRet5 @callee_fastcc(ptr %ctx, i64 %rsp, i64 %x, i64 %y, i64 %z0, i64 %w, i64 %rsp, i64 %x, <2 x i64> %zv, <2 x i64> %zv, <2 x i64> %zv, <2 x i64> %zv)
@@ -344,18 +403,18 @@ entry:
 "#;
         let out = compile_ir_ex(ir, "arm64ec-pc-windows-msvc", "generic", "", 2, false, false)
             .expect("M5.0 ARM64EC multi-value return compile failed");
-        let tmp_obj = "/tmp/m50_arm64ec_mvret.obj";
-        std::fs::write(tmp_obj, &out.object_bytes).expect("write tmp obj");
+        let tmp_obj = std::env::temp_dir().join("m50_arm64ec_mvret.obj");
+        std::fs::write(&tmp_obj, &out.object_bytes).expect("write tmp obj");
         let dump = std::process::Command::new("llvm-objdump")
-            .args(["-d", "--no-show-raw-insn", tmp_obj])
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(&tmp_obj)
             .output()
             .expect("run llvm-objdump");
-        let _ = std::fs::remove_file(tmp_obj);
+        // INTENTIONAL: best-effort cleanup of temp test object
+        let _ = std::fs::remove_file(&tmp_obj);
         assert!(dump.status.success(), "llvm-objdump failed");
         let asm = String::from_utf8_lossy(&dump.stdout);
-        eprintln!("=== M5.0 ARM64EC Multi-Value Return Disassembly ===\n{asm}");
 
-        // Verify ZERO forbidden ARM64EC registers (x13, x14, x23, x24, x28, w13, w14, w23, w24, w28, v16..v31, q16..q31, d16..d31)
         let forbidden = [
             "x13", "w13", "x14", "w14", "x23", "w23", "x24", "w24", "x28", "w28",
             "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
@@ -368,7 +427,6 @@ entry:
                 continue;
             }
             for reg in forbidden {
-                // Token-boundary check (avoid matching hex offsets)
                 let padded = format!(" {line} ");
                 for tok in padded.split(|c: char| !c.is_alphanumeric()) {
                     assert_ne!(
@@ -382,14 +440,10 @@ entry:
 
     #[test]
     fn test_cross86_tso_relax_layer2_stack_and_rdata() {
-        // 1. Immutable .rdata load is relaxed even with has_volatile_metadata=false;
-        //    untagged general global load MUST stay `acquire`.
-        // 2. Non-escaping local stack-frame slot (`%arg_gpr_4 - 16`) is relaxed;
-        // 3. Escaping stack-frame pointer (stored to global memory) MUST NOT be relaxed!
         let ir_safe = r##"
 target triple = "arm64ec-pc-windows-msvc"
 
-define internal fastcc i64 @"#m6c_safe_stack_and_rdata"(i64 %arg_gpr_4, i64 %global_addr, i64 %rdata_addr) {
+define internal fastcc i64 @"#m6c_safe_stack_and_rdata"(i64 %arg_gpr_4, i64 %global_addr, i64 %rdata_addr) uwtable {
 entry:
   %sp_slot_i = add i64 %arg_gpr_4, -16
   %sp_slot = inttoptr i64 %sp_slot_i to ptr
@@ -408,14 +462,13 @@ entry:
 "##;
         let out_safe = compile_ir_ex(ir_safe, "arm64ec-pc-windows-msvc", "generic", "", 0, false, true)
             .expect("compile_ir_ex safe failed");
-        // Stack store & load relaxed, .rdata load relaxed, ONLY %v_glob stays atomic acquire!
         assert_eq!(out_safe.optimized_ir.matches("load atomic").count(), 1, "only untagged global load should remain atomic:\n{}", out_safe.optimized_ir);
         assert_eq!(out_safe.optimized_ir.matches("store atomic").count(), 0, "non-escaping stack store should be relaxed:\n{}", out_safe.optimized_ir);
 
         let ir_escaping = r##"
 target triple = "arm64ec-pc-windows-msvc"
 
-define internal fastcc i64 @"#m6c_escaping_stack"(i64 %arg_gpr_4, ptr %escape_sink) {
+define internal fastcc i64 @"#m6c_escaping_stack"(i64 %arg_gpr_4, ptr %escape_sink) uwtable {
 entry:
   %sp_slot_i = add i64 %arg_gpr_4, -16
   store i64 %sp_slot_i, ptr %escape_sink, align 8

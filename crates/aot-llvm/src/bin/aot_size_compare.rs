@@ -17,9 +17,13 @@ use aarch64_codegen::{
 };
 use aarch64_ir::{StateSlot, Type, VectorConstantKind};
 use aot_cfg::PeImage;
+use aot_llvm::metrics::{
+    AggregateMetrics, BaselineReport, BinaryBaselineMetrics, StructuralBreakdown,
+    classify_function_structural,
+};
 use aot_llvm::{
-    EmitLinkage, TranslateOptions, emit_llvm_declarations,
-    SuperBlockMetadata, translate_superblock_with_meta,
+    EmitLinkage, SuperBlockMetadata, TranslateOptions, emit_llvm_declarations,
+    translate_superblock_with_meta,
 };
 
 const NOP_WORD: u32 = 0xd503_201f;
@@ -319,8 +323,10 @@ fn classify_jit_words_batch(words: &[u32], tag: &str) -> Result<InsnBreakdown, S
     if words.is_empty() {
         return Ok(InsnBreakdown::default());
     }
-    let tmp_bin = format!("/tmp/jit_words_{tag}.bin");
-    let tmp_elf = format!("/tmp/jit_words_{tag}.elf");
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    let tmp_bin = tmp_dir.join(format!("jit_words_{pid}_{tag}.bin")).to_string_lossy().into_owned();
+    let tmp_elf = tmp_dir.join(format!("jit_words_{pid}_{tag}.elf")).to_string_lossy().into_owned();
     let mut bytes = Vec::with_capacity(words.len() * 4);
     for &w in words {
         bytes.extend_from_slice(&w.to_le_bytes());
@@ -371,9 +377,15 @@ fn classify_jit_words_batch(words: &[u32], tag: &str) -> Result<InsnBreakdown, S
 
 /// Count and classify pure AArch64 instructions per EXACT COFF symbol name (keeping
 /// `#c86_aot_fn_<rva>` outer thunk and `#c86_aot_fn_<rva>_fast` inner body separate!).
+#[derive(Clone, Debug, Default)]
+struct SymbolDisasm {
+    bd: InsnBreakdown,
+    insns: Vec<(String, String)>,
+}
+
 fn count_pure_llvm_insns_exact(
     obj_path: &str,
-) -> Result<BTreeMap<String, InsnBreakdown>, String> {
+) -> Result<BTreeMap<String, SymbolDisasm>, String> {
     let sym_out = Command::new("llvm-objdump")
         .args(["-t", obj_path])
         .output()
@@ -449,7 +461,7 @@ fn count_pure_llvm_insns_exact(
         ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut counts: BTreeMap<String, InsnBreakdown> = BTreeMap::new();
+    let mut counts: BTreeMap<String, SymbolDisasm> = BTreeMap::new();
     let mut text_sec_cursor: usize = 0;
     let mut cur_sec_num: Option<usize> = None;
     let mut cur_sym: Option<String> = None;
@@ -457,7 +469,7 @@ fn count_pure_llvm_insns_exact(
 
     let flush = |sym: &mut Option<String>,
                  insns: &mut Vec<(String, String)>,
-                 map: &mut BTreeMap<String, InsnBreakdown>| {
+                 map: &mut BTreeMap<String, SymbolDisasm>| {
         if let Some(name) = sym.take() {
             if name.starts_with("#c86_aot_fn_") || name.starts_with("c86_aot_fn_") {
                 while let Some((last_m, _)) = insns.last() {
@@ -470,7 +482,8 @@ fn count_pure_llvm_insns_exact(
                 let entry = map.entry(name).or_default();
                 for (m, ops) in insns.drain(..) {
                     if !m.starts_with("udf") && !m.starts_with('.') {
-                        entry.record(&m, &ops);
+                        entry.bd.record(&m, &ops);
+                        entry.insns.push((m, ops));
                     }
                 }
             } else {
@@ -533,9 +546,11 @@ fn count_pure_llvm_insns_exact(
 struct FnRow {
     rva: u32,
     guest_bytes: u32,
+    x86_insns: usize,
     jit_insns: usize,
     unthunked_insns: usize,
     thunk_insns: usize,
+    structural: StructuralBreakdown,
     has_normal_return: bool,
 }
 
@@ -586,7 +601,7 @@ fn print_pareto(label: &str, jit: usize, unthunked: usize, thunks: usize) {
     }
 }
 
-fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
+fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMetrics>, String> {
     let pe = PeImage::load(pe_path)?;
     let all_funcs = pe.build_logical_functions();
     let total_pe_funcs = all_funcs.len();
@@ -662,7 +677,7 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
 
     let mut llvm_ir = String::new();
     writeln!(llvm_ir, "target triple = \"arm64ec-pc-windows-msvc\"\n").unwrap();
-    let mut matched: Vec<(u32, String, u32, usize, bool)> = Vec::new(); // last bool = no_dce (0 unresolved calls)
+    let mut matched: Vec<(u32, String, u32, usize, usize, bool)> = Vec::new(); // (rva, mangled, guest_bytes, x86_insns, jit_insns, no_dce)
     let mut jit_all_words: Vec<u32> = Vec::new();
     let mut jit_fullret_words: Vec<u32> = Vec::new();
     let mut jit_fail = 0usize;
@@ -684,15 +699,21 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
             .copied()
             .unwrap_or(f.spans[0]);
         let guest_size = primary_span.1.saturating_sub(primary_span.0);
-        let fallback_spec = aot_cfg::compute_single_fn_fast_abi(sb);
-        let self_fast = fast_specs.get(&guest_va).unwrap_or(&fallback_spec);
+        let self_fast = fast_specs.get(&guest_va).ok_or_else(|| {
+            format!(
+                "invariant violation: lifted function {guest_va:#x} ({sym}) missing from module fast_specs"
+            )
+        })?;
         let fast_callees_opt = if !fast_callees.is_empty() {
             Some(&fast_callees)
         } else {
             None
         };
-        let default_meta = SuperBlockMetadata::default();
-        let fn_meta = lifted_metas.get(&guest_va).unwrap_or(&default_meta);
+        let fn_meta = lifted_metas.get(&guest_va).ok_or_else(|| {
+            format!(
+                "invariant violation: lifted function {guest_va:#x} ({sym}) missing from lifted_metas"
+            )
+        })?;
         let Ok(fn_ir) = translate_superblock_with_meta(
             &sym,
             sb,
@@ -741,12 +762,12 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
         llvm_ir.push_str(&fn_ir);
         llvm_ir.push('\n');
         let no_dce_flag = self_fast.has_normal_return && !has_unresolved_call_truncation(sb, &fast_callees);
-        matched.push((root_rva, format!("#{sym}"), guest_size, jit_insns, no_dce_flag));
+        matched.push((root_rva, format!("#{sym}"), guest_size, fn_meta.x86_insns, jit_insns, no_dce_flag));
     }
 
     if matched.is_empty() {
         println!("BINARY {pe_path}: 0 matched functions");
-        return Ok(());
+        return Ok(None);
     }
 
     emit_llvm_declarations(&mut llvm_ir);
@@ -765,51 +786,77 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
         .file_name()
         .unwrap()
         .to_string_lossy();
-    let tmp_obj = format!("/tmp/aot_size_cmp_{bname}.obj");
+    let tmp_obj = std::env::temp_dir().join(format!("aot_size_cmp_{}_{bname}.obj", std::process::id())).to_string_lossy().into_owned();
     std::fs::write(&tmp_obj, &obj_out.object_bytes).map_err(|e| format!("write {tmp_obj}: {e}"))?;
     let llvm_exact = count_pure_llvm_insns_exact(&tmp_obj)?;
     let _ = std::fs::remove_file(&tmp_obj);
 
     let mut rows: Vec<FnRow> = Vec::new();
     let mut tot_guest_bytes: u64 = 0;
+    let mut tot_x86: usize = 0;
     let mut tot_jit: usize = 0;
     let mut tot_unthunked: usize = 0;
     let mut tot_thunk: usize = 0;
+    let mut tot_struct = StructuralBreakdown::default();
 
+    let mut full_guest_bytes: u64 = 0;
+    let mut full_x86: usize = 0;
     let mut full_jit: usize = 0;
     let mut full_unthunked: usize = 0;
     let mut full_thunk: usize = 0;
     let mut full_count: usize = 0;
+    let mut full_struct = StructuralBreakdown::default();
 
     let mut bd_llvm_unthunked_all = InsnBreakdown::default();
     let mut bd_llvm_unthunked_full = InsnBreakdown::default();
     let mut bd_llvm_thunks_all = InsnBreakdown::default();
 
-    for (rva, mangled, gbytes, jit_insns, has_ret) in matched {
+    for (rva, mangled, gbytes, x86_insns, jit_insns, has_ret) in matched {
         let fast_sym = format!("{mangled}_fast");
-        let thunk_bd = llvm_exact.get(&mangled).copied().unwrap_or_default();
-        let fast_bd = llvm_exact.get(&fast_sym).copied().unwrap_or_default();
+        let empty_sd = SymbolDisasm::default();
+        let thunk_sd = llvm_exact.get(&mangled).unwrap_or(&empty_sd); // INTENTIONAL: thunk absent if only _fast emitted
+        let fast_sd = llvm_exact.get(&fast_sym).unwrap_or(&empty_sd); // INTENTIONAL: _fast absent if inlined into outer symbol
+        let thunk_bd = thunk_sd.bd;
+        let fast_bd = fast_sd.bd;
         if thunk_bd.total == 0 && fast_bd.total == 0 {
             continue;
         }
         // When separate_thunks is false, single-caller _fast is inlined into thunk_sym.
-        let (unthunked_insns, thunk_insns) = if cli.separate_thunks {
-            (fast_bd.total, thunk_bd.total)
+        let (unthunked_insns, thunk_insns, fn_struct) = if cli.separate_thunks {
+            let mut s = classify_function_structural(&fast_sd.insns, false);
+            s.add_assign(&classify_function_structural(&thunk_sd.insns, true));
+            (fast_bd.total, thunk_bd.total, s)
         } else if fast_bd.total > 0 {
-            (fast_bd.total, thunk_bd.total)
+            let mut s = classify_function_structural(&fast_sd.insns, false);
+            s.add_assign(&classify_function_structural(&thunk_sd.insns, true));
+            (fast_bd.total, thunk_bd.total, s)
         } else {
-            (thunk_bd.total, 0)
+            let s = classify_function_structural(&thunk_sd.insns, false);
+            (thunk_bd.total, 0, s)
         };
+        assert_eq!(
+            fn_struct.total(),
+            unthunked_insns + thunk_insns,
+            "invariant violation: structural total {} != combined {} for fn {rva:#x}",
+            fn_struct.total(),
+            unthunked_insns + thunk_insns
+        );
+
         tot_guest_bytes += gbytes as u64;
+        tot_x86 += x86_insns;
         tot_jit += jit_insns;
         tot_unthunked += unthunked_insns;
         tot_thunk += thunk_insns;
+        tot_struct.add_assign(&fn_struct);
 
         if has_ret {
             full_count += 1;
+            full_guest_bytes += gbytes as u64;
+            full_x86 += x86_insns;
             full_jit += jit_insns;
             full_unthunked += unthunked_insns;
             full_thunk += thunk_insns;
+            full_struct.add_assign(&fn_struct);
         }
 
         if cli.bloat_breakdown {
@@ -828,9 +875,11 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
         rows.push(FnRow {
             rva,
             guest_bytes: gbytes,
+            x86_insns,
             jit_insns,
             unthunked_insns,
             thunk_insns,
+            structural: fn_struct,
             has_normal_return: has_ret,
         });
     }
@@ -873,8 +922,10 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
         (tot_unthunked + tot_thunk) as f64 / tot_jit.max(1) as f64,
     );
     print_pareto("ALL", tot_jit, tot_unthunked, tot_thunk);
+    println!("{}", tot_struct.summary_line("STRUCT (ALL)", tot_x86));
     if full_count > 0 && full_count < rows.len() {
         print_pareto("100%-REACHABLE / NO-DCE (exact apples-to-apples)", full_jit, full_unthunked, full_thunk);
+        println!("{}", full_struct.summary_line("STRUCT (full)", full_x86));
     }
 
     if cli.bloat_breakdown {
@@ -896,15 +947,17 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
     if cli.detail {
         for r in &rows {
             println!(
-                "  fn 0x{:08x} (x86={:4}B, ret={}): JIT={:5} | Unth={:5} ({:.3}x) | Thunk={:3} | Tot={:5}",
+                "  fn 0x{:08x} (x86={:4}B/{:4}i, ret={}): JIT={:5} | Unth={:5} ({:.3}x) | Thunk={:3} | Tot={:5} | R_x86_hot={:.2}x",
                 r.rva,
                 r.guest_bytes,
+                r.x86_insns,
                 if r.has_normal_return { "Y" } else { "N" },
                 r.jit_insns,
                 r.unthunked_insns,
                 r.unthunked_insns as f64 / r.jit_insns.max(1) as f64,
                 r.thunk_insns,
                 r.unthunked_insns + r.thunk_insns,
+                r.structural.r_x86_hot(r.x86_insns),
             );
         }
     } else {
@@ -925,15 +978,49 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<(), String> {
         }
     }
 
-    let _ = (lift_fail, llvm_fail, jit_fail);
-    Ok(())
+    if lift_fail > 0 || llvm_fail > 0 || jit_fail > 0 {
+        eprintln!(
+            "  [stats] {bname}: lift_fail={lift_fail}, llvm_fail={llvm_fail}, jit_fail={jit_fail}"
+        );
+    }
+    let all_agg = AggregateMetrics {
+        x86_insns: tot_x86,
+        guest_bytes: tot_guest_bytes,
+        jit_insns: tot_jit,
+        unthunked_insns: tot_unthunked,
+        thunk_insns: tot_thunk,
+        combined_insns: tot_unthunked + tot_thunk,
+        structural: tot_struct,
+    };
+    let full_agg = AggregateMetrics {
+        x86_insns: full_x86,
+        guest_bytes: full_guest_bytes,
+        jit_insns: full_jit,
+        unthunked_insns: full_unthunked,
+        thunk_insns: full_thunk,
+        combined_insns: full_unthunked + full_thunk,
+        structural: full_struct,
+    };
+    Ok(Some(BinaryBaselineMetrics {
+        binary: bname.into_owned(),
+        opt_level: opt_str.to_string(),
+        target_features: cli.target_features.to_string(),
+        separate_thunks: cli.separate_thunks,
+        max_funcs: cli.max_funcs,
+        pe_funcs: total_pe_funcs,
+        sampled_funcs: funcs.len(),
+        matched_funcs: rows.len(),
+        full_ret_funcs: full_count,
+        all: all_agg,
+        full_ret: full_agg,
+    }))
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: aot_size_compare [--detail] [--separate-thunks] [--bloat-breakdown] [--relax-tso] [--opt 2|s|z] [--max-funcs N] <pe1.exe> ..."
+            "Usage: aot_size_compare [--detail] [--separate-thunks] [--bloat-breakdown] [--relax-tso] [--rcpc|--rcpc2] [--opt 2] [--max-funcs N] [--emit-json <path>] [--baseline-json <path>] <pe1.exe> ..."
         );
         std::process::exit(1);
     }
@@ -946,43 +1033,129 @@ fn main() {
         opt_level: 2,
         max_funcs: None,
     };
+    let mut emit_json: Option<String> = None;
+    let mut baseline_json: Option<String> = None;
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--detail" => cli.detail = true,
-            "--separate-thunks" => cli.separate_thunks = true,
-            "--bloat-breakdown" => cli.bloat_breakdown = true,
-            "--relax-tso" => cli.relax_tso = true,
-            "--rcpc" => cli.target_features = "+rcpc",
-            "--rcpc2" => cli.target_features = "+rcpc-immo",
-            "--opt" => {
-                i += 1;
-                cli.opt_level = match args.get(i).map(|s| s.as_str()) {
-                    Some("0") => 0,
-                    Some("1") => 1,
-                    Some("2") => 2,
-                    Some("3") => 3,
-                    Some("s") | Some("Os") => 4,
-                    Some("z") | Some("Oz") => 5,
-                    other => {
-                        eprintln!("Unknown --opt value: {other:?}");
+        let arg = args[i].as_str();
+        if let Some(p) = arg.strip_prefix("--emit-json=") {
+            emit_json = Some(p.to_string());
+        } else if let Some(p) = arg.strip_prefix("--baseline-json=") {
+            baseline_json = Some(p.to_string());
+        } else if let Some(v) = arg.strip_prefix("--max-funcs=") {
+            cli.max_funcs = Some(v.parse::<usize>().unwrap_or_else(|e| {
+                eprintln!("Invalid --max-funcs value '{v}': {e}");
+                std::process::exit(1);
+            }));
+        } else {
+            match arg {
+                "--detail" => cli.detail = true,
+                "--separate-thunks" => cli.separate_thunks = true,
+                "--bloat-breakdown" => cli.bloat_breakdown = true,
+                "--relax-tso" => cli.relax_tso = true,
+                "--rcpc" => cli.target_features = "+rcpc",
+                "--rcpc2" => cli.target_features = "+rcpc-immo",
+                "--opt" => {
+                    i += 1;
+                    cli.opt_level = match args.get(i).map(|s| s.as_str()) {
+                        Some("0") => 0,
+                        Some("1") => 1,
+                        Some("2") => 2,
+                        Some("3") => 3,
+                        Some("s") | Some("Os") => 4,
+                        Some("z") | Some("Oz") => 5,
+                        other => {
+                            eprintln!("Unknown --opt value: {other:?}");
+                            std::process::exit(1);
+                        }
+                    };
+                }
+                "--max-funcs" => {
+                    i += 1;
+                    let raw = args.get(i).unwrap_or_else(|| {
+                        eprintln!("Missing value after --max-funcs");
                         std::process::exit(1);
-                    }
-                };
+                    });
+                    cli.max_funcs = Some(raw.parse::<usize>().unwrap_or_else(|e| {
+                        eprintln!("Invalid --max-funcs value '{raw}': {e}");
+                        std::process::exit(1);
+                    }));
+                }
+                "--emit-json" => {
+                    i += 1;
+                    let raw = args.get(i).unwrap_or_else(|| {
+                        eprintln!("Missing path after --emit-json");
+                        std::process::exit(1);
+                    });
+                    emit_json = Some(raw.clone());
+                }
+                "--baseline-json" => {
+                    i += 1;
+                    let raw = args.get(i).unwrap_or_else(|| {
+                        eprintln!("Missing path after --baseline-json");
+                        std::process::exit(1);
+                    });
+                    baseline_json = Some(raw.clone());
+                }
+                other => files.push(other.to_string()),
             }
-            "--max-funcs" => {
-                i += 1;
-                cli.max_funcs = args.get(i).and_then(|s| s.parse().ok());
-            }
-            other => files.push(other.to_string()),
         }
         i += 1;
     }
+
+    let mut report = BaselineReport {
+        schema_version: 1,
+        opt_policy: format!(
+            "-{}",
+            match cli.opt_level {
+                1 => "O1",
+                2 => "O2",
+                3 => "O3",
+                4 => "Os",
+                5 => "Oz",
+                _ => "O0",
+            }
+        ),
+        binaries: Vec::new(),
+    };
+
     for f in files {
-        if let Err(e) = analyze_binary(&f, cli) {
-            eprintln!("ERROR on {f}: {e}");
+        match analyze_binary(&f, cli) {
+            Ok(Some(m)) => report.binaries.push(m),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("ERROR on {f}: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(out_path) = emit_json {
+        if let Some(parent) = std::path::Path::new(&out_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("ERROR creating directory for {out_path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Err(e) = std::fs::write(&out_path, report.to_json_pretty()) {
+            eprintln!("ERROR writing baseline JSON {out_path}: {e}");
             std::process::exit(1);
         }
+        eprintln!("Wrote R_x86 baseline JSON to {out_path}");
+    }
+
+    if let Some(base_path) = baseline_json {
+        let txt = std::fs::read_to_string(&base_path).unwrap_or_else(|e| {
+            eprintln!("ERROR reading baseline JSON {base_path}: {e}");
+            std::process::exit(1);
+        });
+        let base = BaselineReport::from_json_str(&txt).unwrap_or_else(|e| {
+            eprintln!("ERROR parsing baseline JSON {base_path}: {e}");
+            std::process::exit(1);
+        });
+        print!("{}", base.format_diff(&report));
     }
 }

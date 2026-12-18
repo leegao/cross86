@@ -8,11 +8,20 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    println!("cargo:rerun-if-env-changed=CROSS86_LLVM21_DIR");
     let llvm_dir = env::var("CROSS86_LLVM21_DIR").unwrap_or_else(|_| {
-        "/working_dir/c_0df5b0716ec8cf89/third_party/prebuilts/llvm-21".to_string()
+        panic!(
+            "CROSS86_LLVM21_DIR environment variable is required to build aot-llvm-sys \
+             (point it to the prebuilt LLVM 21 directory containing include/ and lib/)"
+        )
     });
     let llvm_inc = PathBuf::from(&llvm_dir).join("include");
     let llvm_lib = PathBuf::from(&llvm_dir).join("lib");
+    assert!(
+        llvm_inc.is_dir() && llvm_lib.is_dir(),
+        "CROSS86_LLVM21_DIR='{}' does not contain include/ and lib/ directories",
+        llvm_dir
+    );
 
     let cpp_dir = manifest_dir.join("cpp");
     for f in [
@@ -24,7 +33,6 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", cpp_dir.join(f).display());
     }
-    println!("cargo:rerun-if-env-changed=CROSS86_LLVM21_DIR");
 
     let bridge_obj = out_dir.join("llvm_bridge.o");
     let passes_obj = out_dir.join("cross86_passes.o");
@@ -74,7 +82,8 @@ fn main() {
 
     let zstd_link = out_dir.join("libzstd.so");
     if !zstd_link.exists() {
-        let _ = symlink("/lib/x86_64-linux-gnu/libzstd.so.1", &zstd_link);
+        // INTENTIONAL: best-effort symlink for Debian Bookworm where libzstd.so.1 exists without libzstd.so
+        let _ = symlink("/lib/x86_64-linux-gnu/libzstd.so.1", &zstd_link); // INTENTIONAL: symlink may already exist from prior build
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
@@ -83,7 +92,7 @@ fn main() {
 
     let mut llvm_names: Vec<String> = fs::read_dir(&llvm_lib)
         .expect("failed to read LLVM lib dir")
-        .filter_map(|e| e.ok())
+        .map(|e| e.expect("failed to read entry in LLVM lib dir"))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("libLLVM") && name.ends_with(".a") {
@@ -93,6 +102,11 @@ fn main() {
             }
         })
         .collect();
+    assert!(
+        !llvm_names.is_empty(),
+        "no libLLVM*.a static libraries found in {}",
+        llvm_lib.display()
+    );
     llvm_names.sort();
     for name in &llvm_names {
         println!("cargo:rustc-link-lib=static:-bundle={name}");

@@ -24,7 +24,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::ScalarToVector => {
-                        let el = ElementSize::decode(aux).unwrap_or(ElementSize::I64);
+                        let el = ElementSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid ElementSize aux {aux:#x} for {op:?}"))?;
                         let w = match el {
                             ElementSize::I8 => 8,
                             ElementSize::I16 => 16,
@@ -40,7 +40,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorMoveScalar => {
-                        let el = ElementSize::decode(aux).unwrap_or(ElementSize::I64);
+                        let el = ElementSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid ElementSize aux {aux:#x} for {op:?}"))?;
                         let v = ctx.load_vec(ops[0]);
                         let lo = ctx.next_tmp();
                         writeln!(ctx.ir, "  {lo} = extractelement <2 x i64> {v}, i32 0").unwrap();
@@ -68,7 +68,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorBroadcast => {
-                        let el = ElementSize::decode(aux).unwrap_or(ElementSize::I32);
+                        let el = ElementSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid ElementSize aux {aux:#x} for {op:?}"))?;
                         let (n, w) = match el {
                             ElementSize::I8 => (16, 8),
                             ElementSize::I16 => (8, 16),
@@ -135,7 +135,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorExtract => {
-                        let _ = VectorExtractOffset::decode(aux)
+                        let _extract_off = VectorExtractOffset::decode(aux)
                             .ok_or_else(|| format!("bad VectorExtractOffset {aux:#x}"))?;
                         let off = (aux & 0xf) as usize;
                         let lo = ctx.load_vec(ops[0]);
@@ -234,7 +234,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorSignMask => {
-                        let el = ElementSize::decode(aux).unwrap_or(ElementSize::I8);
+                        let el = ElementSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid ElementSize aux {aux:#x} for {op:?}"))?;
                         let (n, w) = match el {
                             ElementSize::I8 => (16usize, 8u32),
                             ElementSize::I16 => (8, 16),
@@ -466,7 +466,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorFpSqrt => {
-                        let fsz = FpSize::decode(aux).unwrap_or(FpSize::F32);
+                        let fsz = FpSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid FpSize aux {aux:#x} for {op:?}"))?;
                         let (vty, intr) = match fsz {
                             FpSize::F32 => ("<4 x float>", "@llvm.sqrt.v4f32"),
                             FpSize::F64 => ("<2 x double>", "@llvm.sqrt.v2f64"),
@@ -482,7 +482,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::ScalarFpSqrt => {
-                        let fsz = FpSize::decode(aux).unwrap_or(FpSize::F32);
+                        let fsz = FpSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid FpSize aux {aux:#x} for {op:?}"))?;
                         let (vty, sty, intr) = match fsz {
                             FpSize::F32 => ("<4 x float>", "float", "@llvm.sqrt.f32"),
                             FpSize::F64 => ("<2 x double>", "double", "@llvm.sqrt.f64"),
@@ -563,7 +563,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::ScalarSignedToFp => {
-                        let fsz = FpSize::decode(aux).unwrap_or(FpSize::F32);
+                        let fsz = FpSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid FpSize aux {aux:#x} for {op:?}"))?;
                         let (vty, sty) = match fsz {
                             FpSize::F32 => ("<4 x float>", "float"),
                             FpSize::F64 => ("<2 x double>", "double"),
@@ -610,7 +610,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::ScalarFpConvert => {
-                        let target = FpSize::decode(aux).unwrap_or(FpSize::F32);
+                        let target = FpSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid FpSize aux {aux:#x} for {op:?}"))?;
                         let merge = ctx.load_vec(ops[0]);
                         let inp = ctx.load_vec(ops[1]);
                         let out = ctx.next_tmp();
@@ -648,7 +648,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorFpWiden => {
-                        let half = VectorHalf::decode(aux).unwrap_or(VectorHalf::Lower);
+                        let half = VectorHalf::decode(aux).ok_or_else(|| format!("invariant violation: invalid VectorHalf aux {aux:#x} for {op:?}"))?;
                         let inp = ctx.load_vec(ops[0]);
                         let ic = ctx.next_tmp();
                         let pair = ctx.next_tmp();
@@ -679,7 +679,7 @@ pub(crate) fn try_lower_vector(
                     }
 
                     Opcode::VectorSignedToFp => {
-                        let fsz = FpSize::decode(aux).unwrap_or(FpSize::F32);
+                        let fsz = FpSize::decode(aux).ok_or_else(|| format!("invariant violation: invalid FpSize aux {aux:#x} for {op:?}"))?;
                         let inp = ctx.load_vec(ops[0]);
                         let out = ctx.next_tmp();
                         match fsz {

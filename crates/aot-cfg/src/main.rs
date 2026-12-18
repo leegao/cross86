@@ -1,30 +1,35 @@
 use std::fs;
+use std::path::Path;
 use std::time::Instant;
 
 use aot_cfg::audit_pe_binary;
 
 fn main() {
-    let binaries = [
-        (
-            "d3d11_bc7_sample.exe",
-            "/working_dir/c_0df5b0716ec8cf89/hangover_bundle/proot-qemu/d3d11_bc7_sample.exe",
-        ),
-        (
-            "AIO-Graphics-Test.exe",
-            "/working_dir/c_0df5b0716ec8cf89/build_env_archives/AIO-Graphics-Test.exe",
-        ),
-        (
-            "KittyToy.exe",
-            "/working_dir/c_0df5b0716ec8cf89/artifacts/KittyToy/KittyToy.exe",
-        ),
-    ];
+    let args: Vec<String> = std::env::args().collect();
+    let mut out_path = String::from("artifacts/tmp/safety_report.json");
+    let mut pe_paths: Vec<String> = Vec::new();
+    for a in args.iter().skip(1) {
+        if let Some(p) = a.strip_prefix("--out=") {
+            out_path = p.to_string();
+        } else {
+            pe_paths.push(a.clone());
+        }
+    }
+    if pe_paths.is_empty() {
+        eprintln!("Usage: aot-cfg [--out=<report.json>] <pe1.exe> [pe2.exe ...]");
+        std::process::exit(1);
+    }
 
     let mut json_entries = Vec::new();
     let mut total_funcs = 0usize;
     let mut total_lift_ok = 0usize;
     let mut total_lift_err = 0usize;
 
-    for (name, path) in binaries {
+    for path in &pe_paths {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path.as_str());
         let t0 = Instant::now();
         let rep = audit_pe_binary(name, path).expect("audit failed");
         let elapsed = t0.elapsed().as_secs_f64();
@@ -32,10 +37,7 @@ fn main() {
         total_lift_ok += rep.lift_ok;
         total_lift_err += rep.lift_err;
 
-        println!(
-            "=== {} ({:.2}s) ===",
-            rep.name, elapsed
-        );
+        println!("=== {} ({:.2}s) ===", rep.name, elapsed);
         println!(
             "  pdata={} -> logical={} (multi_span={}, non_empty={}, empty={}), vol_meta={}, rw_code={}",
             rep.raw_pdata_entries,
@@ -85,7 +87,10 @@ fn main() {
             rep.non_empty_functions,
             100.0 * rep.funcs_eligible_best_effort_eh as f64 / rep.non_empty_functions.max(1) as f64
         );
-        println!("  strict_disqualified_reasons: {:?}", rep.funcs_disqualified_strict_reasons);
+        println!(
+            "  strict_disqualified_reasons: {:?}",
+            rep.funcs_disqualified_strict_reasons
+        );
         if !rep.lift_error_kinds.is_empty() {
             println!("  lift_error_kinds: {:?}", rep.lift_error_kinds);
         }
@@ -93,12 +98,19 @@ fn main() {
     }
 
     println!(
-        "\n=== GRAND TOTAL ACROSS ALL 3 BINARIES: logical={}, lift_ok={}, lift_err={} ===",
-        total_funcs, total_lift_ok, total_lift_err
+        "\n=== GRAND TOTAL ACROSS ALL {} BINARIES: logical={}, lift_ok={}, lift_err={} ===",
+        pe_paths.len(),
+        total_funcs,
+        total_lift_ok,
+        total_lift_err
     );
 
+    if let Some(parent) = Path::new(&out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).expect("create report parent dir");
+        }
+    }
     let out_json = format!("[\n{}\n]\n", json_entries.join(",\n"));
-    let out_path = "/working_dir/c_4a0814259d6261f0/artifacts/tmp/safety_report_all3.json";
-    fs::write(out_path, &out_json).expect("write safety report json");
+    fs::write(&out_path, &out_json).expect("write safety report json");
     println!("Wrote machine-readable report to {}", out_path);
 }

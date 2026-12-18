@@ -39,9 +39,12 @@ fn test_m1_scalar_flag_div_gs_tso_and_loop() {
         ("c86_m1_loop_flags", code_loop, false),
     ];
 
-    let out_dir = "/working_dir/c_4a0814259d6261f0/artifacts/tmp/m1_objs";
+    let out_dir_buf = std::env::temp_dir().join("c86_m1_objs");
+    let out_dir = out_dir_buf.to_str().unwrap();
     fs::create_dir_all(out_dir).unwrap();
-    let objdump = "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/llvm-objdump";
+    let llvm_mingw = aot_llvm::toolchain::require_llvm_mingw(None).expect("CROSS86_LLVM_MINGW required");
+    let objdump_path = aot_llvm::toolchain::llvm_mingw_tool(&llvm_mingw, "llvm-objdump").expect("llvm-objdump required");
+    let objdump = objdump_path.to_str().unwrap();
 
     for (name, bytes, vol_meta) in cases {
         let sb = lift_x86_snippet(bytes, 0x14000_1000, vol_meta)

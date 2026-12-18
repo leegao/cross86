@@ -17,3 +17,4 @@ arm64-runner.txt
 crates/crosscheck/harness/harness-x64-linux
 crates/crosscheck/harness/harness-x86-linux
 crates/crosscheck/harness/harness-x86
+artifacts/

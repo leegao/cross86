@@ -1517,11 +1517,13 @@ mod tests {
 
     #[test]
     fn test_universal_fast_abi_100pct_on_bench_rec_call_if_present() {
-        let pe_path = "/working_dir/c_4a0814259d6261f0/artifacts/tmp/benches/bench_rec_call.exe";
-        if !std::path::Path::new(pe_path).exists() {
+        let Ok(pe_path) = std::env::var("CROSS86_BENCH_REC_CALL_PE") else {
+            return;
+        };
+        if !std::path::Path::new(&pe_path).exists() {
             return;
         }
-        let pe = PeImage::load(pe_path).expect("load bench_rec_call.exe");
+        let pe = PeImage::load(&pe_path).expect("load bench_rec_call.exe");
         let funcs = pe.build_logical_functions();
         let lift_opts = LiftOptions {
             memory_order: MemoryOrder::Relaxed,

@@ -1,8 +1,11 @@
 #include "llvm_bridge.h"
 #include "cross86_passes.h"
 
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -11,6 +14,7 @@
 #include "llvm/Analysis/CGSCCPassManager.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
@@ -43,6 +47,53 @@ static C86LlvmResult make_err(const std::string& msg) {
     return r;
 }
 
+static std::string sanitize_tag(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+        if (out.size() >= 64) break;
+    }
+    if (out.empty()) out = "module";
+    return out;
+}
+
+static std::string first_defined_fn_name(const llvm::Module& mod) {
+    for (const llvm::Function& f : mod) {
+        if (!f.isDeclaration()) {
+            return sanitize_tag(f.getName().str());
+        }
+    }
+    return "module";
+}
+
+// Dump failing IR to artifacts/debug/failed_<stage>_<fn>.ll for postmortem inspection.
+static std::string dump_failed_ir(const std::string& stage, const std::string& fn_tag, const std::string& ir_text) {
+    std::error_code ec;
+    std::filesystem::path dir("artifacts/debug");
+    std::filesystem::create_directories(dir, ec);
+    std::filesystem::path out_path = dir / ("failed_" + sanitize_tag(stage) + "_" + sanitize_tag(fn_tag) + ".ll");
+    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    if (ofs) {
+        ofs.write(ir_text.data(), static_cast<std::streamsize>(ir_text.size()));
+        ofs.close();
+        return out_path.string();
+    }
+    return {};
+}
+
+extern "C" int32_t c86_llvm_version_major(void) {
+    return LLVM_VERSION_MAJOR;
+}
+
+extern "C" const char* c86_llvm_version_string(void) {
+    return LLVM_VERSION_STRING;
+}
+
 extern "C" void c86_llvm_init_aarch64(void) {
     static std::once_flag flag;
     std::call_once(flag, []() {
@@ -66,9 +117,15 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
 ) {
     c86_llvm_init_aarch64();
 
-    if (!ir_text || !target_triple) {
-        return make_err("null ir_text or target_triple");
+    if (!ir_text || ir_len == 0) {
+        return make_err("null or empty ir_text");
     }
+    if (!target_triple || target_triple[0] == '\0') {
+        return make_err("null or empty target_triple");
+    }
+
+    const char* cpu_str = (cpu && cpu[0] != '\0') ? cpu : "generic";
+    const char* feat_str = features ? features : "";
 
     llvm::LLVMContext ctx;
     llvm::SMDiagnostic diag;
@@ -78,7 +135,9 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
         std::string err_str;
         llvm::raw_string_ostream os(err_str);
         diag.print("c86_llvm_compile_ir", os);
-        return make_err("IR parse failed: " + os.str());
+        std::string dumped = dump_failed_ir("parse", "module", ir_copy);
+        std::string suffix = dumped.empty() ? "" : (" (dumped to " + dumped + ")");
+        return make_err("IR parse failed: " + os.str() + suffix);
     }
 
     llvm::Triple triple(target_triple);
@@ -97,25 +156,40 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
 
     std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
         triple,
-        cpu ? cpu : "generic",
-        features ? features : "",
+        cpu_str,
+        feat_str,
         opts,
         llvm::Reloc::PIC_,
         std::nullopt,
         cg_opt
     ));
     if (!tm) {
-        return make_err("createTargetMachine returned null");
+        return make_err("createTargetMachine returned null for triple=" + std::string(target_triple) +
+                        " cpu=" + std::string(cpu_str) + " features=" + std::string(feat_str));
     }
 
     mod->setTargetTriple(triple);
     mod->setDataLayout(tm->createDataLayout());
 
+    // Phase 0.2: Unconditional pre-opt IR verification (fatal + .ll dump on failure).
     {
         std::string ver_err;
         llvm::raw_string_ostream os(ver_err);
         if (llvm::verifyModule(*mod, &os)) {
-            return make_err("Pre-opt verifyModule failed: " + os.str());
+            std::string dumped = dump_failed_ir("pre_opt", first_defined_fn_name(*mod), ir_copy);
+            std::string suffix = dumped.empty() ? "" : (" (dumped to " + dumped + ")");
+            return make_err("Pre-opt verifyModule failed: " + os.str() + suffix);
+        }
+    }
+
+    // Phase 0.2: Prevent Unknown #26 (silent .pdata omission) by requiring `uwtable` on every defined function.
+    for (const llvm::Function& f : *mod) {
+        if (!f.isDeclaration() && !f.hasUWTable()) {
+            std::string fn_name = f.getName().str();
+            std::string dumped = dump_failed_ir("missing_uwtable", fn_name, ir_copy);
+            std::string suffix = dumped.empty() ? "" : (" (dumped to " + dumped + ")");
+            return make_err("Invariant violation (Unknown #26): defined function @" + fn_name +
+                            " is missing required `uwtable` attribute" + suffix);
         }
     }
 
@@ -157,10 +231,30 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
         }
         mpm.run(*mod, mam);
 
+        // Phase 0.2: Unconditional post-opt IR verification (fatal + .ll dump on failure).
         std::string ver_err;
         llvm::raw_string_ostream os(ver_err);
         if (llvm::verifyModule(*mod, &os)) {
-            return make_err("Post-opt verifyModule failed: " + os.str());
+            std::string post_ir;
+            llvm::raw_string_ostream ir_os(post_ir);
+            mod->print(ir_os, nullptr);
+            std::string dumped = dump_failed_ir("post_opt", first_defined_fn_name(*mod), post_ir);
+            std::string suffix = dumped.empty() ? "" : (" (dumped to " + dumped + ")");
+            return make_err("Post-opt verifyModule failed: " + os.str() + suffix);
+        }
+    }
+
+    // Re-assert `uwtable` survived optimization passes before backend codegen.
+    for (const llvm::Function& f : *mod) {
+        if (!f.isDeclaration() && !f.hasUWTable()) {
+            std::string fn_name = f.getName().str();
+            std::string post_ir;
+            llvm::raw_string_ostream ir_os(post_ir);
+            mod->print(ir_os, nullptr);
+            std::string dumped = dump_failed_ir("post_opt_missing_uwtable", fn_name, post_ir);
+            std::string suffix = dumped.empty() ? "" : (" (dumped to " + dumped + ")");
+            return make_err("Post-opt invariant violation (Unknown #26): defined function @" + fn_name +
+                            " lost `uwtable` attribute during optimization" + suffix);
         }
     }
 
@@ -178,13 +272,19 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
     }
     codegen_pm.run(*mod);
 
+    if (obj_buf.empty()) {
+        return make_err("LLVM codegen produced a 0-byte object for triple=" + std::string(target_triple) +
+                        " features=" + std::string(feat_str));
+    }
+
     C86LlvmResult res{};
     res.ok = 1;
     res.obj_len = obj_buf.size();
-    res.obj_data = static_cast<uint8_t*>(std::malloc(res.obj_len > 0 ? res.obj_len : 1));
-    if (res.obj_data && res.obj_len > 0) {
-        std::memcpy(res.obj_data, obj_buf.data(), res.obj_len);
+    res.obj_data = static_cast<uint8_t*>(std::malloc(res.obj_len));
+    if (!res.obj_data) {
+        return make_err("malloc failed for emitted object buffer (" + std::to_string(res.obj_len) + " bytes)");
     }
+    std::memcpy(res.obj_data, obj_buf.data(), res.obj_len);
     res.opt_ir_len = opt_ir_str.size();
     res.opt_ir = dup_str(opt_ir_str);
     return res;

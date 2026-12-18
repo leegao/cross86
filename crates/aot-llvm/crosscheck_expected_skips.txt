@@ -1,0 +1,91 @@
+# Version-controlled expected skips for aot_crosscheck (Phase 0.2)
+asm_assemble:alu_adc_sbb
+asm_assemble:alu_alu16_add_sub_cmp
+asm_assemble:branch_call_next_ip_legacy_x86
+asm_assemble:branch_jcxz_x86
+asm_assemble:branch_legacy_control_x86
+asm_assemble:branch_ret16_legacy_x86
+asm_assemble:branch_ret32_legacy_x86
+asm_assemble:logic_logic16_and_or_xor_test
+asm_assemble:logic_rep_string_addr32_count_cmps
+asm_assemble:logic_rep_string_addr32_count_movs
+asm_assemble:logic_test_f7_imm
+asm_assemble:mov_lea_segment_ignored
+asm_assemble:mov_nearby_guest_addresses
+asm_assemble:multiblock_if_else
+asm_assemble:multiblock_if_else_taken
+asm_assemble:stack_leavew_64_stack_address
+asm_assemble:stack_pusha_popa_x86
+asm_assemble:stack_pushf_legacy_x86
+asm_assemble:stack_segment_fsgs_stack_x86
+asm_assemble:stack_segment_stack_x86
+asm_assemble:stack_stack_legacy_x86
+asm_assemble:stack_stack_rm_widths_64
+lift:branch_call_ret:Build(Verification(UnreachableBlock(BlockId(5))))
+lift:branch_jmp_direct:Build(Verification(UnreachableBlock(BlockId(1))))
+lift:logic_test16_ignores_upper_bits:Build(Verification(UnreachableBlock(BlockId(2))))
+lift:logic_test8_ignores_upper_bits:Build(Verification(UnreachableBlock(BlockId(2))))
+lift:mov_mov_segment_selectors:Build(Verification(UnreachableBlock(BlockId(1))))
+lift:rotate_rotate_legacy:Build(Verification(UnreachableBlock(BlockId(1))))
+lift:shift_shift_legacy:Build(Verification(UnreachableBlock(BlockId(1))))
+lift:stack_segment_fsgs_stack_x64:Build(Verification(UnreachableBlock(BlockId(1))))
+stack_filter:bitops_counts
+stack_filter:logic_lods_flags
+stack_filter:logic_xlat_flags
+stack_filter:multiblock_imul_branch_r32_zero_ext
+stack_filter:rflags_popfq
+stack_filter:rflags_pushfq_popfq
+stack_filter:rflags_pushfq_preserves_tf
+stack_filter:shift_shift_cl0_preserves_af
+stack_filter:stack_popfd_x86
+stack_filter:stack_popfw_x86
+stack_filter:stack_push_pop
+stack_filter:vector_vcvtpd2dq_ymm
+stack_filter:vector_vtest_ymm
+stack_filter:vector_ymm_state_transfer
+translate:alu_adc_sbb_8_16:M1 translator unsupported opcode: NarrowAdcNzcv (aux=0x0, ops=[ValueId(24), ValueId(25), ValueId(26)])
+translate:atomic_cmpxchg8b16b:M1 translator unsupported opcode: AtomicCompareExchangePairMem (aux=0x900000003, ops=[ValueId(74), ValueId(75), ValueId(76), ValueId(77), ValueId(12), ValueId(12)])
+translate:atomic_cmpxchg8b16b_flags:M1 translator unsupported opcode: AtomicCompareExchangePairMem (aux=0x90000000b, ops=[ValueId(96), ValueId(97), ValueId(98), ValueId(99), ValueId(0), ValueId(0)])
+translate:atomic_lock_split_boundary:M1 translator unsupported opcode: AtomicNegMem (aux=0x4, ops=[ValueId(29), ValueId(29)])
+translate:bitops_bmi2_pext_pdep:M1 translator unsupported opcode: ParallelBitExtract (aux=0x0, ops=[ValueId(12), ValueId(14)])
+translate:mov_string_segment_override:M1 translator unsupported opcode: StringLoad (aux=0x1, ops=[ValueId(2), ValueId(5), ValueId(6), ValueId(1), ValueId(4)])
+translate:rflags_flag_ops:unsupported ReadState(RflagsSystem)
+translate:rotate_add_rcl_cl0_preserves_cf:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(8), ValueId(12), ValueId(15)])
+translate:rotate_rcl_inverted_carry:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(9), ValueId(10), ValueId(11)])
+translate:rotate_rcl_rcr32_cl_ignore_upper32:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(3), ValueId(7), ValueId(10)])
+translate:rotate_rcl_rcr_cl_preserve_nz_flags:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(10), ValueId(18), ValueId(21)])
+translate:rotate_rcl_rcr_wrapped_count_ro:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(90), ValueId(97), ValueId(99)])
+translate:rotate_rcr_high8_cl:M1 translator unsupported opcode: RotateThroughCarry (aux=0x1, ops=[ValueId(1), ValueId(10), ValueId(13)])
+translate:rotate_rotate_flags_cl:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(28), ValueId(35), ValueId(37)])
+translate:setcc_setcc_all:M1 translator unsupported opcode: ProcessorYield (aux=0x0, ops=[])
+translate:shift_zero_count_zero_ext32:M1 translator unsupported opcode: RotateThroughCarry (aux=0x0, ops=[ValueId(17), ValueId(18), ValueId(20)])
+translate:sse_dpps_masked_nan_inf:M1 translator unsupported opcode: VectorFpDot (aux=0x7f, ops=[ValueId(1), ValueId(1)])
+translate:sse_mxcsr_exceptions:M1 translator unsupported opcode: SetFpMode (aux=0x0, ops=[ValueId(3)])
+translate:sse_sse_compare_minmax_avg:unsupported ReadState(RflagsSystem)
+translate:sse_sse_dot_misc_sse41:M1 translator unsupported opcode: VectorFpDot (aux=0xff, ops=[ValueId(1), ValueId(2)])
+translate:sse_sse_fp_arith:unsupported ReadState(RflagsSystem)
+translate:sse_sse_fp_convert:unsupported ReadState(RflagsSystem)
+translate:sse_sse_horizontal_fp:unsupported ReadState(RflagsSystem)
+translate:sse_sse_lane_misc_sse41:M1 translator unsupported opcode: VectorTest (aux=0x0, ops=[ValueId(2), ValueId(1)])
+translate:sse_sse_move_logic:unsupported ReadState(RflagsSystem)
+translate:sse_sse_mul_misc:unsupported ReadState(RflagsSystem)
+translate:sse_sse_packed_int:unsupported ReadState(RflagsSystem)
+translate:sse_sse_packed_int_more:unsupported ReadState(RflagsSystem)
+translate:sse_sse_packed_int_sse41:unsupported ReadState(RflagsSystem)
+translate:sse_sse_pmovext:unsupported ReadState(RflagsSystem)
+translate:sse_sse_pmuludq_addsub:unsupported ReadState(RflagsSystem)
+translate:sse_sse_round_misc_sse41:M1 translator unsupported opcode: VectorFpRound (aux=0x0, ops=[ValueId(1)])
+translate:sse_sse_scalar_cmp_convert:M1 translator unsupported opcode: SetFpMode (aux=0x0, ops=[ValueId(330)])
+translate:sse_sse_scalar_fp_to_int:M1 translator unsupported opcode: SetFpMode (aux=0x0, ops=[ValueId(25)])
+translate:sse_sse_shuffle:unsupported ReadState(RflagsSystem)
+translate:sse_sse_ssse3_pairwise:unsupported ReadState(RflagsSystem)
+translate:sse_sse_ssse3_sign_align:unsupported ReadState(RflagsSystem)
+translate:unary_lock_neg_not_mem:M1 translator unsupported opcode: AtomicNegMem (aux=0x8100000015, ops=[ValueId(8), ValueId(8)])
+translate:vector_scalar_fp_move_memory_zero_upper:unsupported WriteState(YmmHigh(4))
+translate:vector_scalar_fp_move_register_alias:unsupported WriteState(YmmHigh(0))
+translate:vector_scalar_fp_zero_upper_nep:M1 translator unsupported opcode: ScalarFpFma (aux=0x0, ops=[ValueId(6), ValueId(6), ValueId(3), ValueId(1)])
+translate:vector_vcvtpd2ps_ymm:M1 translator unsupported opcode: VectorFpNarrowPair (aux=0x0, ops=[ValueId(1), ValueId(2)])
+translate:vector_vfmaddsub_alias_product:M1 translator unsupported opcode: VectorFpFma (aux=0x8, ops=[ValueId(3), ValueId(1), ValueId(1)])
+translate:vector_vpabs_ymm:unsupported WriteState(YmmHigh(0))
+translate:vector_vpmaskmovq_ymm_dest_mask_alias:M1 translator unsupported opcode: LoadVectorMasked (aux=0x2100000002, ops=[ValueId(1), ValueId(0), ValueId(0)])
+translate:vector_ymm_exit_spill_publish:unsupported WriteState(YmmHigh(0))

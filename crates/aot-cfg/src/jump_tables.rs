@@ -52,6 +52,8 @@ pub struct LiftedFunction {
     pub immutable_load_ips: BTreeSet<u64>,
     pub msvc_tables: usize,
     pub gcc_tables: usize,
+    /// Exact count of original decoded x86-64 instructions across all blocks (Phase 0.3 R_x86).
+    pub x86_insns: usize,
 }
 
 /// Record any `lea reg, [rip + disp]` base addresses inside `insns` into `reg_bases`.
@@ -513,6 +515,7 @@ pub fn lift_pe_function(
         hardware_apflg: false,
     };
 
+    let x86_insns: usize = storage.iter().map(Vec::len).sum();
     let sb = lift(GuestMode::X86_64, lift_opts, &decoded_blocks).map_err(|e| format!("{e:?}"))?;
     Ok(LiftedFunction {
         sb,
@@ -521,5 +524,6 @@ pub fn lift_pe_function(
         immutable_load_ips,
         msvc_tables,
         gcc_tables,
+        x86_insns,
     })
 }

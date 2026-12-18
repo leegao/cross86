@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
@@ -7,12 +8,9 @@ use std::time::Instant;
 use aot_cfg::PeImage;
 use aot_llvm::{
     EmitLinkage, SuperBlockMetadata, TranslateOptions, emit_llvm_declarations,
-    extract_post_call_continuations, fast_abi_param_types, fast_abi_ret_type, is_cross_shard_fast_eligible,
-    translate_superblock_with_meta,
+    extract_post_call_continuations, fast_abi_param_types, fast_abi_ret_type,
+    is_cross_shard_fast_eligible, toolchain, translate_superblock_with_meta,
 };
-
-const LLD_LINK: &str = "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/lld-link";
-const LLVM_OBJDUMP: &str = "/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/llvm-objdump";
 
 /// Entry flags in `.c86meta`:
 ///   bit 0: AOT_FLAG_NATIVE_BODY (1 = full translated body, 0 = fallback stub)
@@ -69,7 +67,118 @@ struct MetaEntry {
     sym: Option<String>,
 }
 
+fn parse_hex_rva(raw: &str) -> Result<u32, String> {
+    let s = raw.trim();
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex RVA '{raw}': {e}"))
+}
+
+fn parse_rva_list(raw: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            out.push(parse_hex_rva(trimmed)?);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("empty RVA list '{raw}'"));
+    }
+    Ok(out)
+}
+
+fn parse_rva_range(raw: &str) -> Result<(u32, u32, bool), String> {
+    if let Some((lo_s, hi_s)) = raw.split_once("..=") {
+        let lo = parse_hex_rva(lo_s)?;
+        let hi = parse_hex_rva(hi_s)?;
+        if lo > hi {
+            return Err(format!("invalid --bisect-range '{raw}': lo > hi"));
+        }
+        return Ok((lo, hi, true));
+    }
+    if let Some((lo_s, hi_s)) = raw.split_once("..") {
+        let lo = parse_hex_rva(lo_s)?;
+        let hi = parse_hex_rva(hi_s)?;
+        if lo > hi {
+            return Err(format!("invalid --bisect-range '{raw}': lo > hi"));
+        }
+        return Ok((lo, hi, false));
+    }
+    Err(format!(
+        "invalid --bisect-range '{raw}': expected LO..HI or LO..=HI (hex RVAs)"
+    ))
+}
+
+struct BisectFilter {
+    only_rvas: BTreeSet<u32>,
+    exclude_rvas: BTreeSet<u32>,
+    bisect_range: Option<(u32, u32, bool)>,
+}
+
+impl BisectFilter {
+    fn allows(&self, rva: u32) -> bool {
+        if self.exclude_rvas.contains(&rva) {
+            return false;
+        }
+        if !self.only_rvas.is_empty() && !self.only_rvas.contains(&rva) {
+            return false;
+        }
+        if let Some((lo, hi, inclusive)) = self.bisect_range {
+            if inclusive {
+                if rva < lo || rva > hi {
+                    return false;
+                }
+            } else if rva < lo || rva >= hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_active(&self) -> bool {
+        !self.only_rvas.is_empty() || !self.exclude_rvas.is_empty() || self.bisect_range.is_some()
+    }
+}
+
+fn load_fallback_manifest(path: &str) -> Result<BTreeSet<u32>, String> {
+    let txt = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --fallback-manifest '{path}': {e}"))?;
+    let mut allowed = BTreeSet::new();
+    for (line_no, raw) in txt.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let token = line.split_whitespace().next().unwrap_or("");
+        let rva = parse_hex_rva(token).map_err(|e| {
+            format!("fallback manifest '{path}' line {}: {e}", line_no + 1)
+        })?;
+        allowed.insert(rva);
+    }
+    Ok(allowed)
+}
+
+fn resolve_load_config_asm() -> Result<PathBuf, String> {
+    let candidates = [
+        PathBuf::from("frontends/frontend-arm64ec/load-config.S"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../frontends/frontend-arm64ec/load-config.S"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Ok(c);
+        }
+    }
+    Err("could not locate frontends/frontend-arm64ec/load-config.S".to_string())
+}
+
 fn main() {
+    if let Err(e) = run() {
+        eprintln!("ERROR: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
     let t0 = Instant::now();
     let args: Vec<String> = std::env::args().collect();
     let mut positional: Vec<&str> = Vec::new();
@@ -79,11 +188,23 @@ fn main() {
     let mut enable_continuations = true;
     let mut cold_thunks = true;
     let mut enable_rcpc2 = false;
+    let mut strict_no_fallback = false;
+    let mut max_fallbacks: Option<usize> = None;
+    let mut fallback_manifest_path: Option<String> = None;
+    let mut llvm_mingw_override: Option<String> = None;
+    let mut bisect = BisectFilter {
+        only_rvas: BTreeSet::new(),
+        exclude_rvas: BTreeSet::new(),
+        bisect_range: None,
+    };
+
     for a in args.iter().skip(1) {
         if let Some(v) = a.strip_prefix("--shard-size=") {
-            shard_size = v.parse().expect("invalid --shard-size");
+            shard_size = v.parse().map_err(|_| format!("invalid --shard-size='{v}'"))?;
         } else if let Some(v) = a.strip_prefix("--opt=") {
-            opt_level = v.parse().expect("invalid --opt");
+            opt_level = v.parse().map_err(|_| format!("invalid --opt='{v}'"))?;
+        } else if let Some(v) = a.strip_prefix("--llvm-mingw=") {
+            llvm_mingw_override = Some(v.to_string());
         } else if a == "--no-direct-calls" {
             enable_direct_calls = false;
         } else if a == "--no-continuations" {
@@ -92,33 +213,73 @@ fn main() {
             cold_thunks = false;
         } else if a == "--rcpc2" {
             enable_rcpc2 = true;
+        } else if a == "--strict-no-fallback" {
+            strict_no_fallback = true;
+        } else if let Some(v) = a.strip_prefix("--max-fallbacks=") {
+            max_fallbacks = Some(v.parse().map_err(|_| format!("invalid --max-fallbacks='{v}'"))?);
+        } else if let Some(v) = a.strip_prefix("--fallback-manifest=") {
+            fallback_manifest_path = Some(v.to_string());
+        } else if let Some(v) = a.strip_prefix("--only-rva=") {
+            for rva in parse_rva_list(v)? {
+                bisect.only_rvas.insert(rva);
+            }
+        } else if let Some(v) = a.strip_prefix("--exclude-rva=") {
+            for rva in parse_rva_list(v)? {
+                bisect.exclude_rvas.insert(rva);
+            }
+        } else if let Some(v) = a.strip_prefix("--bisect-range=") {
+            bisect.bisect_range = Some(parse_rva_range(v)?);
+        } else if a.starts_with("--") {
+            return Err(format!("unknown flag '{a}'"));
         } else {
             positional.push(a.as_str());
         }
     }
-    let target_features = if enable_rcpc2 { "+rcpc-immo" } else { "" };
 
-    let input_pe = positional
-        .first()
-        .copied()
-        .unwrap_or("/working_dir/c_0df5b0716ec8cf89/hangover_bundle/proot-qemu/d3d11_bc7_sample.exe");
-    let out_dll = positional
-        .get(1)
-        .copied()
-        .unwrap_or("/working_dir/c_4a0814259d6261f0/artifacts/tmp/d3d11_bc7_sample.aot.dll");
+    if positional.len() < 2 {
+        return Err(
+            "Usage: cross86_aot [options] <input.exe> <output.aot.dll>\n\
+             Required env (or CLI): CROSS86_LLVM_MINGW (or --llvm-mingw=<dir>)\n\
+             Fail-loud flags: --strict-no-fallback | --max-fallbacks=N | --fallback-manifest=<path>\n\
+             Bisection flags: --only-rva=0x... | --exclude-rva=0x... | --bisect-range=LO..HI"
+                .to_string(),
+        );
+    }
+
+    let input_pe = positional[0];
+    let out_dll = positional[1];
+
+    // Phase 0.1: Hermetic toolchain resolution & pinned LLVM 21 + lld-link check.
+    let llvm_mingw_dir = toolchain::require_llvm_mingw(llvm_mingw_override.as_deref())?;
+    let versions = toolchain::verify_toolchain_versions(&llvm_mingw_dir)?;
+    let lld_link = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "lld-link")?;
+    let llvm_objdump = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "llvm-objdump")?;
+    let arm64ec_clang = toolchain::llvm_mingw_tool(&llvm_mingw_dir, "arm64ec-w64-mingw32-clang")?;
+    let load_config_asm = resolve_load_config_asm()?;
+
+    let fallback_manifest = match fallback_manifest_path.as_deref() {
+        Some(p) => Some(load_fallback_manifest(p)?),
+        None => None,
+    };
+
+    let target_triple = "arm64ec-pc-windows-msvc";
+    let target_features = if enable_rcpc2 { "+rcpc-immo" } else { "" };
 
     let out_dll_path = PathBuf::from(out_dll);
     if let Some(parent) = out_dll_path.parent() {
-        fs::create_dir_all(parent).unwrap();
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create output dir '{}': {e}", parent.display()))?;
+        }
     }
 
-    let pe = PeImage::load(input_pe).expect("failed to load input PE");
+    let pe = PeImage::load(input_pe)?;
     let funcs = pe.build_logical_functions();
     let leaf_funcs = funcs.iter().filter(|f| f.is_leaf_discovered).count();
     let pdata_funcs = funcs.len() - leaf_funcs;
     let sharded = funcs.len() > shard_size;
     eprintln!(
-        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, writable_code={}, sharded={}, shard_size={}, opt=O{}) ===",
+        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, writable_code={}, sharded={}, shard_size={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
         input_pe,
         pe.raw.len(),
         funcs.len(),
@@ -129,7 +290,11 @@ fn main() {
         pe.has_writable_code_section,
         sharded,
         shard_size,
-        opt_level
+        target_triple,
+        target_features,
+        opt_level,
+        versions.llvm_version,
+        versions.lld_version
     );
 
     aot_llvm_sys::init_aarch64();
@@ -137,7 +302,9 @@ fn main() {
     let mut entries: Vec<MetaEntry> = Vec::with_capacity(funcs.len());
     let mut native_count = 0usize;
     let mut stub_count = 0usize;
-    let mut fallback_reasons: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut bisect_excluded_count = 0usize;
+    let mut fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut fallback_rvas: Vec<(u32, String)> = Vec::new();
     let mut link_objs: Vec<PathBuf> = Vec::new();
     let mut total_obj_bytes: usize = 0;
 
@@ -147,13 +314,16 @@ fn main() {
         EmitLinkage::InternalAotDll
     };
 
-    let mut direct_callees: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
-    let mut lifted_sbs: std::collections::BTreeMap<u64, aarch64_ir::SuperBlock> = std::collections::BTreeMap::new();
-    let mut lifted_metas: std::collections::BTreeMap<u64, SuperBlockMetadata> = std::collections::BTreeMap::new();
+    let mut direct_callees: BTreeMap<u64, String> = BTreeMap::new();
+    let mut lifted_sbs: BTreeMap<u64, aarch64_ir::SuperBlock> = BTreeMap::new();
+    let mut lifted_metas: BTreeMap<u64, SuperBlockMetadata> = BTreeMap::new();
     let imm_ranges = pe.immutable_va_ranges();
     if enable_direct_calls && !pe.has_writable_code_section {
         for f in &funcs {
             let root_rva = f.root_rva;
+            if !bisect.allows(root_rva) {
+                continue;
+            }
             if let Ok(lf) = aot_cfg::lift_pe_function(&pe, f, pe.has_volatile_metadata) {
                 let meta = SuperBlockMetadata::from_lifted(&lf, imm_ranges.clone(), pe.image_base);
                 let sb = lf.sb;
@@ -187,13 +357,15 @@ fn main() {
             }
         }
     }
-    let sb_refs: std::collections::BTreeMap<u64, &aarch64_ir::SuperBlock> =
+    let sb_refs: BTreeMap<u64, &aarch64_ir::SuperBlock> =
         lifted_sbs.iter().map(|(&k, v)| (k, v)).collect();
     let fast_specs = aot_cfg::compute_module_fast_abi(&sb_refs);
-    let fast_callees: std::collections::BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = fast_specs
+    let fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = fast_specs
         .iter()
         .filter_map(|(&va, spec)| {
-            direct_callees.get(&va).map(|sym| (va, (sym.clone(), spec.clone())))
+            direct_callees
+                .get(&va)
+                .map(|sym| (va, (sym.clone(), spec.clone())))
         })
         .collect();
     if !fast_callees.is_empty() {
@@ -205,7 +377,7 @@ fn main() {
     }
     let mut direct_call_sites: usize = 0;
     let mut continuation_count: usize = 0;
-    let sym_to_fast_spec: std::collections::BTreeMap<String, aot_cfg::FastAbiSpec> = fast_callees
+    let sym_to_fast_spec: BTreeMap<String, aot_cfg::FastAbiSpec> = fast_callees
         .values()
         .map(|(sym, spec)| (sym.clone(), spec.clone()))
         .collect();
@@ -215,18 +387,21 @@ fn main() {
 
     for (shard_idx, chunk) in chunks.iter().enumerate() {
         let mut ir = String::new();
-        writeln!(ir, "; cross86-aot ARM64EC shard {shard_idx}/{num_shards} for {input_pe}").unwrap();
-        writeln!(ir, "target triple = \"arm64ec-pc-windows-msvc\"\n").unwrap();
+        writeln!(ir, "; cross86-aot ARM64EC shard {shard_idx}/{num_shards} for {input_pe}")
+            .unwrap();
+        writeln!(ir, "target triple = \"{target_triple}\"\n").unwrap();
         let mut shard_native = 0usize;
-        let mut shard_defined_syms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let shard_vas: std::collections::BTreeSet<u64> = chunk
+        let mut shard_defined_syms: BTreeSet<String> = BTreeSet::new();
+        let shard_vas: BTreeSet<u64> = chunk
             .iter()
             .map(|f| pe.image_base + f.root_rva as u64)
             .collect();
-        let shard_fast_callees: std::collections::BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = if sharded {
+        let shard_fast_callees: BTreeMap<u64, (String, aot_cfg::FastAbiSpec)> = if sharded {
             fast_callees
                 .iter()
-                .filter(|(va, (_, spec))| shard_vas.contains(va) || is_cross_shard_fast_eligible(spec))
+                .filter(|(va, (_, spec))| {
+                    shard_vas.contains(va) || is_cross_shard_fast_eligible(spec)
+                })
                 .map(|(&va, v)| (va, v.clone()))
                 .collect()
         } else {
@@ -248,82 +423,122 @@ fn main() {
                 .iter()
                 .find(|&&(b, _)| b == root_rva)
                 .copied()
+                // INTENTIONAL: logical functions always have at least one span in f.spans
                 .unwrap_or(f.spans[0]);
             let guest_size = primary_span.1.saturating_sub(primary_span.0);
 
+            if !bisect.allows(root_rva) {
+                bisect_excluded_count += 1;
+                entries.push(MetaEntry {
+                    guest_rva: root_rva,
+                    guest_size,
+                    flags,
+                    sym: None,
+                });
+                continue;
+            }
+
             let mut emitted_body = false;
             let guest_va = pe.image_base + root_rva as u64;
+            let from_prepass = lifted_sbs.contains_key(&guest_va);
             let lifted_opt = if let Some(sb) = lifted_sbs.remove(&guest_va) {
-                let meta = lifted_metas.remove(&guest_va).unwrap_or_default();
+                let meta = lifted_metas.remove(&guest_va).ok_or_else(|| {
+                    format!("invariant violation: lifted function {guest_va:#x} ({sym}) missing from lifted_metas")
+                })?;
                 Ok((sb, meta))
             } else {
                 aot_cfg::lift_pe_function(&pe, f, pe.has_volatile_metadata).map(|lf| {
-                    let meta = SuperBlockMetadata::from_lifted(&lf, imm_ranges.clone(), pe.image_base);
+                    let meta =
+                        SuperBlockMetadata::from_lifted(&lf, imm_ranges.clone(), pe.image_base);
                     (lf.sb, meta)
                 })
             };
             let mut fn_continuations: Vec<(u32, u32, String)> = Vec::new();
-            {
-                match lifted_opt {
-                    Ok((sb, fn_meta)) => {
-                        if is_safe_aot_body(&sb) {
-                            let fallback_spec = aot_cfg::compute_single_fn_fast_abi(&sb);
-                            let self_fast = fast_specs.get(&guest_va).unwrap_or(&fallback_spec);
-                            let fast_callees_opt = if !shard_fast_callees.is_empty() {
-                                Some(&shard_fast_callees)
-                            } else {
-                                None
-                            };
-                            match translate_superblock_with_meta(
-                                &sym,
-                                &sb,
-                                TranslateOptions {
-                                    has_volatile_metadata: pe.has_volatile_metadata,
-                                    linkage,
-                                    omit_declarations: true,
-                                    noinline_thunk_call: false,
-                                    enable_continuations,
-                                    cold_thunks,
-                                    external_fast_abi: sharded,
-                                },
-                                self_fast,
-                                fast_callees_opt,
-                                &fn_meta,
-                            ) {
-                                Ok(fn_ir) => {
-                                    direct_call_sites += fn_ir.matches("call fastcc ").count().saturating_sub(1);
-                                    ir.push_str(&fn_ir);
-                                    ir.push('\n');
-                                    flags |= AOT_FLAG_NATIVE_BODY;
-                                    native_count += 1;
-                                    shard_native += 1;
-                                    emitted_body = true;
-                                    shard_defined_syms.insert(sym.clone());
-                                    if enable_continuations && self_fast.needs_ctx_ptr {
-                                        for (cont_va, _) in extract_post_call_continuations(&sb, fast_callees_opt) {
-                                            let cont_rva = cont_va.wrapping_sub(pe.image_base) as u32;
-                                            let cont_size = primary_span.1.saturating_sub(cont_rva).max(1);
-                                            fn_continuations.push((
-                                                cont_rva,
-                                                cont_size,
-                                                format!("c86_aot_cont_{cont_rva:08x}"),
-                                            ));
-                                        }
+            match lifted_opt {
+                Ok((sb, fn_meta)) => {
+                    if is_safe_aot_body(&sb) {
+                        // Phase 0.2: Fail loud if a prepass-lifted function is missing from module fast_specs.
+                        let single_spec_storage;
+                        let self_fast = if from_prepass {
+                            fast_specs.get(&guest_va).ok_or_else(|| {
+                                format!(
+                                    "invariant violation: lifted function {guest_va:#x} ({sym}) missing from module fast_specs"
+                                )
+                            })?
+                        } else {
+                            single_spec_storage = aot_cfg::compute_single_fn_fast_abi(&sb);
+                            &single_spec_storage
+                        };
+                        let fast_callees_opt = if !shard_fast_callees.is_empty() {
+                            Some(&shard_fast_callees)
+                        } else {
+                            None
+                        };
+                        match translate_superblock_with_meta(
+                            &sym,
+                            &sb,
+                            TranslateOptions {
+                                has_volatile_metadata: pe.has_volatile_metadata,
+                                linkage,
+                                omit_declarations: true,
+                                noinline_thunk_call: false,
+                                enable_continuations,
+                                cold_thunks,
+                                external_fast_abi: sharded,
+                            },
+                            self_fast,
+                            fast_callees_opt,
+                            &fn_meta,
+                        ) {
+                            Ok(fn_ir) => {
+                                direct_call_sites +=
+                                    fn_ir.matches("call fastcc ").count().saturating_sub(1);
+                                ir.push_str(&fn_ir);
+                                ir.push('\n');
+                                flags |= AOT_FLAG_NATIVE_BODY;
+                                native_count += 1;
+                                shard_native += 1;
+                                emitted_body = true;
+                                shard_defined_syms.insert(sym.clone());
+                                if enable_continuations && self_fast.needs_ctx_ptr {
+                                    for (cont_va, _) in
+                                        extract_post_call_continuations(&sb, fast_callees_opt)
+                                    {
+                                        let cont_rva =
+                                            cont_va.wrapping_sub(pe.image_base) as u32;
+                                        let cont_size =
+                                            primary_span.1.saturating_sub(cont_rva).max(1);
+                                        fn_continuations.push((
+                                            cont_rva,
+                                            cont_size,
+                                            format!("c86_aot_cont_{cont_rva:08x}"),
+                                        ));
                                     }
                                 }
-                                Err(e) => {
-                                    let key = e.split_whitespace().take(8).collect::<Vec<_>>().join(" ");
-                                    *fallback_reasons.entry(key).or_insert(0) += 1;
-                                }
                             }
-                        } else {
-                            *fallback_reasons.entry("unsafe_terminator(trap/syscall)".to_string()).or_insert(0) += 1;
+                            Err(e) => {
+                                let key = e
+                                    .split_whitespace()
+                                    .take(8)
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                *fallback_reasons.entry(key.clone()).or_insert(0) += 1;
+                                fallback_rvas.push((root_rva, key));
+                            }
                         }
+                    } else {
+                        let key = "unsafe_terminator(trap/syscall)".to_string();
+                        *fallback_reasons.entry(key.clone()).or_insert(0) += 1;
+                        fallback_rvas.push((root_rva, key));
                     }
-                    Err(e) => {
-                        let key = format!("lift_err:{}", e.split_whitespace().take(2).collect::<Vec<_>>().join(" "));
-                        *fallback_reasons.entry(key).or_insert(0) += 1;
-                    }
+                }
+                Err(e) => {
+                    let key = format!(
+                        "lift_err:{}",
+                        e.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+                    );
+                    *fallback_reasons.entry(key.clone()).or_insert(0) += 1;
+                    fallback_rvas.push((root_rva, key));
                 }
             }
             if !emitted_body {
@@ -348,8 +563,7 @@ fn main() {
 
         if sharded {
             if shard_native > 0 {
-                // M6e: Emit `declare dso_local fastcc` for any cross-shard `_fast` callees referenced in this shard
-                let mut declared_ext: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                let mut declared_ext: BTreeSet<String> = BTreeSet::new();
                 let mut ext_decls = String::new();
                 let mut rest = ir.as_str();
                 while let Some(pos) = rest.find("@\"c86_aot_fn_") {
@@ -357,17 +571,22 @@ fn main() {
                     if let Some(end_q) = after.find('"') {
                         let full = &after[..end_q];
                         if let Some(base_sym) = full.strip_suffix("_fast") {
-                            if !shard_defined_syms.contains(base_sym) && declared_ext.insert(base_sym.to_string()) {
-                                if let Some(cspec) = sym_to_fast_spec.get(base_sym) {
-                                    let rty = fast_abi_ret_type(cspec);
-                                    let ptys = fast_abi_param_types(cspec);
-                                    writeln!(
-                                        ext_decls,
-                                        "declare dso_local fastcc {rty} @\"{base_sym}_fast\"({})",
-                                        ptys.join(", ")
+                            if !shard_defined_syms.contains(base_sym)
+                                && declared_ext.insert(base_sym.to_string())
+                            {
+                                let cspec = sym_to_fast_spec.get(base_sym).ok_or_else(|| {
+                                    format!(
+                                        "invariant violation: cross-shard callee '{base_sym}_fast' missing from sym_to_fast_spec"
                                     )
-                                    .unwrap();
-                                }
+                                })?;
+                                let rty = fast_abi_ret_type(cspec);
+                                let ptys = fast_abi_param_types(cspec);
+                                writeln!(
+                                    ext_decls,
+                                    "declare dso_local fastcc {rty} @\"{base_sym}_fast\"({})",
+                                    ptys.join(", ")
+                                )
+                                .unwrap();
                             }
                         }
                         rest = &after[end_q + 1..];
@@ -379,17 +598,18 @@ fn main() {
                 emit_llvm_declarations(&mut ir);
                 let compile_out = aot_llvm_sys::compile_ir_ex(
                     &ir,
-                    "arm64ec-pc-windows-msvc",
+                    target_triple,
                     "generic",
                     target_features,
                     opt_level,
                     pe.has_volatile_metadata,
                     true,
                 )
-                .unwrap_or_else(|e| panic!("LLVM O{opt_level} failed on shard {shard_idx}: {e}"));
+                .map_err(|e| format!("LLVM O{opt_level} failed on shard {shard_idx}: {e}"))?;
                 let shard_obj = out_dll_path.with_extension(format!("shard{shard_idx:03}.obj"));
                 total_obj_bytes += compile_out.object_bytes.len();
-                fs::write(&shard_obj, &compile_out.object_bytes).unwrap();
+                fs::write(&shard_obj, &compile_out.object_bytes)
+                    .map_err(|e| format!("failed to write '{}': {e}", shard_obj.display()))?;
                 link_objs.push(shard_obj);
             }
             if (shard_idx + 1) % 10 == 0 || shard_idx + 1 == num_shards {
@@ -404,56 +624,105 @@ fn main() {
                 );
             }
         } else {
-            // Single-module fast path: emit metadata in the same module
             dedup_and_sort_meta_entries(&mut entries);
             emit_meta_sections(&mut ir, &pe, &entries, false, enable_rcpc2);
             emit_llvm_declarations(&mut ir);
             eprintln!(
-                "Generated LLVM IR: {} bytes ({} native bodies, {} continuations, {} fallback stubs, {} meta entries, {} direct fastcc calls, rcpc2={})",
+                "Generated LLVM IR: {} bytes ({} native bodies, {} continuations, {} fallback stubs, {} bisect_excluded, {} meta entries, {} direct fastcc calls, rcpc2={})",
                 ir.len(),
                 native_count,
                 continuation_count,
                 stub_count,
+                bisect_excluded_count,
                 entries.len(),
                 direct_call_sites,
                 enable_rcpc2
             );
             let compile_out = aot_llvm_sys::compile_ir_ex(
                 &ir,
-                "arm64ec-pc-windows-msvc",
+                target_triple,
                 "generic",
                 target_features,
                 opt_level,
                 pe.has_volatile_metadata,
                 true,
             )
-            .expect("LLVM 21 compilation of .aot.dll module failed");
+            .map_err(|e| format!("LLVM 21 compilation of .aot.dll module failed: {e}"))?;
             let obj_path = out_dll_path.with_extension("obj");
             total_obj_bytes = compile_out.object_bytes.len();
-            fs::write(&obj_path, &compile_out.object_bytes).unwrap();
+            fs::write(&obj_path, &compile_out.object_bytes)
+                .map_err(|e| format!("failed to write '{}': {e}", obj_path.display()))?;
             link_objs.push(obj_path);
         }
+    }
+
+    // Phase 0.2: Enforce fallback governance before linking.
+    if !fallback_reasons.is_empty() {
+        let mut sorted: Vec<_> = fallback_reasons.iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(a.1));
+        eprintln!("Top fallback reasons ({stub_count} total fallbacks):");
+        for (k, v) in sorted.iter().take(15) {
+            eprintln!("  {:4}x  {}", v, k);
+        }
+    }
+    if strict_no_fallback && stub_count > 0 {
+        return Err(format!(
+            "--strict-no-fallback violated: {stub_count} function(s) fell back to JIT (first: {:#x} {})",
+            fallback_rvas[0].0, fallback_rvas[0].1
+        ));
+    }
+    if let Some(limit) = max_fallbacks {
+        if stub_count > limit {
+            return Err(format!(
+                "--max-fallbacks={limit} violated: {stub_count} function(s) fell back to JIT"
+            ));
+        }
+    }
+    if let Some(allowed) = &fallback_manifest {
+        let unexpected: Vec<&(u32, String)> = fallback_rvas
+            .iter()
+            .filter(|(rva, _)| !allowed.contains(rva))
+            .collect();
+        if !unexpected.is_empty() {
+            let sample: Vec<String> = unexpected
+                .iter()
+                .take(10)
+                .map(|(rva, reason)| format!("{rva:#x} ({reason})"))
+                .collect();
+            return Err(format!(
+                "--fallback-manifest violated: {} unexpected fallback RVA(s): {}",
+                unexpected.len(),
+                sample.join(", ")
+            ));
+        }
+    }
+    if bisect.is_active() {
+        eprintln!(
+            "Bisect filter active: native={} bisect_excluded={} fallbacks={}",
+            native_count, bisect_excluded_count, stub_count
+        );
     }
 
     if sharded {
         dedup_and_sort_meta_entries(&mut entries);
         let mut meta_ir = String::new();
         writeln!(meta_ir, "; cross86-aot ARM64EC metadata module for {input_pe}").unwrap();
-        writeln!(meta_ir, "target triple = \"arm64ec-pc-windows-msvc\"\n").unwrap();
+        writeln!(meta_ir, "target triple = \"{target_triple}\"\n").unwrap();
         emit_meta_sections(&mut meta_ir, &pe, &entries, true, enable_rcpc2);
         let compile_out = aot_llvm_sys::compile_ir_ex(
             &meta_ir,
-            "arm64ec-pc-windows-msvc",
+            target_triple,
             "generic",
             "",
             0,
             pe.has_volatile_metadata,
             false,
         )
-        .expect("LLVM 21 compilation of metadata module failed");
+        .map_err(|e| format!("LLVM 21 compilation of metadata module failed: {e}"))?;
         let meta_obj = out_dll_path.with_extension("meta.obj");
         total_obj_bytes += compile_out.object_bytes.len();
-        fs::write(&meta_obj, &compile_out.object_bytes).unwrap();
+        fs::write(&meta_obj, &compile_out.object_bytes)
+            .map_err(|e| format!("failed to write '{}': {e}", meta_obj.display()))?;
         link_objs.push(meta_obj);
         eprintln!(
             "Compiled {} shards + meta.obj: {} native-translated bodies, {} fallback stubs, {} total functions, {} total obj bytes in {:.2}s",
@@ -466,29 +735,22 @@ fn main() {
         );
     }
 
-    if !fallback_reasons.is_empty() {
-        let mut sorted: Vec<_> = fallback_reasons.iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(a.1));
-        eprintln!("Top fallback reasons:");
-        for (k, v) in sorted.iter().take(15) {
-            eprintln!("  {:4}x  {}", v, k);
-        }
-    }
-
     // Assemble official ARM64EC _load_config_used + __chpe_metadata
     let lc_obj = out_dll_path.with_extension("load_config.o");
-    let lc_st = Command::new("/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/arm64ec-w64-mingw32-clang")
-        .args(["-c", "-O2", "frontends/frontend-arm64ec/load-config.S", "-o"])
+    let lc_st = Command::new(&arm64ec_clang)
+        .args(["-c", "-O2"])
+        .arg(&load_config_asm)
+        .arg("-o")
         .arg(&lc_obj)
         .output()
-        .expect("failed to assemble load-config.S");
-    assert!(
-        lc_st.status.success(),
-        "load-config.S asm failed: {}",
-        String::from_utf8_lossy(&lc_st.stderr)
-    );
+        .map_err(|e| format!("failed to invoke '{}': {e}", arm64ec_clang.display()))?;
+    if !lc_st.status.success() {
+        return Err(format!(
+            "load-config.S asm failed: {}",
+            String::from_utf8_lossy(&lc_st.stderr)
+        ));
+    }
 
-    // Use a response file so 50+ shard objects don't hit command-line limits
     let rsp_path = out_dll_path.with_extension("link.rsp");
     let mut rsp = String::new();
     writeln!(rsp, "/machine:arm64ec").unwrap();
@@ -501,31 +763,46 @@ fn main() {
         writeln!(rsp, "{}", obj.display()).unwrap();
     }
     writeln!(rsp, "{}", lc_obj.display()).unwrap();
+
     // Link compiler-rt builtins for 128-bit divide libcalls (#__udivti3/#__divti3, Unknown #27)
-    let builtins_out = Command::new("/working_dir/c_0df5b0716ec8cf89/build_env/llvm-mingw/bin/arm64ec-w64-mingw32-clang")
+    let builtins_out = Command::new(&arm64ec_clang)
         .arg("--print-libgcc-file-name")
         .output()
-        .expect("failed to query compiler-rt builtins path");
-    let builtins_path = String::from_utf8_lossy(&builtins_out.stdout).trim().to_string();
+        .map_err(|e| format!("failed to query compiler-rt builtins path: {e}"))?;
+    if !builtins_out.status.success() {
+        return Err(format!(
+            "arm64ec-w64-mingw32-clang --print-libgcc-file-name failed: {}",
+            String::from_utf8_lossy(&builtins_out.stderr)
+        ));
+    }
+    let builtins_path = String::from_utf8_lossy(&builtins_out.stdout)
+        .trim()
+        .to_string();
     if !builtins_path.is_empty() {
         writeln!(rsp, "{builtins_path}").unwrap();
     }
-    fs::write(&rsp_path, &rsp).unwrap();
+    fs::write(&rsp_path, &rsp)
+        .map_err(|e| format!("failed to write '{}': {e}", rsp_path.display()))?;
 
-    let link = Command::new(LLD_LINK)
+    let link = Command::new(&lld_link)
         .arg(format!("@{}", rsp_path.display()))
         .output()
-        .expect("failed to invoke lld-link");
+        .map_err(|e| format!("failed to invoke '{}': {e}", lld_link.display()))?;
 
     if !link.status.success() {
-        panic!(
+        return Err(format!(
             "lld-link FAILED:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&link.stdout),
             String::from_utf8_lossy(&link.stderr)
-        );
+        ));
     }
 
-    let dll_len = fs::metadata(&out_dll_path).unwrap().len();
+    let dll_len = fs::metadata(&out_dll_path)
+        .map_err(|e| format!("lld-link succeeded but '{}' is missing: {e}", out_dll_path.display()))?
+        .len();
+    if dll_len == 0 {
+        return Err(format!("lld-link produced a 0-byte DLL at '{}'", out_dll_path.display()));
+    }
     eprintln!(
         "SUCCESS: Linked {} ({} bytes) with ZERO unresolved symbols in {:.2}s!",
         out_dll_path.display(),
@@ -533,25 +810,32 @@ fn main() {
         t0.elapsed().as_secs_f64()
     );
 
-    // Clean up temporary shard objects if sharded (keep disk clean)
     if sharded {
         for obj in &link_objs {
+            // INTENTIONAL: best-effort cleanup of intermediate shard objects
             let _ = fs::remove_file(obj);
         }
+        // INTENTIONAL: best-effort cleanup of intermediate linker response file & load_config.o
         let _ = fs::remove_file(&rsp_path);
         let _ = fs::remove_file(&lc_obj);
     }
 
-    let objdump = Command::new(LLVM_OBJDUMP)
+    let objdump = Command::new(&llvm_objdump)
         .args(["-h"])
         .arg(&out_dll_path)
         .output()
-        .unwrap();
+        .map_err(|e| format!("failed to run llvm-objdump -h: {e}"))?;
+    if !objdump.status.success() {
+        return Err(format!(
+            "llvm-objdump -h failed: {}",
+            String::from_utf8_lossy(&objdump.stderr)
+        ));
+    }
     println!("{}", String::from_utf8_lossy(&objdump.stdout));
+    Ok(())
 }
 
 fn dedup_and_sort_meta_entries(entries: &mut Vec<MetaEntry>) {
-    // Sort by (guest_rva, is_continuation) so primary function entries precede continuations on collision.
     entries.sort_by_key(|e| (e.guest_rva, (e.flags & AOT_FLAG_CONTINUATION) != 0));
     entries.dedup_by_key(|e| e.guest_rva);
 }
@@ -578,7 +862,12 @@ fn emit_meta_sections(
         entries.len()
     )
     .unwrap();
-    let global_flags: u32 = (if pe.has_volatile_metadata { 1 } else { 0 }) | (if enable_rcpc2 { C86_GLOBAL_FLAG_REQUIRES_RCPC2 } else { 0 });
+    let global_flags: u32 = (if pe.has_volatile_metadata { 1 } else { 0 })
+        | (if enable_rcpc2 {
+            C86_GLOBAL_FLAG_REQUIRES_RCPC2
+        } else {
+            0
+        });
     writeln!(
         ir,
         "@c86_meta_table = internal constant %C86MetaSection {{ i32 1295398979, i32 1, i64 {}, i64 {}, i32 {}, i32 {}, [{} x %C86MetaEntry] [",

@@ -13,7 +13,9 @@ pub(crate) fn lower_instruction(
     inst: &Instruction,
 ) -> Result<(), String> {
     let op = inst.opcode();
-    let ops = ctx.sb.operands(iid).unwrap_or(&[]);
+    let ops = ctx.sb.operands(iid).ok_or_else(|| {
+        format!("invariant violation: missing operands for {iid:?} ({:?})", inst.opcode())
+    })?;
     let aux = inst.aux();
     let res_bits = ctx
         .sb

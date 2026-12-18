@@ -452,13 +452,12 @@ pub(crate) fn emit_fast_abi_prologue(
         }
     }
 
-    let first_bb = ctx.sb.blocks().next().map(|(id, _)| id.index()).unwrap_or(0);
+    let first_bb = ctx.sb.blocks().next().map(|(id, _)| id.index()).expect("invariant violation: SuperBlock has 0 basic blocks");
     let entry_guest_ip = ctx.sb.blocks().next().and_then(|(_, b)| b.entry_source()).and_then(|s| ctx.sb.source(s)).map(|i| i.ip()).unwrap_or(0);
     if !continuations.is_empty() && ctx.spec.needs_ctx_ptr {
         writeln!(ctx.ir, "  switch i32 %cont_idx, label %entry_normal [").unwrap();
-        for (idx, &(_, ret_bb)) in continuations.iter().enumerate() {
+        for (idx, &(_, _ret_bb)) in continuations.iter().enumerate() {
             writeln!(ctx.ir, "    i32 {}, label %cont_entry_{idx}", idx + 1).unwrap();
-            let _ = ret_bb;
         }
         writeln!(ctx.ir, "  ]").unwrap();
         for (idx, &(_, ret_bb)) in continuations.iter().enumerate() {

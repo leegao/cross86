@@ -1,5 +1,7 @@
 pub mod abi;
 pub mod research;
+pub mod metrics;
+pub mod toolchain;
 pub(crate) mod ctx;
 pub(crate) mod lower;
 
@@ -27,6 +29,8 @@ pub struct SuperBlockMetadata {
     pub immutable_va_ranges: Vec<(u64, u64)>,
     /// Guest PE ImageBase (used to compute continuation RVA symbol names `#c86_aot_cont_<rva>`).
     pub image_base: u64,
+    /// Original decoded x86-64 instruction count for this function (Phase 0.3 R_x86).
+    pub x86_insns: usize,
 }
 
 impl SuperBlockMetadata {
@@ -43,6 +47,7 @@ impl SuperBlockMetadata {
             immutable_load_ips: lf.immutable_load_ips.clone(),
             immutable_va_ranges,
             image_base,
+            x86_insns: lf.x86_insns,
         }
     }
 }
@@ -151,6 +156,7 @@ pub fn lift_x86_snippet(
     let leader_vec: Vec<u64> = leaders.into_iter().collect();
     let mut storage: Vec<Vec<Instruction>> = Vec::new();
     for (idx, &start_ip) in leader_vec.iter().enumerate() {
+        // INTENTIONAL: last leader block extends to snippet end_ip
         let stop_ip = leader_vec.get(idx + 1).copied().unwrap_or(end_ip);
         let off = (start_ip - base_rip) as usize;
         let len = (stop_ip - start_ip) as usize;
@@ -278,9 +284,15 @@ pub fn dump_superblock(sb: &SuperBlock) -> String {
         let _ = writeln!(s, "BB{}:", bb_id.index());
         if let Some(iter) = sb.block_instructions(bb_id) {
             for iid in iter {
-                let inst = sb.instruction(iid).unwrap();
-                let ops = sb.operands(iid).unwrap_or(&[]);
-                let res = sb.results(iid).unwrap_or(&[]);
+                let inst = sb.instruction(iid).unwrap_or_else(|| {
+                    panic!(
+                        "invariant violation: missing instruction {iid:?} in dump_superblock BB{}",
+                        bb_id.index()
+                    )
+                });
+                // Diagnostic dumper: explicitly distinguish missing operand/result tables
+                let ops = sb.operands(iid).unwrap_or(&[]); // INTENTIONAL: diagnostic dump
+                let res = sb.results(iid).unwrap_or(&[]); // INTENTIONAL: diagnostic dump
                 let _ = writeln!(
                     s,
                     "  res={:?} = {:?} ops={:?} aux={:#x}",
@@ -341,7 +353,7 @@ pub fn resolve_const_guest_ip(
     if depth > 6 {
         return None;
     }
-    let r = sb.resolve_alias(vid).unwrap_or(vid);
+    let r = sb.resolve_alias(vid)?;
     let inst_id = match sb.value(r)?.definition() {
         aarch64_ir::ValueDef::Instruction { inst, .. } => inst,
         _ => return None,
@@ -382,7 +394,10 @@ pub fn extract_post_call_continuations(
     fast_callees: Option<&BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>>,
 ) -> Vec<(u64, usize)> {
     let mut ip_to_bb_idx: BTreeMap<u64, usize> = BTreeMap::new();
-    let first_bb = sb.blocks().next().map(|(id, _)| id.index()).unwrap_or(0);
+    let Some((first_bb_id, _)) = sb.blocks().next() else {
+        return Vec::new();
+    };
+    let first_bb = first_bb_id.index();
     for (bb_id, blk) in sb.blocks() {
         let src = blk.entry_source().or_else(|| {
             sb.block_instructions(bb_id)
@@ -436,6 +451,9 @@ pub fn translate_superblock_with_meta(
     } else {
         Vec::new()
     };
+    if sb.blocks().next().is_none() {
+        return Err(format!("invariant violation: SuperBlock for {fn_name} has 0 basic blocks"));
+    }
     let mut ctx = ctx::LlvmEmitCtx::new(sb, opts, spec, meta);
     abi::emit_fast_abi_prologue(&mut ctx, fn_name, &continuations);
 
