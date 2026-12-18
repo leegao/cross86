@@ -266,6 +266,8 @@ struct SsaBuilder<'a> {
     cur_xmm: BTreeMap<Xmm, ValueId>,
     cur_flags: FlagTokenId,
     cur_insts: Vec<X86Inst>,
+    written_gprs: BTreeSet<Gpr>,
+    written_xmms: BTreeSet<Xmm>,
 }
 
 impl<'a> SsaBuilder<'a> {
@@ -402,6 +404,7 @@ impl<'a> SsaBuilder<'a> {
                 ins
             }
         };
+        self.written_gprs.insert(gpr);
         self.cur_gpr.insert(gpr, new_full);
         Ok(())
     }
@@ -422,6 +425,7 @@ impl<'a> SsaBuilder<'a> {
                     index: None,
                     disp: va as i64,
                     seg_gs,
+                    rip_rel: !seg_gs,
                 },
                 prov,
             ));
@@ -452,6 +456,7 @@ impl<'a> SsaBuilder<'a> {
                 index,
                 disp,
                 seg_gs,
+                rip_rel: false,
             },
             prov,
         ))
@@ -570,6 +575,7 @@ impl<'a> SsaBuilder<'a> {
     }
 
     fn write_xmm(&mut self, x: Xmm, v: ValueId) {
+        self.written_xmms.insert(x);
         self.cur_xmm.insert(x, v);
     }
 
@@ -748,6 +754,8 @@ pub fn lift_function(
         cur_xmm: BTreeMap::new(),
         cur_flags: FlagTokenId(0),
         cur_insts: Vec::new(),
+        written_gprs: BTreeSet::new(),
+        written_xmms: BTreeSet::new(),
     };
 
     for (bb_id, _, _) in &bb_insts {
@@ -1291,15 +1299,40 @@ pub fn lift_function(
                         },
                         rip,
                     );
+                    let new_rsp_v = new_rsp.unwrap_or(rsp);
+                    builder.written_gprs.insert(Gpr::Rsp);
+                    builder.cur_gpr.insert(Gpr::Rsp, new_rsp_v);
                     let ret_val = Some(builder.read_gpr_full(Gpr::Rax));
+                    let out_gprs: Vec<(Gpr, ValueId)> = Gpr::ALL
+                        .iter()
+                        .filter_map(|&g| {
+                            if builder.written_gprs.contains(&g) {
+                                Some((g, builder.cur_gpr[&g]))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let out_xmms: Vec<(Xmm, ValueId)> = Xmm::ALL
+                        .iter()
+                        .filter_map(|&x| {
+                            if builder.written_xmms.contains(&x) {
+                                Some((x, builder.cur_xmm[&x]))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
                     term = Some(Terminator::Ret {
                         ret_val,
-                        rsp_out: new_rsp.unwrap_or(rsp),
+                        rsp_out: new_rsp_v,
+                        out_gprs,
+                        out_xmms,
                     });
                     break;
                 }
                 // Stage D Core: SSE2 128-bit packed & scalar FP moves, arithmetic, bitwise, UCOMISS/UCOMISD
-                Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu => {
+                Mnemonic::Movaps | Mnemonic::Movapd | Mnemonic::Movups | Mnemonic::Movupd | Mnemonic::Movdqa | Mnemonic::Movdqu => {
                     if inst.op_kind(0) == OpKind::Memory {
                         let (addr, prov) = builder.build_mem_addr(&inst)?;
                         let src_x = decode_xmm(inst.op_register(1)).ok_or_else(|| {
@@ -1516,6 +1549,81 @@ pub fn lift_function(
                     let rhs = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
                     builder.emit(None, true, X86Op::FpCmp { fp_w, lhs, rhs }, rip);
                 }
+                Mnemonic::Unpcklps
+                | Mnemonic::Unpckhps
+                | Mnemonic::Unpcklpd
+                | Mnemonic::Unpckhpd
+                | Mnemonic::Movlhps
+                | Mnemonic::Movhlps
+                | Mnemonic::Shufps
+                | Mnemonic::Shufpd => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let lhs = builder.read_xmm(dst_x);
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (fp_w, mask, lanes) = match m {
+                        Mnemonic::Unpcklps => (FpWidth::F32, [0, 4, 1, 5], 4),
+                        Mnemonic::Unpckhps => (FpWidth::F32, [2, 6, 3, 7], 4),
+                        Mnemonic::Unpcklpd => (FpWidth::F64, [0, 2, 0, 0], 2),
+                        Mnemonic::Unpckhpd => (FpWidth::F64, [1, 3, 0, 0], 2),
+                        Mnemonic::Movlhps => (FpWidth::F32, [0, 1, 4, 5], 4),
+                        Mnemonic::Movhlps => (FpWidth::F32, [6, 7, 2, 3], 4),
+                        Mnemonic::Shufps => {
+                            let imm = inst.immediate8() as u32;
+                            (
+                                FpWidth::F32,
+                                [
+                                    imm & 3,
+                                    (imm >> 2) & 3,
+                                    4 + ((imm >> 4) & 3),
+                                    4 + ((imm >> 6) & 3),
+                                ],
+                                4,
+                            )
+                        }
+                        Mnemonic::Shufpd => {
+                            let imm = inst.immediate8() as u32;
+                            (FpWidth::F64, [imm & 1, 2 + ((imm >> 1) & 1), 0, 0], 2)
+                        }
+                        _ => unreachable!(),
+                    };
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecShuffle {
+                            fp_w,
+                            lhs,
+                            rhs,
+                            mask,
+                            lanes,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("vec shuffle"));
+                }
+                Mnemonic::Cvtps2pd => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) =
+                        builder.emit(Some(Width::W128), false, X86Op::CvtPs2Pd { src }, rip);
+                    builder.write_xmm(dst_x, res.expect("cvtps2pd"));
+                }
+                Mnemonic::Cvttsd2si => {
+                    let w = builder.operand_width(&inst, 0)?;
+                    let src = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F64)?;
+                    let (res, _) =
+                        builder.emit(Some(w), false, X86Op::CvtTsd2Si { width: w, src }, rip);
+                    builder.write_operand(&inst, 0, w, res.expect("cvttsd2si"))?;
+                }
                 _ => {
                     return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
                 }
@@ -1639,7 +1747,7 @@ fn prune_unused_phis(func: &mut X86Function) {
         if removed == 0 {
             if let Some(entry) = func.blocks.first_mut() {
                 entry.insts.retain(|inst| {
-                    if let (Some(d), X86Op::EntryXmm(_)) = (inst.dst, &inst.op) {
+                    if let (Some(d), X86Op::EntryXmm(_) | X86Op::EntryGpr(_)) = (inst.dst, &inst.op) {
                         used.contains(&d)
                     } else {
                         true
@@ -1949,6 +2057,7 @@ mod tests {
                             index: Some((v1, 3)), // invalid scale 3!
                             disp: 0,
                             seg_gs: false,
+                            rip_rel: false,
                         },
                         val: v1,
                         prov: MemProvenance::ImmutableRdata { section_rva: 0 },
@@ -1960,6 +2069,8 @@ mod tests {
             term: Terminator::Ret {
                 ret_val: Some(v1),
                 rsp_out: v0,
+                out_gprs: vec![],
+                out_xmms: vec![],
             },
         });
         let errs = verify_function(&f).expect_err("expected verifier error");
@@ -2041,6 +2152,8 @@ mod tests {
             term: Terminator::Ret {
                 ret_val: Some(cond),
                 rsp_out: rsp,
+                out_gprs: vec![],
+                out_xmms: vec![],
             },
         });
         let rewritten = passes::win64_flag_clobber::run(&mut f);

@@ -156,6 +156,8 @@ impl Emitter {
 
         if addr.seg_gs {
             cur = Some("%gs_base".to_string());
+        } else if addr.rip_rel {
+            cur = Some("%image_slide".to_string());
         }
 
         if let Some(b) = addr.base {
@@ -252,8 +254,33 @@ impl Emitter {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum EmitMode<'a> {
+    StandaloneSsa,
+    GuestContext { sym_name: &'a str, omit_header: bool },
+}
+
 /// Emits a self-contained LLVM 21 IR module for a verified `X86Function`.
 pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String, EmitError> {
+    emit_ir_impl(func, opts, EmitMode::StandaloneSsa).map(|(ir, _, _)| ir)
+}
+
+/// Emits a `GuestContext`-ABI ARM64EC function (`define dso_local void @"#{sym_name}"(ptr %state) uwtable`)
+/// ready to be linked into a `cross86-aot` `.aot.dll` shard.
+pub fn emit_guest_context_function_ir(
+    func: &X86Function,
+    sym_name: &str,
+    opts: &EmitOptions,
+    omit_header: bool,
+) -> Result<(String, BTreeSet<String>, bool), EmitError> {
+    emit_ir_impl(func, opts, EmitMode::GuestContext { sym_name, omit_header })
+}
+
+fn emit_ir_impl(
+    func: &X86Function,
+    opts: &EmitOptions,
+    mode: EmitMode<'_>,
+) -> Result<(String, BTreeSet<String>, bool), EmitError> {
     if let Err(errs) = verify_function(func) {
         return Err(EmitError::VerificationFailed(errs));
     }
@@ -334,28 +361,66 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
         }
     }
 
-    let _ = writeln!(em.ir, "target triple = \"{}\"\n", opts.triple);
+    let mut uses_gs = false;
+    let mut uses_rip_rel = false;
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match &inst.op {
+                X86Op::Load { addr, .. }
+                | X86Op::Store { addr, .. }
+                | X86Op::LoadScalarFp { addr, .. }
+                | X86Op::StoreScalarFp { addr, .. }
+                | X86Op::Lea(addr)
+                | X86Op::AtomicCmpxchg { addr, .. }
+                | X86Op::AtomicXadd { addr, .. } => {
+                    if addr.seg_gs { uses_gs = true; }
+                    if addr.rip_rel { uses_rip_rel = true; }
+                }
+                _ => {}
+            }
+        }
+    }
 
-    // Emit function signature: passes Win64/x86-64 architectural GPRs + %gs_base directly in SSA.
-    let xmm_args: String = entry_xmms
-        .iter()
-        .map(|x| format!(", <2 x i64> %arg_xmm{}", x.0))
-        .collect();
-    let _ = writeln!(
-        em.ir,
-        "define dso_local i64 @{}(\
-         i64 %arg_rax, i64 %arg_rcx, i64 %arg_rdx, i64 %arg_rbx, \
-         i64 %arg_rsp, i64 %arg_rbp, i64 %arg_rsi, i64 %arg_rdi, \
-         i64 %arg_r8, i64 %arg_r9, i64 %arg_r10, i64 %arg_r11, \
-         i64 %arg_r12, i64 %arg_r13, i64 %arg_r14, i64 %arg_r15, \
-         i64 %gs_base{xmm_args}) #0 {{",
-        func.name
-    );
+    match mode {
+        EmitMode::StandaloneSsa => {
+            let _ = writeln!(em.ir, "target triple = \"{}\"\n", opts.triple);
+            let xmm_args: String = entry_xmms
+                .iter()
+                .map(|x| format!(", <2 x i64> %arg_xmm{}", x.0))
+                .collect();
+            let _ = writeln!(
+                em.ir,
+                "define dso_local i64 @{}(\
+                 i64 %arg_rax, i64 %arg_rcx, i64 %arg_rdx, i64 %arg_rbx, \
+                 i64 %arg_rsp, i64 %arg_rbp, i64 %arg_rsi, i64 %arg_rdi, \
+                 i64 %arg_r8, i64 %arg_r9, i64 %arg_r10, i64 %arg_r11, \
+                 i64 %arg_r12, i64 %arg_r13, i64 %arg_r14, i64 %arg_r15, \
+                 i64 %gs_base, i64 %image_slide{xmm_args}) #0 {{",
+                func.name
+            );
+        }
+        EmitMode::GuestContext { sym_name, omit_header } => {
+            if !omit_header {
+                let _ = writeln!(em.ir, "target triple = \"{}\"\n", opts.triple);
+            }
+            let _ = writeln!(em.ir, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable {{");
+        }
+    }
 
     let mut cold_deopt_blocks: Vec<String> = Vec::new();
 
     for b in &func.blocks {
         let _ = writeln!(em.ir, "{}:", bb_name(b.id));
+        if b.id == BlockId(0) && matches!(mode, EmitMode::GuestContext { .. }) {
+            if uses_gs {
+                let _ = writeln!(em.ir, "  %p_gs = getelementptr inbounds i64, ptr %state, i64 17");
+                let _ = writeln!(em.ir, "  %gs_base = load i64, ptr %p_gs, align 8");
+            }
+            if uses_rip_rel {
+                let _ = writeln!(em.ir, "  %p_sl = getelementptr inbounds i64, ptr %state, i64 21");
+                let _ = writeln!(em.ir, "  %image_slide = load i64, ptr %p_sl, align 8");
+            }
+        }
 
         for phi in &b.phis {
             let ty = llvm_int_ty(phi.width);
@@ -377,12 +442,22 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
             match &inst.op {
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
-                        let _ = writeln!(
-                            em.ir,
-                            "  {} = add i64 {}, 0",
-                            val_name(dst),
-                            Emitter::gpr_arg_name(*g)
-                        );
+                        match mode {
+                            EmitMode::StandaloneSsa => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {} = add i64 {}, 0",
+                                    val_name(dst),
+                                    Emitter::gpr_arg_name(*g)
+                                );
+                            }
+                            EmitMode::GuestContext { .. } => {
+                                let slot = *g as u8;
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {} = load i64, ptr {p}, align 8", val_name(dst));
+                            }
+                        }
                     }
                 }
                 X86Op::EntryFlags => {}
@@ -556,22 +631,42 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
                         };
                         let cnt_m = em.next_tmp();
                         let _ = writeln!(em.ir, "  {cnt_m} = and {ty} {cnt_ext}, {mask}");
-                        let op_s = match kind {
-                            AluKind::Shl => "shl",
-                            AluKind::Shr => "lshr",
-                            AluKind::Sar => "ashr",
+                        match kind {
+                            AluKind::Shl | AluKind::Shr | AluKind::Sar => {
+                                let op_s = match kind {
+                                    AluKind::Shl => "shl",
+                                    AluKind::Shr => "lshr",
+                                    AluKind::Sar => "ashr",
+                                    _ => unreachable!(),
+                                };
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {} = {op_s} {ty} {}, {cnt_m}",
+                                    val_name(dst),
+                                    val_name(*val)
+                                );
+                            }
+                            AluKind::Rol | AluKind::Ror => {
+                                let intr = if *kind == AluKind::Rol {
+                                    format!("llvm.fshl.{ty}")
+                                } else {
+                                    format!("llvm.fshr.{ty}")
+                                };
+                                em.needed_intrinsics
+                                    .insert(format!("declare {ty} @{intr}({ty}, {ty}, {ty})"));
+                                let v = val_name(*val);
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {} = call {ty} @{intr}({ty} {v}, {ty} {v}, {ty} {cnt_m})",
+                                    val_name(dst)
+                                );
+                            }
                             other => {
                                 return Err(EmitError::UnsupportedOp(format!(
                                     "Shift::{other:?} not yet lowered in aot-llvm-v2"
                                 )));
                             }
-                        };
-                        let _ = writeln!(
-                            em.ir,
-                            "  {} = {op_s} {ty} {}, {cnt_m}",
-                            val_name(dst),
-                            val_name(*val)
-                        );
+                        }
                     }
                 }
                 X86Op::Cmp { .. } | X86Op::Test { .. } => {
@@ -678,7 +773,7 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
                         let ptr = em.emit_addr(addr);
                         let (lty, align) = llvm_mem_ty(*ty);
                         let inv = if matches!(prov, MemProvenance::ImmutableRdata { .. }) {
-                            ", !invariant.load !0"
+                            ", !invariant.load !99"
                         } else {
                             ""
                         };
@@ -876,12 +971,22 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
                 }
                 X86Op::EntryXmm(x) => {
                     if let Some(dst) = inst.dst {
-                        let _ = writeln!(
-                            em.ir,
-                            "  {} = bitcast <2 x i64> %arg_xmm{} to <2 x i64>",
-                            val_name(dst),
-                            x.0
-                        );
+                        match mode {
+                            EmitMode::StandaloneSsa => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {} = bitcast <2 x i64> %arg_xmm{} to <2 x i64>",
+                                    val_name(dst),
+                                    x.0
+                                );
+                            }
+                            EmitMode::GuestContext { .. } => {
+                                let slot = 12 + (x.0 as usize);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
+                            }
+                        }
                     }
                 }
                 X86Op::ZeroXmm => {
@@ -968,7 +1073,7 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
                             FpWidth::F64 => ("<2 x double>", "double", "i64", 8),
                         };
                         let inv = if matches!(prov, MemProvenance::ImmutableRdata { .. }) {
-                            ", !invariant.load !0"
+                            ", !invariant.load !99"
                         } else {
                             ""
                         };
@@ -1046,6 +1151,56 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
                         let _ = writeln!(em.ir, "  {} = bitcast {vty} {rv} to <2 x i64>", val_name(dst));
                     }
                 }
+                X86Op::VecShuffle {
+                    fp_w,
+                    lhs,
+                    rhs,
+                    mask,
+                    lanes,
+                } => {
+                    if let Some(dst) = inst.dst {
+                        let vty = match fp_w {
+                            FpWidth::F32 => "<4 x float>",
+                            FpWidth::F64 => "<2 x double>",
+                        };
+                        let lv = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let sv = em.next_tmp();
+                        let mask_s: Vec<String> = (0..(*lanes as usize))
+                            .map(|i| format!("i32 {}", mask[i]))
+                            .collect();
+                        let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(*lhs));
+                        let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(*rhs));
+                        let _ = writeln!(
+                            em.ir,
+                            "  {sv} = shufflevector {vty} {lv}, {vty} {rv}, <{} x i32> <{}>",
+                            lanes,
+                            mask_s.join(", ")
+                        );
+                        let _ = writeln!(em.ir, "  {} = bitcast {vty} {sv} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CvtPs2Pd { src } => {
+                    if let Some(dst) = inst.dst {
+                        let v4 = em.next_tmp();
+                        let v2f = em.next_tmp();
+                        let v2d = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {v4} = bitcast <2 x i64> {} to <4 x float>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {v2f} = shufflevector <4 x float> {v4}, <4 x float> poison, <2 x i32> <i32 0, i32 1>");
+                        let _ = writeln!(em.ir, "  {v2d} = fpext <2 x float> {v2f} to <2 x double>");
+                        let _ = writeln!(em.ir, "  {} = bitcast <2 x double> {v2d} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CvtTsd2Si { width, src } => {
+                    if let Some(dst) = inst.dst {
+                        let ity = llvm_int_ty(*width);
+                        let v2d = em.next_tmp();
+                        let d0 = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {v2d} = bitcast <2 x i64> {} to <2 x double>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {d0} = extractelement <2 x double> {v2d}, i32 0");
+                        let _ = writeln!(em.ir, "  {} = fptosi double {d0} to {ity}", val_name(dst));
+                    }
+                }
                 other => {
                     return Err(EmitError::UnsupportedOp(format!(
                         "{other:?} not yet lowered in aot-llvm-v2"
@@ -1088,13 +1243,44 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
                 }
                 let _ = writeln!(em.ir, "  ]");
             }
-            Terminator::Ret { ret_val, .. } => {
-                if let Some(rv) = ret_val {
-                    let _ = writeln!(em.ir, "  ret i64 {}", val_name(*rv));
-                } else {
-                    let _ = writeln!(em.ir, "  ret i64 0");
+            Terminator::Ret {
+                ret_val,
+                rsp_out,
+                out_gprs,
+                out_xmms,
+            } => match mode {
+                EmitMode::StandaloneSsa => {
+                    if let Some(rv) = ret_val {
+                        let _ = writeln!(em.ir, "  ret i64 {}", val_name(*rv));
+                    } else {
+                        let _ = writeln!(em.ir, "  ret i64 0");
+                    }
                 }
-            }
+                EmitMode::GuestContext { .. } => {
+                    let ra_addr = em.next_tmp();
+                    let ra_ptr = em.next_tmp();
+                    let ra_val = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {ra_addr} = sub i64 {}, 8", val_name(*rsp_out));
+                    let _ = writeln!(em.ir, "  {ra_ptr} = inttoptr i64 {ra_addr} to ptr");
+                    let _ = writeln!(em.ir, "  {ra_val} = load i64, ptr {ra_ptr}, align 8");
+                    for &(g, v) in out_gprs {
+                        let slot = g as u8;
+                        let p = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                        let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                    }
+                    for &(x, v) in out_xmms {
+                        let slot = 12 + (x.0 as usize);
+                        let p = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                        let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                    }
+                    let p_rip = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {p_rip} = getelementptr inbounds i64, ptr %state, i64 20");
+                    let _ = writeln!(em.ir, "  store i64 {ra_val}, ptr {p_rip}, align 8");
+                    let _ = writeln!(em.ir, "  ret void");
+                }
+            },
             Terminator::Deopt { target_rip, deopt } => {
                 let tr = val_name(*target_rip);
                 em.emit_deopt_call(&tr, deopt);
@@ -1108,16 +1294,19 @@ pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String
     }
     let _ = writeln!(em.ir, "}}\n");
 
-    if em.needs_deopt_decl {
-        let _ = writeln!(em.ir, "declare void @__c86_deopt_exit(i64) #1");
+    let omit_footer = matches!(mode, EmitMode::GuestContext { omit_header: true, .. });
+    if !omit_footer {
+        if em.needs_deopt_decl {
+            let _ = writeln!(em.ir, "declare void @__c86_deopt_exit(i64) #1");
+        }
+        for decl in &em.needed_intrinsics {
+            let _ = writeln!(em.ir, "{decl}");
+        }
+        let _ = writeln!(em.ir, "\nattributes #0 = {{ nounwind uwtable }}\nattributes #1 = {{ cold noreturn }}");
+        let _ = writeln!(em.ir, "!99 = !{{}}");
     }
-    for decl in &em.needed_intrinsics {
-        let _ = writeln!(em.ir, "{decl}");
-    }
-    let _ = writeln!(em.ir, "\nattributes #0 = {{ nounwind uwtable }}\nattributes #1 = {{ cold noreturn }}");
-    let _ = writeln!(em.ir, "!0 = !{{}}");
 
-    Ok(em.ir)
+    Ok((em.ir, em.needed_intrinsics, em.needs_deopt_decl))
 }
 
 /// Compiles a verified `X86Function` through LLVM 21 `-O2` to an ARM64EC COFF object.
@@ -1159,7 +1348,7 @@ mod tests {
                 "x13", "w13", "x14", "w14", "x23", "w23", "x24", "w24", "x28", "w28",
             ] {
                 assert!(
-                    !operands.contains(bad),
+                    !operands.split(|c: char| !c.is_alphanumeric()).any(|t| t == bad),
                     "FORBIDDEN ARM64EC register '{bad}' found in: {trimmed}"
                 );
             }
@@ -1253,7 +1442,7 @@ mod tests {
 
         let (ir, obj) =
             compile_function_arm64ec(&func, &EmitOptions::default()).expect("compile -O2");
-        assert!(ir.contains("!invariant.load !0"), "expected !invariant.load on .rdata:\n{ir}");
+        assert!(ir.contains("!invariant.load !99"), "expected !invariant.load on .rdata:\n{ir}");
         assert!(ir.contains("load atomic i64"), "expected atomic acquire on heap load:\n{ir}");
         assert!(ir.contains("store i64"), "expected relaxed store on non-escaping stack:\n{ir}");
 

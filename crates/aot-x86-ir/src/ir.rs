@@ -244,6 +244,7 @@ pub struct AddrExpr {
     pub index: Option<(ValueId, u8)>,
     pub disp: i64,
     pub seg_gs: bool,
+    pub rip_rel: bool,
 }
 
 impl AddrExpr {
@@ -253,6 +254,7 @@ impl AddrExpr {
             index: None,
             disp,
             seg_gs: false,
+            rip_rel: false,
         }
     }
 
@@ -262,6 +264,7 @@ impl AddrExpr {
             index: None,
             disp: addr,
             seg_gs: false,
+            rip_rel: false,
         }
     }
 
@@ -486,6 +489,23 @@ pub enum X86Op {
         dst_vec: ValueId,
         src_vec: ValueId,
     },
+    /// SSE2 lane shuffle/unpack (`SHUFPS`/`SHUFPD`/`UNPCKLPS`/`UNPCKHPS`/`UNPCKLPD`/`UNPCKHPD`/`MOVLHPS`/`MOVHLPS`).
+    VecShuffle {
+        fp_w: FpWidth,
+        lhs: ValueId,
+        rhs: ValueId,
+        mask: [u32; 4],
+        lanes: u8,
+    },
+    /// SSE2 `CVTPS2PD`: convert 2 low f32 lanes to 2 f64 lanes.
+    CvtPs2Pd {
+        src: ValueId,
+    },
+    /// SSE2 `CVTTSD2SI`: convert low f64 lane (truncating toward zero) to signed i32/i64.
+    CvtTsd2Si {
+        width: Width,
+        src: ValueId,
+    },
     /// Direct Win64 / `Cross86Aot` SSA call (clobbers volatile EFLAGS!).
     CallDirect {
         target: FuncId,
@@ -529,9 +549,13 @@ impl X86Inst {
             }
             X86Op::PackedFp { lhs, rhs, .. }
             | X86Op::VecBitwise { lhs, rhs, .. }
-            | X86Op::FpCmp { lhs, rhs, .. } => {
+            | X86Op::FpCmp { lhs, rhs, .. }
+            | X86Op::VecShuffle { lhs, rhs, .. } => {
                 out.push(*lhs);
                 out.push(*rhs);
+            }
+            X86Op::CvtPs2Pd { src } | X86Op::CvtTsd2Si { src, .. } => {
+                out.push(*src);
             }
             X86Op::LoadScalarFp { addr, .. } => {
                 out.extend(addr.used_values());
@@ -660,6 +684,8 @@ pub enum Terminator {
     Ret {
         ret_val: Option<ValueId>,
         rsp_out: ValueId,
+        out_gprs: Vec<(Gpr, ValueId)>,
+        out_xmms: Vec<(Xmm, ValueId)>,
     },
     Deopt {
         target_rip: ValueId,
@@ -690,11 +716,18 @@ impl Terminator {
             Terminator::Jump(_) => Vec::new(),
             Terminator::CondBranch { cond, .. } => vec![*cond],
             Terminator::Switch { idx, .. } => vec![*idx],
-            Terminator::Ret { ret_val, rsp_out } => {
+            Terminator::Ret {
+                ret_val,
+                rsp_out,
+                out_gprs,
+                out_xmms,
+            } => {
                 let mut v = vec![*rsp_out];
                 if let Some(rv) = ret_val {
                     v.push(*rv);
                 }
+                v.extend(out_gprs.iter().map(|(_, val)| *val));
+                v.extend(out_xmms.iter().map(|(_, val)| *val));
                 v
             }
             Terminator::Deopt { target_rip, deopt } => {

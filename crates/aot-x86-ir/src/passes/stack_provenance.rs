@@ -35,18 +35,24 @@ pub fn run(func: &mut X86Function) -> usize {
         changed = false;
         for b in &func.blocks {
             for phi in &b.phis {
-                if !stack_ptrs.contains_key(&phi.dst)
-                    && !phi.incoming.is_empty()
-                    && phi.incoming.iter().all(|(_, v)| stack_ptrs.contains_key(v))
-                {
-                    let first = stack_ptrs[&phi.incoming[0].1];
-                    let merged = if phi.incoming.iter().all(|(_, v)| stack_ptrs[v] == first) {
-                        first
-                    } else {
-                        None
-                    };
-                    stack_ptrs.insert(phi.dst, merged);
-                    changed = true;
+                if !stack_ptrs.contains_key(&phi.dst) {
+                    let non_self: Vec<_> = phi
+                        .incoming
+                        .iter()
+                        .filter(|(_, v)| *v != phi.dst)
+                        .collect();
+                    if !non_self.is_empty()
+                        && non_self.iter().all(|(_, v)| stack_ptrs.contains_key(v))
+                    {
+                        let first = stack_ptrs[&non_self[0].1];
+                        let merged = if non_self.iter().all(|(_, v)| stack_ptrs[v] == first) {
+                            first
+                        } else {
+                            None
+                        };
+                        stack_ptrs.insert(phi.dst, merged);
+                        changed = true;
+                    }
                 }
             }
             for inst in &b.insts {

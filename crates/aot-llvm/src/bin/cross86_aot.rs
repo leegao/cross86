@@ -201,6 +201,7 @@ fn run() -> Result<(), String> {
     let mut v2_c86meta = false;
     let mut v2_deopt = false;
     let mut use_aot_jit = false;
+    let mut use_v2_ir = false;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
@@ -244,8 +245,13 @@ fn run() -> Result<(), String> {
             v2_deopt = true;
         } else if a == "--aot-jit" || a == "--backend=aot-jit" {
             use_aot_jit = true;
+            use_v2_ir = false;
         } else if a == "--backend=llvm" {
             use_aot_jit = false;
+            use_v2_ir = false;
+        } else if a == "--backend=v2" {
+            use_aot_jit = false;
+            use_v2_ir = true;
         } else if a == "--keep-objs" {
             keep_objs = true;
         } else if a == "--strict-no-fallback" {
@@ -321,7 +327,7 @@ fn run() -> Result<(), String> {
     let leaf_funcs = funcs.iter().filter(|f| f.is_leaf_discovered).count();
     let pdata_funcs = funcs.len() - leaf_funcs;
     let sharded = funcs.len() > shard_size;
-    let backend_name = if use_aot_jit { "aot-jit" } else { "llvm" };
+    let backend_name = if use_aot_jit { "aot-jit" } else if use_v2_ir { "v2" } else { "llvm" };
     eprintln!(
         "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, writable_code={}, backend={}, sharded={}, shard_size={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
         input_pe,
@@ -363,11 +369,94 @@ fn run() -> Result<(), String> {
     let mut direct_callees: BTreeMap<u64, String> = BTreeMap::new();
     let mut lifted_sbs: BTreeMap<u64, aarch64_ir::SuperBlock> = BTreeMap::new();
     let mut lifted_metas: BTreeMap<u64, SuperBlockMetadata> = BTreeMap::new();
+    let mut v2_lifted_ir: BTreeMap<u64, String> = BTreeMap::new();
     let imm_ranges = pe.immutable_va_ranges();
+    if use_v2_ir && !pe.has_writable_code_section {
+        let v2_lift_cfg = aot_x86_ir::lift::LiftConfig {
+            rdata_ranges: imm_ranges.clone(),
+        };
+        let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
+            has_volatile_metadata: pe.has_volatile_metadata,
+            hardware_tso: false,
+            max_layer: 4,
+        };
+        let v2_emit_opts = aot_llvm_v2::EmitOptions {
+            triple: target_triple.to_string(),
+            cpu: "generic".to_string(),
+            features: target_features.to_string(),
+            opt_level: opt_level.clamp(0, 3) as u8,
+        };
+        let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
+        let mut v2_lifted_rvas: Vec<u32> = Vec::new();
+        for f in &funcs {
+            let root_rva = f.root_rva;
+            if !bisect.allows(root_rva) {
+                continue;
+            }
+            if f.spans.len() > 1 {
+                *v2_fallback_reasons.entry("multi_span".to_string()).or_insert(0) += 1;
+                continue;
+            }
+            let primary_span = f
+                .spans
+                .iter()
+                .find(|&&(b, _)| b == root_rva)
+                .copied()
+                .unwrap_or(f.spans[0]);
+            let guest_size = primary_span.1.saturating_sub(primary_span.0);
+            let Some(bytes) = pe.read_bytes_rva(primary_span.0, guest_size as usize) else {
+                *v2_fallback_reasons.entry("read_bytes_oob".to_string()).or_insert(0) += 1;
+                continue;
+            };
+            let guest_va = pe.image_base + root_rva as u64;
+            let sym = format!("c86_aot_fn_{root_rva:08x}");
+            match aot_x86_ir::lift::lift_function(&sym, guest_va, bytes, &v2_lift_cfg) {
+                Ok(mut v2_fn) => {
+                    aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);
+                    match aot_llvm_v2::emit_guest_context_function_ir(&v2_fn, &sym, &v2_emit_opts, true) {
+                        Ok((fn_ir, _intrinsics, needs_deopt)) => {
+                            if needs_deopt && !v2_deopt {
+                                *v2_fallback_reasons.entry("needs_deopt_decl".to_string()).or_insert(0) += 1;
+                            } else {
+                                v2_lifted_ir.insert(guest_va, fn_ir);
+                                v2_lifted_rvas.push(root_rva);
+                            }
+                        }
+                        Err(e) => {
+                            let key = format!("v2_emit:{e:?}").chars().take(64).collect::<String>();
+                            *v2_fallback_reasons.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let key = format!("v2_lift:{e:?}").chars().take(64).collect::<String>();
+                    *v2_fallback_reasons.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        eprintln!(
+            "[v2] lifted {}/{} functions via aot-x86-ir + aot-llvm-v2 ({} fallback to aotv1)",
+            v2_lifted_ir.len(),
+            funcs.len(),
+            funcs.len().saturating_sub(v2_lifted_ir.len())
+        );
+        if !v2_lifted_rvas.is_empty() {
+            let preview: Vec<String> = v2_lifted_rvas.iter().take(12).map(|r| format!("{r:#x}")).collect();
+            eprintln!("[v2] lifted RVAs (first 12): {}", preview.join(", "));
+        }
+        let mut reasons_sorted: Vec<_> = v2_fallback_reasons.into_iter().collect();
+        reasons_sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        for (reason, cnt) in reasons_sorted.into_iter().take(6) {
+            eprintln!("[v2] fallback ({cnt}x): {reason}");
+        }
+    }
     if !use_aot_jit && enable_direct_calls && !pe.has_writable_code_section {
         for f in &funcs {
             let root_rva = f.root_rva;
             if !bisect.allows(root_rva) {
+                continue;
+            }
+            if v2_lifted_ir.contains_key(&(pe.image_base + root_rva as u64)) {
                 continue;
             }
             if let Ok(lf) = aot_cfg::lift_pe_function(&pe, f, pe.has_volatile_metadata) {
@@ -501,6 +590,7 @@ fn run() -> Result<(), String> {
         imm_ranges: &imm_ranges,
         lifted_sbs: &lifted_sbs,
         lifted_metas: &lifted_metas,
+        v2_lifted_ir: &v2_lifted_ir,
         fast_specs: &fast_specs,
         fast_callees: &fast_callees,
         sym_to_fast_spec: &sym_to_fast_spec,
@@ -934,6 +1024,7 @@ struct ShardCompileContext<'a> {
     imm_ranges: &'a [(u64, u64)],
     lifted_sbs: &'a BTreeMap<u64, aarch64_ir::SuperBlock>,
     lifted_metas: &'a BTreeMap<u64, SuperBlockMetadata>,
+    v2_lifted_ir: &'a BTreeMap<u64, String>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
     fast_callees: &'a BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>,
     sym_to_fast_spec: &'a BTreeMap<String, aot_cfg::FastAbiSpec>,
@@ -1052,6 +1143,23 @@ fn compile_shard(
         let mut emitted_shape_desc: u16 = 0;
         let mut emitted_entry_sym: Option<String> = None;
         let guest_va = ctx.pe.image_base + root_rva as u64;
+        if let Some(v2_ir) = ctx.v2_lifted_ir.get(&guest_va) {
+            ir.push_str(v2_ir);
+            ir.push('\n');
+            flags |= AOT_FLAG_NATIVE_BODY;
+            native_count += 1;
+            emitted_entry_sym = Some(sym.clone());
+            shard_defined_syms.insert(sym.clone());
+            entries.push(MetaEntry {
+                guest_rva: root_rva,
+                guest_size,
+                flags,
+                sym: emitted_entry_sym,
+                shape_id: emitted_shape_id,
+                param_ret_desc: emitted_shape_desc,
+            });
+            continue;
+        }
         let lifted_owned;
         let meta_owned;
         let (sb_ref, meta_ref, from_prepass) = if let Some(sb) = ctx.lifted_sbs.get(&guest_va) {
@@ -1314,6 +1422,12 @@ fn compile_shard(
             }
             ir.push_str(&ext_decls);
             emit_llvm_declarations(&mut ir);
+            if ir.contains("!invariant.load !99") {
+                let _ = writeln!(ir, "!99 = !{{}}");
+            }
+            if ir.contains("@llvm.aarch64.dmb") {
+                let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
+            }
             let compile_out = aot_llvm_sys::compile_ir_ex(
                 &ir,
                 ctx.target_triple,
@@ -1338,6 +1452,12 @@ fn compile_shard(
         dedup_and_sort_meta_entries(&mut entries);
         emit_meta_sections(&mut ir, ctx.pe, &entries, false, ctx.enable_rcpc2, ctx.v2_c86meta, ctx.v2_deopt);
         emit_llvm_declarations_ex(&mut ir, !ctx.v2_deopt);
+        if ir.contains("!invariant.load !99") {
+            let _ = writeln!(ir, "!99 = !{{}}");
+        }
+        if ir.contains("@llvm.aarch64.dmb") {
+            let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
+        }
         eprintln!(
             "Generated LLVM IR: {} bytes ({} native bodies, {} continuations, {} fallback stubs, {} bisect_excluded, {} meta entries, {} direct fastcc calls, rcpc2={})",
             ir.len(),
