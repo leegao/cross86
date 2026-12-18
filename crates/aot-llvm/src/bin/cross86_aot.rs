@@ -189,6 +189,7 @@ fn run() -> Result<(), String> {
     let mut cold_thunks = true;
     let mut enable_rcpc2 = false;
     let mut v2_rai_bare_ret = false;
+    let mut v2_c86meta = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
     let mut fallback_manifest_path: Option<String> = None;
@@ -218,6 +219,8 @@ fn run() -> Result<(), String> {
             enable_rcpc2 = true;
         } else if a == "--v2-rai-bare-ret" {
             v2_rai_bare_ret = true;
+        } else if a == "--v2-c86meta" {
+            v2_c86meta = true;
         } else if a == "--strict-no-fallback" {
             strict_no_fallback = true;
         } else if let Some(v) = a.strip_prefix("--max-fallbacks=") {
@@ -318,7 +321,7 @@ fn run() -> Result<(), String> {
     let mut link_objs: Vec<PathBuf> = Vec::new();
     let mut total_obj_bytes: usize = 0;
 
-    let linkage = if sharded {
+    let linkage = if sharded || v2_c86meta {
         EmitLinkage::ExternalArm64ec
     } else {
         EmitLinkage::InternalAotDll
@@ -669,7 +672,7 @@ fn run() -> Result<(), String> {
             }
         } else {
             dedup_and_sort_meta_entries(&mut entries);
-            emit_meta_sections(&mut ir, &pe, &entries, false, enable_rcpc2);
+            emit_meta_sections(&mut ir, &pe, &entries, false, enable_rcpc2, v2_c86meta);
             emit_llvm_declarations(&mut ir);
             eprintln!(
                 "Generated LLVM IR: {} bytes ({} native bodies, {} continuations, {} fallback stubs, {} bisect_excluded, {} meta entries, {} direct fastcc calls, rcpc2={})",
@@ -752,7 +755,7 @@ fn run() -> Result<(), String> {
         let mut meta_ir = String::new();
         writeln!(meta_ir, "; cross86-aot ARM64EC metadata module for {input_pe}").unwrap();
         writeln!(meta_ir, "target triple = \"{target_triple}\"\n").unwrap();
-        emit_meta_sections(&mut meta_ir, &pe, &entries, true, enable_rcpc2);
+        emit_meta_sections(&mut meta_ir, &pe, &entries, true, enable_rcpc2, v2_c86meta);
         let compile_out = aot_llvm_sys::compile_ir_ex(
             &meta_ir,
             target_triple,
@@ -890,6 +893,7 @@ fn emit_meta_sections(
     entries: &[MetaEntry],
     emit_decls: bool,
     enable_rcpc2: bool,
+    v2_c86meta: bool,
 ) {
     if emit_decls {
         for e in entries {
@@ -912,35 +916,63 @@ fn emit_meta_sections(
         } else {
             0
         });
-    writeln!(
-        ir,
-        "@c86_meta_table = internal constant %C86MetaSection {{ i32 1295398979, i32 1, i64 {}, i64 {}, i32 {}, i32 {}, [{} x %C86MetaEntry] [",
-        pe.image_base,
-        pe.image_size,
-        entries.len(),
-        global_flags,
-        entries.len()
-    )
-    .unwrap();
-    for (i, e) in entries.iter().enumerate() {
-        let comma = if i + 1 < entries.len() { "," } else { "" };
-        if let Some(sym) = &e.sym {
-            writeln!(
-                ir,
-                "  %C86MetaEntry {{ i32 {}, i32 {}, i32 {}, i32 0, ptr @\"#{sym}\" }}{comma}",
-                e.guest_rva, e.guest_size, e.flags
-            )
-            .unwrap();
-        } else {
-            writeln!(
-                ir,
-                "  %C86MetaEntry {{ i32 {}, i32 {}, i32 {}, i32 0, ptr null }}{comma}",
-                e.guest_rva, e.guest_size, e.flags
-            )
-            .unwrap();
+    if v2_c86meta {
+        let mut used_shapes = BTreeSet::new();
+        used_shapes.insert(aot_cfg::abi_shape::SHAPE_ID_GENERIC);
+        let tramp_ir = aot_llvm::trampolines::emit_shared_shape_trampolines_ir(&used_shapes);
+        ir.push_str(&tramp_ir);
+        let v2_entries: Vec<(u32, Option<&str>, u8, u8, u16)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.guest_rva,
+                    e.sym.as_deref(),
+                    aot_cfg::abi_shape::SHAPE_ID_GENERIC,
+                    (e.flags & 0xff) as u8,
+                    0u16,
+                )
+            })
+            .collect();
+        let meta_asm = aot_llvm::trampolines::emit_c86meta_v2_module_asm(
+            pe.image_base,
+            pe.image_size,
+            global_flags,
+            &used_shapes,
+            &v2_entries,
+        );
+        ir.push_str(&meta_asm);
+        ir.push('\n');
+    } else {
+        writeln!(
+            ir,
+            "@c86_meta_table = internal constant %C86MetaSection {{ i32 1295398979, i32 1, i64 {}, i64 {}, i32 {}, i32 {}, [{} x %C86MetaEntry] [",
+            pe.image_base,
+            pe.image_size,
+            entries.len(),
+            global_flags,
+            entries.len()
+        )
+        .unwrap();
+        for (i, e) in entries.iter().enumerate() {
+            let comma = if i + 1 < entries.len() { "," } else { "" };
+            if let Some(sym) = &e.sym {
+                writeln!(
+                    ir,
+                    "  %C86MetaEntry {{ i32 {}, i32 {}, i32 {}, i32 0, ptr @\"#{sym}\" }}{comma}",
+                    e.guest_rva, e.guest_size, e.flags
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    ir,
+                    "  %C86MetaEntry {{ i32 {}, i32 {}, i32 {}, i32 0, ptr null }}{comma}",
+                    e.guest_rva, e.guest_size, e.flags
+                )
+                .unwrap();
+            }
         }
+        writeln!(ir, "] }}, section \".c86meta\", align 8\n").unwrap();
     }
-    writeln!(ir, "] }}, section \".c86meta\", align 8\n").unwrap();
 
     let deps_str = format!(
         "C86D\0v1\0img_size={:#x}\0vol_meta={}\0funcs={}\0",
@@ -957,9 +989,17 @@ fn emit_meta_sections(
     )
     .unwrap();
 
-    writeln!(
-        ir,
-        "@llvm.used = appending global [2 x ptr] [ptr @c86_meta_table, ptr @c86_deps_table], section \"llvm.metadata\"\n"
-    )
-    .unwrap();
+    if v2_c86meta {
+        writeln!(
+            ir,
+            "@llvm.used = appending global [1 x ptr] [ptr @c86_deps_table], section \"llvm.metadata\"\n"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            ir,
+            "@llvm.used = appending global [2 x ptr] [ptr @c86_meta_table, ptr @c86_deps_table], section \"llvm.metadata\"\n"
+        )
+        .unwrap();
+    }
 }

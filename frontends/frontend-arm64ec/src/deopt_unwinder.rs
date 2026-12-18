@@ -229,6 +229,91 @@ where
     Ok(count)
 }
 
+/// Apply a reconstructed sparse/delta `"deopt"` payload (Rule #56) onto an existing guest state.
+///
+/// `values[0]` MUST be `ReconstructedValue::Scalar64(layout_mask)`:
+/// - bits `0..16`:  guest GPR bitmask (`0..15`), ascending order -> `gpr_out[r]`
+/// - bits `16..32`: guest 128-bit XMM bitmask (`0..15`), ascending order -> `xmm_out[x]`
+/// - bits `32..35`: guest flag bitmask (`0=NZCV, 1=PF, 2=AF`), ascending order -> `flags_out[f]`
+///
+/// Untouched guest registers are NOT modified (they remain valid in `MiniGuestState`).
+pub fn apply_sparse_deopt_to_guest_state(
+    values: &[ReconstructedValue],
+    gpr_out: &mut [u64; 16],
+    xmm_out: &mut [[u64; 2]; 16],
+    flags_out: &mut [u64; 3],
+) -> Result<u64, DeoptUnwindError> {
+    let layout_mask = match values.first() {
+        Some(ReconstructedValue::Scalar64(m)) => *m,
+        _ => return Err(DeoptUnwindError::BadHeader),
+    };
+    let mut idx = 1usize;
+    for r in 0u8..16 {
+        if (layout_mask & (1u64 << r)) != 0 {
+            let Some(ReconstructedValue::Scalar64(v)) = values.get(idx) else {
+                return Err(DeoptUnwindError::TruncatedTable);
+            };
+            gpr_out[r as usize] = *v;
+            idx += 1;
+        }
+    }
+    for x in 0u8..16 {
+        if (layout_mask & (1u64 << (16 + x))) != 0 {
+            let Some(ReconstructedValue::Vec128(lo, hi)) = values.get(idx) else {
+                return Err(DeoptUnwindError::TruncatedTable);
+            };
+            xmm_out[x as usize] = [*lo, *hi];
+            idx += 1;
+        }
+    }
+    for f in 0u8..3 {
+        if (layout_mask & (1u64 << (32 + f))) != 0 {
+            let Some(ReconstructedValue::Scalar64(v)) = values.get(idx) else {
+                return Err(DeoptUnwindError::TruncatedTable);
+            };
+            flags_out[f as usize] = *v;
+            idx += 1;
+        }
+    }
+    Ok(layout_mask)
+}
+
+/// Unwind a single AOT frame via an injected `RtlVirtualUnwind`-compatible stepper and
+/// reconstruct its sparse `.c86deopt` values into `gpr_out` / `xmm_out` / `flags_out`.
+///
+/// Keeping the host unwind callback generic (`unwind_step`) allows the exact same `#![no_std]`
+/// implementation to run against live `ntdll!RtlVirtualUnwind` in ARM64EC Wine/Windows AND
+/// deterministic depth-8+ mock call-chain tests without stubs.
+pub fn reconstruct_frame_from_c86deopt<R>(
+    c86deopt_table: &[u8],
+    dll_base: u64,
+    host_pc: u64,
+    frame: &HostFrameSnapshot,
+    gpr_out: &mut [u64; 16],
+    xmm_out: &mut [[u64; 2]; 16],
+    flags_out: &mut [u64; 3],
+    read_stack_bytes: R,
+) -> Result<u64, DeoptUnwindError>
+where
+    R: FnMut(u64, &mut [u8]) -> bool,
+{
+    let host_pc_offset = host_pc.checked_sub(dll_base).ok_or(DeoptUnwindError::NotFound {
+        host_pc_offset: host_pc,
+    })?;
+    let (rec, num_records, num_consts) = lookup_c86deopt_record(c86deopt_table, host_pc_offset)?;
+    let mut scratch = [ReconstructedValue::Scalar64(0); 40];
+    let n = reconstruct_deopt_values(
+        c86deopt_table,
+        rec,
+        num_records,
+        num_consts,
+        frame,
+        &mut scratch,
+        read_stack_bytes,
+    )?;
+    apply_sparse_deopt_to_guest_state(&scratch[..n], gpr_out, xmm_out, flags_out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +422,99 @@ mod tests {
         let (rec0, _, _) = lookup_c86deopt_record(&table, 0x100).unwrap();
         let err2 = reconstruct_deopt_values(&table, rec0, n_rec, n_const, &frame, &mut out, |_, _| true);
         assert!(matches!(err2, Err(DeoptUnwindError::StackOutOfBounds { .. })));
+    }
+
+    #[test]
+    fn sparse_deopt_depth8_unwind_preserves_untouched_guest_regs() {
+        // Build a .c86deopt table with 8 frames (depth 0..7) at host PC offsets 0x1000..0x8000.
+        // Each frame updates a sparse subset: GPR[depth] (via host x1), XMM[depth] (via host q2),
+        // and NZCV flag (via small constant 0x6000_0000 + depth), leaving all other guest regs untouched.
+        const DEPTH: usize = 8;
+        const HDR: usize = 16;
+        const REC_SZ: usize = 24;
+        const LOCS_PER_REC: usize = 4; // [layout_mask, gpr, xmm, nzcv]
+        let mut buf = [0u8; HDR + DEPTH * REC_SZ + DEPTH * 8 + DEPTH * LOCS_PER_REC * 8];
+        buf[0..4].copy_from_slice(&C86_DEOPT_MAGIC);
+        buf[4..6].copy_from_slice(&C86_DEOPT_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&(DEPTH as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(DEPTH as u32).to_le_bytes()); // 1 const (layout_mask) per frame
+
+        let consts_off = HDR + DEPTH * REC_SZ;
+        let locs_off = consts_off + DEPTH * 8;
+
+        for d in 0..DEPTH {
+            let r_off = HDR + d * REC_SZ;
+            let pc_off = ((d + 1) as u64) * 0x1000;
+            buf[r_off..r_off + 8].copy_from_slice(&pc_off.to_le_bytes());
+            buf[r_off + 8..r_off + 16].copy_from_slice(&(0x14000_1000u64 + (d as u64) * 0x100).to_le_bytes());
+            buf[r_off + 16..r_off + 20].copy_from_slice(&((d * LOCS_PER_REC) as u32).to_le_bytes());
+            buf[r_off + 20..r_off + 22].copy_from_slice(&(LOCS_PER_REC as u16).to_le_bytes());
+
+            let mask: u64 = (1u64 << d) | (1u64 << (16 + d)) | (1u64 << 32);
+            let c_off = consts_off + d * 8;
+            buf[c_off..c_off + 8].copy_from_slice(&mask.to_le_bytes());
+
+            let l = locs_off + d * LOCS_PER_REC * 8;
+            // Loc 0: layout_mask from constant pool index d
+            buf[l] = 5;
+            buf[l + 1] = 8;
+            buf[l + 4..l + 8].copy_from_slice(&(d as i32).to_le_bytes());
+            // Loc 1: GPR[d] in host x1 (dwarf_reg=1)
+            buf[l + 8] = 1;
+            buf[l + 9] = 8;
+            buf[l + 10..l + 12].copy_from_slice(&1u16.to_le_bytes());
+            // Loc 2: XMM[d] in host q2 (dwarf_reg=66)
+            buf[l + 16] = 1;
+            buf[l + 17] = 16;
+            buf[l + 18..l + 20].copy_from_slice(&66u16.to_le_bytes());
+            // Loc 3: NZCV in small constant
+            buf[l + 24] = 4;
+            buf[l + 25] = 8;
+            buf[l + 28..l + 32].copy_from_slice(&(0x6000_0000i32 + d as i32).to_le_bytes());
+        }
+
+        // Pre-populate guest state with sentinel values to verify untouched regs survive intact.
+        let mut gpr_out = [0xAAAA_BBBB_CCCC_DDDDu64; 16];
+        let mut xmm_out = [[0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64]; 16];
+        let mut flags_out = [0u64, 0x1234, 0x5678]; // PF & AF untouched
+        let dll_base = 0x0000_7FF6_0000_0000u64;
+
+        // Simulate unwinding 8 frames from innermost (d=7) to outermost (d=0).
+        for d in (0..DEPTH).rev() {
+            let mut frame = HostFrameSnapshot {
+                gpr: [0; 32],
+                xmm: [[0; 2]; 16],
+                stack_limit: 0x7000,
+                stack_base: 0x8000,
+            };
+            frame.gpr[1] = 0xDE00_0000_0000_0000u64 | (d as u64);
+            frame.xmm[2] = [0xF000_0000u64 | (d as u64), 0xE000_0000u64 | (d as u64)];
+            let host_pc = dll_base + ((d + 1) as u64) * 0x1000;
+            let applied_mask = reconstruct_frame_from_c86deopt(
+                &buf,
+                dll_base,
+                host_pc,
+                &frame,
+                &mut gpr_out,
+                &mut xmm_out,
+                &mut flags_out,
+                |_, _| false,
+            )
+            .unwrap();
+            assert_eq!(applied_mask, (1u64 << d) | (1u64 << (16 + d)) | (1u64 << 32));
+        }
+
+        // Verify all 8 unwound GPRs/XMMs updated, while GPR[8..16], XMM[8..16], PF, AF stayed untouched!
+        for d in 0..DEPTH {
+            assert_eq!(gpr_out[d], 0xDE00_0000_0000_0000u64 | (d as u64));
+            assert_eq!(xmm_out[d], [0xF000_0000u64 | (d as u64), 0xE000_0000u64 | (d as u64)]);
+        }
+        for u in DEPTH..16 {
+            assert_eq!(gpr_out[u], 0xAAAA_BBBB_CCCC_DDDDu64);
+            assert_eq!(xmm_out[u], [0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64]);
+        }
+        assert_eq!(flags_out[0], 0x6000_0000); // outermost d=0 wrote NZCV last
+        assert_eq!(flags_out[1], 0x1234);      // PF untouched
+        assert_eq!(flags_out[2], 0x5678);      // AF untouched
     }
 }

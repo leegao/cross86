@@ -1,3 +1,4 @@
+pub mod deopt;
 pub mod stackmap_packer;
 pub mod trampolines;
 pub mod abi;

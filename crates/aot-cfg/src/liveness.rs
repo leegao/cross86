@@ -1587,16 +1587,35 @@ pub fn propagate_rai_bare_ret(
     specs: &mut BTreeMap<u64, FastAbiSpec>,
 ) {
     // 1. Compute local `rai_safe` for each lifted function from its PE machine-code span.
+    //    Include BOTH `.pdata` root entries AND `.pdata`-less leaf functions discovered by
+    //    `pe.build_logical_functions()` (Checkpoint v6 fix for Unknown #57: skipping leaf
+    //    functions poisoned every caller of a leaf helper, e.g. `bench_rec_call` 0x13b0).
     let pdata_map = crate::pdata_summary::parse_pe_pdata_summaries(pe);
+    let logical_spans: std::collections::HashMap<u32, u32> = pe
+        .build_logical_functions()
+        .into_iter()
+        .filter_map(|f| {
+            let end_rva = f
+                .spans
+                .iter()
+                .find(|&&(b, _)| b == f.root_rva)
+                .map(|&(_, e)| e)
+                .or_else(|| f.spans.first().map(|&(_, e)| e))?;
+            (end_rva > f.root_rva).then_some((f.root_rva, end_rva))
+        })
+        .collect();
     for (&va, spec) in specs.iter_mut() {
         let rva = va.saturating_sub(pe.image_base) as u32;
-        if let Some(sum) = pdata_map.get(&rva) {
-            if !sum.is_chained_subregion && sum.end_rva > sum.func_rva {
-                let len = (sum.end_rva - sum.func_rva) as usize;
-                if let Some(bytes) = pe.read_bytes_rva(sum.func_rva, len) {
-                    let rep = crate::rai_safe::analyze_rai_safe(bytes, pe.image_base, sum.func_rva);
-                    spec.rai_safe = rep.rai_safe;
-                }
+        let span_end = pdata_map
+            .get(&rva)
+            .filter(|sum| !sum.is_chained_subregion && sum.end_rva > sum.func_rva)
+            .map(|sum| sum.end_rva)
+            .or_else(|| logical_spans.get(&rva).copied());
+        if let Some(end_rva) = span_end {
+            let len = (end_rva - rva) as usize;
+            if let Some(bytes) = pe.read_bytes_rva(rva, len) {
+                let rep = crate::rai_safe::analyze_rai_safe(bytes, pe.image_base, rva);
+                spec.rai_safe = rep.rai_safe;
             }
         }
         spec.bare_ret_safe = spec.rai_safe && !spec.may_early_exit && spec.has_normal_return;

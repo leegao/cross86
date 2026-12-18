@@ -20,6 +20,28 @@ pub struct C86MetaEntry {
 
 const _: () = assert!(std::mem::size_of::<C86MetaEntry>() == 12);
 
+/// `.c86meta` section magic (`"C86M"` little-endian).
+pub const C86_META_MAGIC: u32 = 0x4D36_3843;
+/// `.c86meta` v2 format version (32B header + `[u64; 32]` shape trampolines + 12B entries).
+pub const C86_META_VERSION_V2: u32 = 2;
+/// Fixed number of canonical signature-shape trampoline slots in `.c86meta` v2.
+pub const SHAPE_TRAMPOLINE_COUNT: usize = 32;
+
+/// Unified 32-byte `.c86meta` v2 header shared between `trampolines.rs` and `aot_loader.rs`
+/// (resolves Unknown #58).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct C86MetaV2Header {
+    pub magic: u32,
+    pub version: u32,
+    pub guest_image_base: u64,
+    pub guest_image_size: u64,
+    pub entry_count: u32,
+    pub flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<C86MetaV2Header>() == 32);
+
 pub const C86_META_FLAG_RAI_SAFE: u8 = 1 << 0;
 pub const C86_META_FLAG_PDATA_VERIFIED: u8 = 1 << 1;
 pub const C86_META_FLAG_HAS_DEOPT: u8 = 1 << 2;

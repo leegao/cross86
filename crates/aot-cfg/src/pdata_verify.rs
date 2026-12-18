@@ -8,8 +8,8 @@
 //! a declared save slot, invalid prologue instruction, or prologue exceeding function bounds)
 //! returns a structured `PdataVerifyError` with the exact guest RVA.
 
-use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
-use std::collections::{BTreeMap, BTreeSet};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Parsed summary of a function's Windows x64 `UNWIND_INFO` (including any `UNW_FLAG_CHAININFO` chain).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,16 +141,13 @@ pub fn verify_pdata_against_code(
     }
 
     let func_va = image_base + summary.func_rva as u64;
+    let func_end_va = func_va + code.len() as u64;
     let prolog_end_va = func_va + summary.prolog_size as u64;
 
-    let mut dec = Decoder::with_ip(64, code, func_va, DecoderOptions::NONE);
-    let mut rsp_delta: i64 = 0; // current RSP - rsp_entry (negative after push/sub)
-    let mut last_rax_imm: Option<i64> = None; // tracks `mov eax/rax, IMM; call __chkstk; sub rsp, rax`
     let mut prolog_saved_gprs: BTreeSet<u8> = BTreeSet::new();
     let mut prolog_saved_xmms: BTreeSet<u8> = BTreeSet::new();
-    let mut restored_gprs: BTreeSet<u8> = BTreeSet::new();
-    let mut restored_xmms: BTreeSet<u8> = BTreeSet::new();
-    let mut saw_ret = false;
+    let mut saw_ret_or_tailcall = false;
+    let mut any_restored_gprs: u16 = 0;
 
     // Collect all declared save slot byte ranges [off, off+size) relative to rsp_entry
     let mut gpr_slots: BTreeSet<i64> = BTreeSet::new();
@@ -163,172 +160,354 @@ pub fn verify_pdata_against_code(
         xmm_slots.insert(off + 8);
     }
 
-    while dec.can_decode() {
-        let insn = dec.decode();
-        let ip = insn.ip();
-        let rva = (ip - image_base) as u32;
-        let in_prolog = ip < prolog_end_va;
+    // BFS CFG worklist (Unknown #59): tracks per-path (rsp_delta, frame_reg_delta, restored masks)
+    // so early-return epilogues never corrupt rsp_delta for subsequent blocks.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct PathState {
+        rsp_delta: i64,
+        frame_reg_delta: Option<i64>,
+        last_rax_imm: Option<i64>,
+        restored_gprs: u16,
+        restored_xmms: u16,
+    }
 
-        if insn.mnemonic() == Mnemonic::INVALID {
-            if in_prolog {
-                errors.push(PdataVerifyError::InvalidPrologInstruction {
-                    func_rva: summary.func_rva,
-                    rva,
-                });
-            }
+    let mut worklist: VecDeque<(usize, PathState)> = VecDeque::new();
+    let mut visited: HashMap<usize, PathState> = HashMap::new();
+    let init = PathState {
+        rsp_delta: 0,
+        frame_reg_delta: None,
+        last_rax_imm: None,
+        restored_gprs: 0,
+        restored_xmms: 0,
+    };
+    worklist.push_back((0, init));
+    visited.insert(0, init);
+
+    let frame_reg_idx = summary.frame_reg;
+    let mut steps = 0usize;
+    let max_steps = (code.len().max(64)) * 4;
+
+    while let Some((start_off, mut st)) = worklist.pop_front() {
+        if start_off >= code.len() {
             continue;
         }
+        let mut dec = Decoder::with_ip(
+            64,
+            &code[start_off..],
+            func_va + start_off as u64,
+            DecoderOptions::NONE,
+        );
 
-        match insn.mnemonic() {
-            Mnemonic::Push => {
-                rsp_delta -= 8;
-                if in_prolog && insn.op0_kind() == OpKind::Register {
-                    if let Some(g) = reg_to_gpr_idx(insn.op0_register()) {
-                        if summary.saved_gprs.get(&g) == Some(&rsp_delta) {
-                            prolog_saved_gprs.insert(g);
+        while dec.can_decode() {
+            steps += 1;
+            if steps > max_steps {
+                break;
+            }
+            let insn = dec.decode();
+            let ip = insn.ip();
+            let rva = (ip - image_base) as u32;
+            let in_prolog = ip < prolog_end_va;
+
+            if insn.mnemonic() == Mnemonic::INVALID {
+                if in_prolog {
+                    errors.push(PdataVerifyError::InvalidPrologInstruction {
+                        func_rva: summary.func_rva,
+                        rva,
+                    });
+                }
+                break;
+            }
+
+            let resolve_base_delta = |base: Register, st: &PathState| -> Option<i64> {
+                if base == Register::RSP {
+                    Some(st.rsp_delta)
+                } else if let Some(fr) = frame_reg_idx {
+                    if reg_to_gpr_idx(base) == Some(fr) {
+                        st.frame_reg_delta
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            match insn.mnemonic() {
+                Mnemonic::Push => {
+                    st.rsp_delta -= 8;
+                    if in_prolog && insn.op0_kind() == OpKind::Register {
+                        if let Some(g) = reg_to_gpr_idx(insn.op0_register()) {
+                            if summary.saved_gprs.get(&g) == Some(&st.rsp_delta) {
+                                prolog_saved_gprs.insert(g);
+                            }
                         }
                     }
                 }
-            }
-            Mnemonic::Pop => {
-                let slot = rsp_delta;
-                if !in_prolog && insn.op0_kind() == OpKind::Register {
-                    if let Some(g) = reg_to_gpr_idx(insn.op0_register()) {
-                        if summary.saved_gprs.get(&g) == Some(&slot) {
-                            restored_gprs.insert(g);
+                Mnemonic::Pop => {
+                    let slot = st.rsp_delta;
+                    if !in_prolog && insn.op0_kind() == OpKind::Register {
+                        if let Some(g) = reg_to_gpr_idx(insn.op0_register()) {
+                            if summary.saved_gprs.get(&g) == Some(&slot) {
+                                st.restored_gprs |= 1u16 << g;
+                                any_restored_gprs |= 1u16 << g;
+                            }
                         }
                     }
+                    st.rsp_delta += 8;
                 }
-                rsp_delta += 8;
-            }
-            Mnemonic::Sub if insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RSP => {
-                if matches!(
-                    insn.op1_kind(),
-                    OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64
-                ) {
-                    let imm = insn.immediate64() as i64;
-                    rsp_delta -= imm;
-                } else if insn.op1_kind() == OpKind::Register && insn.op1_register() == Register::RAX {
-                    if let Some(imm) = last_rax_imm {
-                        rsp_delta -= imm;
-                    }
-                }
-            }
-            Mnemonic::Add if insn.op0_kind() == OpKind::Register && insn.op0_register() == Register::RSP => {
-                if matches!(
-                    insn.op1_kind(),
-                    OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64
-                ) {
-                    let imm = insn.immediate64() as i64;
-                    rsp_delta += imm;
-                }
-            }
-            Mnemonic::Mov => {
-                // Track `mov eax, IMM` / `mov rax, IMM` for Windows >=4KB stack-probe `__chkstk` prologues.
-                if insn.op0_kind() == OpKind::Register
-                    && matches!(insn.op0_register(), Register::EAX | Register::RAX)
+                Mnemonic::Sub
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op0_register() == Register::RSP =>
                 {
                     if matches!(
                         insn.op1_kind(),
-                        OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
+                        OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64
                     ) {
-                        last_rax_imm = Some(insn.immediate64() as i64);
-                    } else {
-                        last_rax_imm = None;
-                    }
-                }
-                // Memory write `[rsp + disp], reg/imm`
-                if insn.op0_kind() == OpKind::Memory && insn.memory_base() == Register::RSP {
-                    let eff_off = rsp_delta + insn.memory_displacement64() as i64;
-                    if in_prolog {
-                        if insn.op1_kind() == OpKind::Register {
-                            if let Some(g) = reg_to_gpr_idx(insn.op1_register()) {
-                                if summary.saved_gprs.get(&g) == Some(&eff_off) {
-                                    prolog_saved_gprs.insert(g);
-                                }
-                            }
-                        }
-                    } else if gpr_slots.contains(&eff_off) || xmm_slots.contains(&eff_off) {
-                        errors.push(PdataVerifyError::SaveSlotClobberedInBody {
-                            func_rva: summary.func_rva,
-                            rva,
-                            slot_off: eff_off,
-                        });
-                    }
-                }
-                // Memory read `reg, [rsp + disp]`
-                if !in_prolog
-                    && insn.op0_kind() == OpKind::Register
-                    && insn.op1_kind() == OpKind::Memory
-                    && insn.memory_base() == Register::RSP
-                {
-                    let eff_off = rsp_delta + insn.memory_displacement64() as i64;
-                    if let Some(g) = reg_to_gpr_idx(insn.op0_register()) {
-                        if summary.saved_gprs.get(&g) == Some(&eff_off) {
-                            restored_gprs.insert(g);
-                        }
-                    }
-                }
-            }
-            m if is_xmm_mov(m) => {
-                // Save: `movaps/movups/movdqa/movdqu [rsp + disp], xmm`
-                if insn.op0_kind() == OpKind::Memory && insn.memory_base() == Register::RSP {
-                    let eff_off = rsp_delta + insn.memory_displacement64() as i64;
-                    if in_prolog {
-                        if insn.op1_kind() == OpKind::Register {
-                            if let Some(x) = reg_to_xmm_idx(insn.op1_register()) {
-                                if summary.saved_xmms.get(&x) == Some(&eff_off) {
-                                    prolog_saved_xmms.insert(x);
-                                }
-                            }
-                        }
-                    } else if gpr_slots.contains(&eff_off)
-                        || xmm_slots.contains(&eff_off)
-                        || xmm_slots.contains(&(eff_off + 8))
+                        st.rsp_delta -= insn.immediate64() as i64;
+                    } else if insn.op1_kind() == OpKind::Register
+                        && insn.op1_register() == Register::RAX
                     {
-                        errors.push(PdataVerifyError::SaveSlotClobberedInBody {
-                            func_rva: summary.func_rva,
-                            rva,
-                            slot_off: eff_off,
-                        });
-                    }
-                }
-                // Restore: `movaps/movups/movdqa/movdqu xmm, [rsp + disp]`
-                if !in_prolog
-                    && insn.op0_kind() == OpKind::Register
-                    && insn.op1_kind() == OpKind::Memory
-                    && insn.memory_base() == Register::RSP
-                {
-                    let eff_off = rsp_delta + insn.memory_displacement64() as i64;
-                    if let Some(x) = reg_to_xmm_idx(insn.op0_register()) {
-                        if summary.saved_xmms.get(&x) == Some(&eff_off) {
-                            restored_xmms.insert(x);
+                        if let Some(imm) = st.last_rax_imm {
+                            st.rsp_delta -= imm;
                         }
                     }
                 }
-            }
-            Mnemonic::Ret => {
-                saw_ret = true;
-                for &g in summary.saved_gprs.keys() {
-                    if !restored_gprs.contains(&g) {
-                        errors.push(PdataVerifyError::ForgedGprRestoreMissing {
-                            func_rva: summary.func_rva,
-                            gpr: g,
-                            ret_rva: rva,
-                        });
+                Mnemonic::Add
+                    if insn.op0_kind() == OpKind::Register
+                        && insn.op0_register() == Register::RSP =>
+                {
+                    if matches!(
+                        insn.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate8to64 | OpKind::Immediate32to64
+                    ) {
+                        st.rsp_delta += insn.immediate64() as i64;
                     }
                 }
-                for &x in summary.saved_xmms.keys() {
-                    if !restored_xmms.contains(&x) {
-                        errors.push(PdataVerifyError::ForgedXmmRestoreMissing {
-                            func_rva: summary.func_rva,
-                            xmm: x,
-                            ret_rva: rva,
-                        });
+                Mnemonic::Lea => {
+                    // Track `lea rbp, [rsp + disp]` in prologue and `lea rsp, [rbp/rsp + disp]` in epilogue.
+                    if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Memory {
+                        if in_prolog
+                            && frame_reg_idx.is_some()
+                            && reg_to_gpr_idx(insn.op0_register()) == frame_reg_idx
+                            && insn.memory_base() == Register::RSP
+                            && insn.memory_index() == Register::None
+                        {
+                            st.frame_reg_delta =
+                                Some(st.rsp_delta + insn.memory_displacement64() as i64);
+                        } else if insn.op0_register() == Register::RSP
+                            && insn.memory_index() == Register::None
+                        {
+                            if let Some(base_d) = resolve_base_delta(insn.memory_base(), &st) {
+                                st.rsp_delta = base_d + insn.memory_displacement64() as i64;
+                            }
+                        }
                     }
                 }
+                Mnemonic::Mov => {
+                    // Track `mov eax/rax, IMM` for Windows >=4KB stack-probe `__chkstk` prologues.
+                    if insn.op0_kind() == OpKind::Register
+                        && matches!(insn.op0_register(), Register::EAX | Register::RAX)
+                    {
+                        if matches!(
+                            insn.op1_kind(),
+                            OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
+                        ) {
+                            st.last_rax_imm = Some(insn.immediate64() as i64);
+                        } else {
+                            st.last_rax_imm = None;
+                        }
+                    }
+                    // Track `mov frame_reg, rsp` in prologue and `mov rsp, frame_reg` in epilogue.
+                    if insn.op0_kind() == OpKind::Register && insn.op1_kind() == OpKind::Register {
+                        if in_prolog
+                            && frame_reg_idx.is_some()
+                            && reg_to_gpr_idx(insn.op0_register()) == frame_reg_idx
+                            && insn.op1_register() == Register::RSP
+                        {
+                            st.frame_reg_delta = Some(st.rsp_delta);
+                        } else if insn.op0_register() == Register::RSP
+                            && frame_reg_idx.is_some()
+                            && reg_to_gpr_idx(insn.op1_register()) == frame_reg_idx
+                        {
+                            if let Some(fd) = st.frame_reg_delta {
+                                st.rsp_delta = fd;
+                            }
+                        }
+                    }
+                    // Memory write `[rsp/frame_reg + disp], reg/imm`
+                    if insn.op0_kind() == OpKind::Memory && insn.memory_index() == Register::None {
+                        if let Some(base_d) = resolve_base_delta(insn.memory_base(), &st) {
+                            let eff_off = base_d + insn.memory_displacement64() as i64;
+                            if in_prolog {
+                                if insn.op1_kind() == OpKind::Register {
+                                    if let Some(g) = reg_to_gpr_idx(insn.op1_register()) {
+                                        if summary.saved_gprs.get(&g) == Some(&eff_off) {
+                                            prolog_saved_gprs.insert(g);
+                                        }
+                                    }
+                                }
+                            } else if gpr_slots.contains(&eff_off) || xmm_slots.contains(&eff_off) {
+                                errors.push(PdataVerifyError::SaveSlotClobberedInBody {
+                                    func_rva: summary.func_rva,
+                                    rva,
+                                    slot_off: eff_off,
+                                });
+                            }
+                        }
+                    }
+                    // Memory read `reg, [rsp/frame_reg + disp]`
+                    if !in_prolog
+                        && insn.op0_kind() == OpKind::Register
+                        && insn.op1_kind() == OpKind::Memory
+                        && insn.memory_index() == Register::None
+                    {
+                        if let Some(base_d) = resolve_base_delta(insn.memory_base(), &st) {
+                            let eff_off = base_d + insn.memory_displacement64() as i64;
+                            if let Some(g) = reg_to_gpr_idx(insn.op0_register()) {
+                                if summary.saved_gprs.get(&g) == Some(&eff_off) {
+                                    st.restored_gprs |= 1u16 << g;
+                                    any_restored_gprs |= 1u16 << g;
+                                }
+                            }
+                        }
+                    }
+                }
+                m if is_xmm_mov(m) => {
+                    // Save: `movaps/movups/movdqa/movdqu [rsp/frame_reg + disp], xmm`
+                    if insn.op0_kind() == OpKind::Memory && insn.memory_index() == Register::None {
+                        if let Some(base_d) = resolve_base_delta(insn.memory_base(), &st) {
+                            let eff_off = base_d + insn.memory_displacement64() as i64;
+                            if in_prolog {
+                                if insn.op1_kind() == OpKind::Register {
+                                    if let Some(x) = reg_to_xmm_idx(insn.op1_register()) {
+                                        if summary.saved_xmms.get(&x) == Some(&eff_off) {
+                                            prolog_saved_xmms.insert(x);
+                                        }
+                                    }
+                                }
+                            } else if gpr_slots.contains(&eff_off)
+                                || xmm_slots.contains(&eff_off)
+                                || xmm_slots.contains(&(eff_off + 8))
+                            {
+                                errors.push(PdataVerifyError::SaveSlotClobberedInBody {
+                                    func_rva: summary.func_rva,
+                                    rva,
+                                    slot_off: eff_off,
+                                });
+                            }
+                        }
+                    }
+                    // Restore: `movaps/movups/movdqa/movdqu xmm, [rsp/frame_reg + disp]`
+                    if !in_prolog
+                        && insn.op0_kind() == OpKind::Register
+                        && insn.op1_kind() == OpKind::Memory
+                        && insn.memory_index() == Register::None
+                    {
+                        if let Some(base_d) = resolve_base_delta(insn.memory_base(), &st) {
+                            let eff_off = base_d + insn.memory_displacement64() as i64;
+                            if let Some(x) = reg_to_xmm_idx(insn.op0_register()) {
+                                if summary.saved_xmms.get(&x) == Some(&eff_off) {
+                                    st.restored_xmms |= 1u16 << x;
+                                }
+                            }
+                        }
+                    }
+                }
+                Mnemonic::Ret => {
+                    saw_ret_or_tailcall = true;
+                    for &g in summary.saved_gprs.keys() {
+                        if (st.restored_gprs & (1u16 << g)) == 0 {
+                            errors.push(PdataVerifyError::ForgedGprRestoreMissing {
+                                func_rva: summary.func_rva,
+                                gpr: g,
+                                ret_rva: rva,
+                            });
+                        }
+                    }
+                    for &x in summary.saved_xmms.keys() {
+                        if (st.restored_xmms & (1u16 << x)) == 0 {
+                            errors.push(PdataVerifyError::ForgedXmmRestoreMissing {
+                                func_rva: summary.func_rva,
+                                xmm: x,
+                                ret_rva: rva,
+                            });
+                        }
+                    }
+                    break;
+                }
+                _ => {}
             }
-            _ => {}
+
+            // Control-flow transitions for BFS CFG traversal
+            match insn.flow_control() {
+                FlowControl::ConditionalBranch => {
+                    let tgt = insn.near_branch_target();
+                    if tgt >= func_va && tgt < func_end_va {
+                        let off = (tgt - func_va) as usize;
+                        if let Some(prev) = visited.get(&off) {
+                            // Re-enqueue only if restored mask shrunk (more conservative)
+                            let merged = PathState {
+                                restored_gprs: prev.restored_gprs & st.restored_gprs,
+                                restored_xmms: prev.restored_xmms & st.restored_xmms,
+                                ..*prev
+                            };
+                            if merged != *prev {
+                                visited.insert(off, merged);
+                                worklist.push_back((off, merged));
+                            }
+                        } else {
+                            visited.insert(off, st);
+                            worklist.push_back((off, st));
+                        }
+                    }
+                }
+                FlowControl::UnconditionalBranch => {
+                    let tgt = insn.near_branch_target();
+                    if tgt >= func_va && tgt < func_end_va {
+                        let off = (tgt - func_va) as usize;
+                        if let Some(prev) = visited.get(&off) {
+                            let merged = PathState {
+                                restored_gprs: prev.restored_gprs & st.restored_gprs,
+                                restored_xmms: prev.restored_xmms & st.restored_xmms,
+                                ..*prev
+                            };
+                            if merged != *prev {
+                                visited.insert(off, merged);
+                                worklist.push_back((off, merged));
+                            }
+                        } else {
+                            visited.insert(off, st);
+                            worklist.push_back((off, st));
+                        }
+                    } else {
+                        // External tail-call: verify all saves restored before jumping out.
+                        saw_ret_or_tailcall = true;
+                        for &g in summary.saved_gprs.keys() {
+                            if (st.restored_gprs & (1u16 << g)) == 0 {
+                                errors.push(PdataVerifyError::ForgedGprRestoreMissing {
+                                    func_rva: summary.func_rva,
+                                    gpr: g,
+                                    ret_rva: rva,
+                                });
+                            }
+                        }
+                        for &x in summary.saved_xmms.keys() {
+                            if (st.restored_xmms & (1u16 << x)) == 0 {
+                                errors.push(PdataVerifyError::ForgedXmmRestoreMissing {
+                                    func_rva: summary.func_rva,
+                                    xmm: x,
+                                    ret_rva: rva,
+                                });
+                            }
+                        }
+                    }
+                    break;
+                }
+                FlowControl::IndirectBranch | FlowControl::Exception => {
+                    break;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -349,10 +528,9 @@ pub fn verify_pdata_against_code(
         }
     }
 
-    if !saw_ret && (!summary.saved_gprs.is_empty() || !summary.saved_xmms.is_empty()) {
-        // Tail-call or noreturn without verified restore; fail-loud for now
+    if !saw_ret_or_tailcall && (!summary.saved_gprs.is_empty() || !summary.saved_xmms.is_empty()) {
         for &g in summary.saved_gprs.keys() {
-            if !restored_gprs.contains(&g) {
+            if (any_restored_gprs & (1u16 << g)) == 0 {
                 errors.push(PdataVerifyError::ForgedGprRestoreMissing {
                     func_rva: summary.func_rva,
                     gpr: g,
