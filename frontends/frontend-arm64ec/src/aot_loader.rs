@@ -159,7 +159,7 @@ enum C86MetaTable {
 /// Shared state layout passed to M1/M3 AOT functions via `__cross86_jit_to_aot_thunk`.
 /// v2.1 (448 bytes, 16-byte aligned): repurposes index 23 (`_pad0`) as `smc_epoch_ptr`.
 #[repr(C, align(16))]
-struct MiniGuestState {
+pub(crate) struct MiniGuestState {
     gpr: [u64; 16],
     nzcv: u64,
     gs_base: u64,
@@ -504,8 +504,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         }
         // Patch exported `c86_deopt_handler_ptr` and `c86_ext_call_handler_ptr` in `.data`
         // at DLL load time (Unknown #63 & Phase 3.6).
-        let deopt_patched = unsafe {
-            patch_exported_handler(
+        let deopt_patched = patch_exported_handler(
                 base_ptr,
                 dll_base,
                 opt_base,
@@ -513,10 +512,8 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 opt_size,
                 b"c86_deopt_handler_ptr",
                 cross86_deopt_trampoline as *const () as u64,
-            )
-        };
-        let _ext_call_patched = unsafe {
-            patch_exported_handler(
+            );
+        let _ext_call_patched = patch_exported_handler(
                 base_ptr,
                 dll_base,
                 opt_base,
@@ -524,8 +521,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 opt_size,
                 b"c86_ext_call_handler_ptr",
                 cross86_aot_to_jit_bridge as *const () as u64,
-            )
-        };
+            );
         (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
@@ -1117,6 +1113,9 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
         prev: core::ptr::null_mut(),
     };
     let anchor_guard = unsafe { DeoptAnchorGuard::push(&mut anchor as *mut AotDeoptAnchor) };
+    // Unknown #81: Count entry before invoking AOT so process-terminating functions
+    // (e.g. `main()` calling `ExitProcess` via `@__c86_ext_call`) still record their hit.
+    let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     let aot_fn = match target {
         DispatchTarget::V1Direct(fn_ptr) => {
             unsafe { jit_to_aot_thunk(fn_ptr, &mut st, &mut anchor.thunk_sp as *mut u64) };
@@ -1140,12 +1139,12 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     // has mutated guest stack state and MUST commit `st` to `context`.
     if st.next_rip == 0 || (st.next_rip == entry_rip && st.gpr[4] == old_rsp) {
         // Cold fault/deopt at function entry (e.g., #DE on first instruction):
-        // fall through to JIT without updating context or looping in prepare_dispatch.
+        // roll back entry hit count and fall through to JIT without looping in prepare_dispatch.
+        AOT_EXEC_HITS.fetch_sub(1, Ordering::Relaxed);
         return false;
     }
     let context = unsafe { &mut (*thread_ptr).context };
     sync_mini_to_guest(&st, context, st.next_rip);
-    let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     if hits <= 5 || hits == 10 || hits == 50 || hits == 100 || (hits % 250 == 0) {
         let mut msg = String::new();
         let _ = write!(

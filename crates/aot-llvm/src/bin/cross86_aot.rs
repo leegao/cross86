@@ -201,6 +201,7 @@ fn run() -> Result<(), String> {
     let mut v2_deopt = false;
     let mut use_aot_jit = false;
     let mut use_v2_ir = false;
+    let mut tso_max_layer: u8 = 4;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
@@ -248,6 +249,8 @@ fn run() -> Result<(), String> {
         } else if a == "--backend=llvm" {
             use_aot_jit = false;
             use_v2_ir = false;
+        } else if let Some(l) = a.strip_prefix("--tso-layer=") {
+            tso_max_layer = l.parse::<u8>().unwrap_or(4).clamp(1, 5);
         } else if a == "--backend=v2" {
             use_aot_jit = false;
             use_v2_ir = true;
@@ -369,15 +372,18 @@ fn run() -> Result<(), String> {
     let mut lifted_sbs: BTreeMap<u64, aarch64_ir::SuperBlock> = BTreeMap::new();
     let mut lifted_metas: BTreeMap<u64, SuperBlockMetadata> = BTreeMap::new();
     let mut v2_lifted_ir: BTreeMap<u64, String> = BTreeMap::new();
+    let mut v2_intrinsics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let imm_ranges = pe.immutable_va_ranges();
     if use_v2_ir && !pe.has_writable_code_section {
+        let all_pe_vas: BTreeSet<u64> = funcs.iter().map(|f| pe.image_base + f.root_rva as u64).collect();
         let v2_lift_cfg = aot_x86_ir::lift::LiftConfig {
             rdata_ranges: imm_ranges.clone(),
+            known_callees: all_pe_vas,
         };
         let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
             has_volatile_metadata: pe.has_volatile_metadata,
             hardware_tso: false,
-            max_layer: 4,
+            max_layer: tso_max_layer,
         };
         let v2_emit_opts = aot_llvm_v2::EmitOptions {
             triple: target_triple.to_string(),
@@ -387,6 +393,7 @@ fn run() -> Result<(), String> {
         };
         let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut v2_lifted_rvas: Vec<u32> = Vec::new();
+        let mut v2_lifted_fns: Vec<(u32, u64, String, aot_x86_ir::X86Function)> = Vec::new();
         for f in &funcs {
             let root_rva = f.root_rva;
             if !bisect.allows(root_rva) {
@@ -412,23 +419,78 @@ fn run() -> Result<(), String> {
             match aot_x86_ir::lift::lift_function(&sym, guest_va, bytes, &v2_lift_cfg) {
                 Ok(mut v2_fn) => {
                     aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);
-                    match aot_llvm_v2::emit_guest_context_function_ir(&v2_fn, &sym, &v2_emit_opts, true) {
-                        Ok((fn_ir, _intrinsics, needs_deopt)) => {
-                            if needs_deopt && !v2_deopt {
-                                *v2_fallback_reasons.entry("needs_deopt_decl".to_string()).or_insert(0) += 1;
-                            } else {
-                                v2_lifted_ir.insert(guest_va, fn_ir);
-                                v2_lifted_rvas.push(root_rva);
-                            }
-                        }
-                        Err(e) => {
-                            let key = format!("v2_emit:{e:?}").chars().take(64).collect::<String>();
-                            *v2_fallback_reasons.entry(key).or_insert(0) += 1;
-                        }
-                    }
+                    v2_lifted_fns.push((root_rva, guest_va, sym, v2_fn));
                 }
                 Err(e) => {
                     let key = format!("v2_lift:{e:?}").chars().take(64).collect::<String>();
+                    *v2_fallback_reasons.entry(key).or_insert(0) += 1;
+                }
+            }
+        }
+        // Pass 2: Build intra-module v2->v2 fastcc callee table (for single-shard modules)
+        // with monotone `needs_state` propagation.
+        let mut v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
+        if !sharded {
+            for (_, guest_va, sym, v2_fn) in &v2_lifted_fns {
+                if let Some(sig) = aot_llvm_v2::analyze_v2_fast_callee(v2_fn, sym) {
+                    v2_fast_callees.insert(*guest_va, sig);
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                let mut to_remove: Vec<u64> = Vec::new();
+                for (_, guest_va, _, v2_fn) in &v2_lifted_fns {
+                    let Some(cur_needs_state) = v2_fast_callees.get(guest_va).map(|s| s.needs_state) else {
+                        continue;
+                    };
+                    let mut need_s = cur_needs_state;
+                    for b in &v2_fn.blocks {
+                        for inst in &b.insts {
+                            if let aot_x86_ir::X86Op::CallDirect { target_va, .. } = &inst.op {
+                                match v2_fast_callees.get(target_va) {
+                                    Some(csig) if csig.needs_state => need_s = true,
+                                    None => need_s = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if need_s && !cur_needs_state {
+                        if let Some(sig) = v2_fast_callees.get_mut(guest_va) {
+                            sig.needs_state = true;
+                            if sig.entry_gprs.len() > 7 {
+                                to_remove.push(*guest_va);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                for va in to_remove {
+                    v2_fast_callees.remove(&va);
+                    changed = true;
+                }
+            }
+        }
+        for (root_rva, guest_va, sym, v2_fn) in &v2_lifted_fns {
+            match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                v2_fn,
+                sym,
+                &v2_emit_opts,
+                true,
+                &v2_fast_callees,
+            ) {
+                Ok((fn_ir, intrinsics, needs_deopt)) => {
+                    if needs_deopt && !v2_deopt {
+                        *v2_fallback_reasons.entry("needs_deopt_decl".to_string()).or_insert(0) += 1;
+                    } else {
+                        v2_lifted_ir.insert(*guest_va, fn_ir);
+                        v2_intrinsics.extend(intrinsics);
+                        v2_lifted_rvas.push(*root_rva);
+                    }
+                }
+                Err(e) => {
+                    let key = format!("v2_emit:{e:?}").chars().take(64).collect::<String>();
                     *v2_fallback_reasons.entry(key).or_insert(0) += 1;
                 }
             }
@@ -590,6 +652,7 @@ fn run() -> Result<(), String> {
         lifted_sbs: &lifted_sbs,
         lifted_metas: &lifted_metas,
         v2_lifted_ir: &v2_lifted_ir,
+        v2_intrinsics: &v2_intrinsics,
         fast_specs: &fast_specs,
         fast_callees: &fast_callees,
         sym_to_fast_spec: &sym_to_fast_spec,
@@ -1048,6 +1111,7 @@ struct ShardCompileContext<'a> {
     lifted_sbs: &'a BTreeMap<u64, aarch64_ir::SuperBlock>,
     lifted_metas: &'a BTreeMap<u64, SuperBlockMetadata>,
     v2_lifted_ir: &'a BTreeMap<u64, String>,
+    v2_intrinsics: &'a BTreeSet<String>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
     fast_callees: &'a BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>,
     sym_to_fast_spec: &'a BTreeMap<String, aot_cfg::FastAbiSpec>,
@@ -1113,6 +1177,20 @@ fn compile_shard(
     };
     let aot_jit_pool = aarch64_codegen::BufferPool::default();
 
+    for decl in ctx.v2_intrinsics {
+        if decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit") { continue; }
+        // Avoid duplicate declarations already emitted in shard header (e.g. `@__c86_ext_call`, `@llvm.memset`)
+        let key = decl
+            .split('@')
+            .nth(1)
+            .and_then(|s| s.split('(').next())
+            .map(|n| format!("@{n}("));
+        let already = key.as_deref().map(|k| ir.contains(k)).unwrap_or(false);
+        if !already {
+            ir.push_str(decl);
+            ir.push('\n');
+        }
+    }
     let mut shard_defined_syms: BTreeSet<String> = BTreeSet::new();
     let shard_vas: BTreeSet<u64> = chunk
         .iter()
@@ -1433,7 +1511,7 @@ fn compile_shard(
                             let ptys = fast_abi_param_types(cspec);
                             writeln!(
                                 ext_decls,
-                                "declare dso_local fastcc {rty} @\"{base_sym}_fast\"({})",
+                                "declare dso_local {} {rty} @\"{base_sym}_fast\"({})", aot_llvm::aot_cc_ir(),
                                 ptys.join(", ")
                             )
                             .unwrap();

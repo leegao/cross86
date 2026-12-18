@@ -506,15 +506,56 @@ pub enum X86Op {
         width: Width,
         src: ValueId,
     },
-    /// Direct Win64 / `Cross86Aot` SSA call (clobbers volatile EFLAGS!).
-    CallDirect {
-        target: FuncId,
-        args: Vec<ValueId>,
+    /// Stage C: `REP STOSB/W/D/Q` memory fill (`dst` = RDI, `val` = AL/AX/EAX/RAX, `count` = RCX).
+    RepStos {
+        elem_w: Width,
+        dst: ValueId,
+        val: ValueId,
+        count: ValueId,
+        df_zero: bool,
     },
-    /// External Win32 / JIT-bridge call with cold deopt state.
+    /// Stage C: `REP MOVSB/W/D/Q` memory copy (`dst` = RDI, `src` = RSI, `count` = RCX).
+    RepMovs {
+        elem_w: Width,
+        dst: ValueId,
+        src: ValueId,
+        count: ValueId,
+        df_zero: bool,
+    },
+    /// Stage C: `REPE`/`REPNE SCASB` scan (`dst` = RDI, `val` = AL, `count` = RCX) -> returns remaining RCX.
+    RepScas {
+        elem_w: Width,
+        rep_ne: bool,
+        dst: ValueId,
+        val: ValueId,
+        count: ValueId,
+        df_zero: bool,
+    },
+    /// Stage B: Direct intra-module SSA call (`CALL rel32`, clobbers volatile EFLAGS).
+    /// Produces a call-token `ValueId` consumed by `CallResultGpr`/`CallResultXmm`.
+    CallDirect {
+        target_va: u64,
+        next_rip: u64,
+        in_gprs: Vec<(Gpr, ValueId)>,
+        in_xmms: Vec<(Xmm, ValueId)>,
+    },
+    /// Stage B: External Win32 / indirect JIT-bridge call (`@__c86_ext_call`).
+    /// Produces a call-token `ValueId` consumed by `CallResultGpr`/`CallResultXmm`.
     CallExternal {
         target: ValueId,
+        next_rip: u64,
         deopt: DeoptState,
+        in_xmms: Vec<(Xmm, ValueId)>,
+    },
+    /// Stage B: Extract post-call GPR from a `CallDirect` or `CallExternal` call token.
+    CallResultGpr {
+        call_id: ValueId,
+        gpr: Gpr,
+    },
+    /// Stage B: Extract post-call XMM from a `CallDirect` or `CallExternal` call token.
+    CallResultXmm {
+        call_id: ValueId,
+        xmm: Xmm,
     },
     /// Non-terminating cold deopt guard (e.g. `#DE` divide-by-zero check).
     DeoptExit {
@@ -632,10 +673,32 @@ impl X86Inst {
                 out.extend(addr.used_values());
                 out.push(*delta);
             }
-            X86Op::CallDirect { args, .. } => out.extend(args.iter().copied()),
-            X86Op::CallExternal { target, deopt } => {
+            X86Op::RepStos { dst, val, count, .. } => {
+                out.push(*dst);
+                out.push(*val);
+                out.push(*count);
+            }
+            X86Op::RepMovs { dst, src, count, .. } => {
+                out.push(*dst);
+                out.push(*src);
+                out.push(*count);
+            }
+            X86Op::RepScas { dst, val, count, .. } => {
+                out.push(*dst);
+                out.push(*val);
+                out.push(*count);
+            }
+            X86Op::CallDirect { in_gprs, in_xmms, .. } => {
+                out.extend(in_gprs.iter().map(|(_, v)| *v));
+                out.extend(in_xmms.iter().map(|(_, v)| *v));
+            }
+            X86Op::CallExternal { target, deopt, in_xmms, .. } => {
                 out.push(*target);
                 out.extend(deopt.live_gprs.iter().map(|(_, v)| *v));
+                out.extend(in_xmms.iter().map(|(_, v)| *v));
+            }
+            X86Op::CallResultGpr { call_id, .. } | X86Op::CallResultXmm { call_id, .. } => {
+                out.push(*call_id);
             }
             X86Op::DeoptExit { target_rip, deopt } => {
                 out.push(*target_rip);

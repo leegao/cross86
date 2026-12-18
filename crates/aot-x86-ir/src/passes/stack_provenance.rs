@@ -120,11 +120,11 @@ pub fn run(func: &mut X86Function) -> usize {
                         frame_escapes = true;
                     }
                 }
-                X86Op::CallDirect { args, .. } => {
+                X86Op::CallDirect { in_gprs, .. } => {
                     // Win64 RSP is always live across calls, but passing a stack-slot address
                     // (e.g. `lea rcx, [rsp+0x20]`) as an argument allows the callee to alias
                     // our local frame or publish it to another thread.
-                    if args.iter().any(|a| stack_ptrs.contains_key(a)) {
+                    if in_gprs.iter().any(|(g, a)| *g != Gpr::Rsp && stack_ptrs.contains_key(a)) {
                         frame_escapes = true;
                     }
                 }

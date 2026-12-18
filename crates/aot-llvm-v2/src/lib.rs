@@ -123,6 +123,168 @@ fn cond_to_icmp(cc: CondCode) -> Option<&'static str> {
     })
 }
 
+/// Signature descriptor for an intra-module `aot-llvm-v2` fast-ABI (`fastcc`) callee.
+#[derive(Debug, Clone)]
+pub struct V2FastCallee {
+    pub sym: String,
+    pub needs_state: bool,
+    pub entry_gprs: Vec<Gpr>,
+    pub entry_xmms: Vec<Xmm>,
+    pub out_gprs: Vec<Gpr>,
+    pub out_xmms: Vec<Xmm>,
+}
+
+impl V2FastCallee {
+    pub fn ret_ty(&self) -> String {
+        let mut fields: Vec<&'static str> = Vec::new();
+        for _ in &self.out_gprs {
+            fields.push("i64");
+        }
+        for _ in &self.out_xmms {
+            fields.push("<2 x i64>");
+        }
+        if fields.is_empty() {
+            "void".to_string()
+        } else if fields.len() == 1 {
+            fields[0].to_string()
+        } else {
+            format!("{{ {} }}", fields.join(", "))
+        }
+    }
+}
+
+/// Computes whether `func` qualifies for an intra-module `fastcc` v2->v2 inner body.
+pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCallee> {
+    let mut entry_gprs_set: BTreeSet<Gpr> = BTreeSet::new();
+    let mut entry_xmms_set: BTreeSet<Xmm> = BTreeSet::new();
+    let mut out_gprs_set: BTreeSet<Gpr> = BTreeSet::new();
+    let mut out_xmms_set: BTreeSet<Xmm> = BTreeSet::new();
+    let mut needs_state = false;
+    let mut has_ret = false;
+
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match &inst.op {
+                X86Op::EntryGpr(g) => { entry_gprs_set.insert(*g); }
+                X86Op::EntryXmm(x) => { entry_xmms_set.insert(*x); }
+                X86Op::CallExternal { .. } => { needs_state = true; }
+                X86Op::Lea(addr)
+                | X86Op::Load { addr, .. }
+                | X86Op::Store { addr, .. }
+                | X86Op::LoadScalarFp { addr, .. }
+                | X86Op::StoreScalarFp { addr, .. }
+                | X86Op::AtomicCmpxchg { addr, .. }
+                | X86Op::AtomicXadd { addr, .. } => {
+                    if addr.seg_gs || addr.rip_rel {
+                        needs_state = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Ret { out_gprs, out_xmms, .. } = &b.term {
+            has_ret = true;
+            for &(g, _) in out_gprs {
+                out_gprs_set.insert(g);
+            }
+            for &(x, _) in out_xmms {
+                out_xmms_set.insert(x);
+            }
+        }
+    }
+    if !has_ret {
+        return None;
+    }
+    let max_in_gprs = if needs_state { 7 } else { 8 };
+    if entry_gprs_set.len() > max_in_gprs
+        || entry_xmms_set.len() > 8
+        || out_gprs_set.len() > 8
+        || out_xmms_set.len() > 8
+    {
+        return None;
+    }
+    Some(V2FastCallee {
+        sym: sym.to_string(),
+        needs_state,
+        entry_gprs: entry_gprs_set.into_iter().collect(),
+        entry_xmms: entry_xmms_set.into_iter().collect(),
+        out_gprs: out_gprs_set.into_iter().collect(),
+        out_xmms: out_xmms_set.into_iter().collect(),
+    })
+}
+
+const REP_MOVSB_HELPER_IR: &str = r#"define internal fastcc void @__c86_v2_rep_movsb(i64 %dst, i64 %src, i64 %cnt) nounwind uwtable {
+entry:
+  %z = icmp eq i64 %cnt, 0
+  br i1 %z, label %done, label %chk
+chk:
+  %d1 = sub i64 %dst, %src
+  %d2 = sub i64 %src, %dst
+  %ok1 = icmp uge i64 %d1, %cnt
+  %ok2 = icmp uge i64 %d2, %cnt
+  %no_ov = and i1 %ok1, %ok2
+  br i1 %no_ov, label %fast, label %slow
+fast:
+  %dp = inttoptr i64 %dst to ptr
+  %sp = inttoptr i64 %src to ptr
+  call void @llvm.memcpy.p0.p0.i64(ptr %dp, ptr %sp, i64 %cnt, i1 false)
+  ret void
+slow:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %slow ], [ %inext, %loop ]
+  %sa = add i64 %src, %i
+  %da = add i64 %dst, %i
+  %sp2 = inttoptr i64 %sa to ptr
+  %dp2 = inttoptr i64 %da to ptr
+  %b = load i8, ptr %sp2, align 1
+  store i8 %b, ptr %dp2, align 1
+  %inext = add nuw i64 %i, 1
+  %cont = icmp ult i64 %inext, %cnt
+  br i1 %cont, label %loop, label %done
+done:
+  ret void
+}"#;
+
+const REP_SCASB_HELPER_IR: &str = r#"define internal fastcc i64 @__c86_v2_rep_scasb(i64 %dst, i8 %val, i64 %cnt, i1 %rep_ne) nounwind uwtable {
+entry:
+  %z = icmp eq i64 %cnt, 0
+  br i1 %z, label %done0, label %loop
+done0:
+  ret i64 0
+loop:
+  %rem = phi i64 [ %cnt, %entry ], [ %rem1, %next ]
+  %ptr = phi i64 [ %dst, %entry ], [ %ptr1, %next ]
+  %p = inttoptr i64 %ptr to ptr
+  %b = load i8, ptr %p, align 1
+  %eq = icmp eq i8 %b, %val
+  %stop = select i1 %rep_ne, i1 %eq, i1 false
+  %neq = xor i1 %eq, true
+  %stop2 = select i1 %rep_ne, i1 %stop, i1 %neq
+  %rem1 = sub i64 %rem, 1
+  %ptr1 = add i64 %ptr, 1
+  %done_cnt = icmp eq i64 %rem1, 0
+  %exit = or i1 %stop2, %done_cnt
+  br i1 %exit, label %retblk, label %next
+next:
+  br label %loop
+retblk:
+  ret i64 %rem1
+}"#;
+
+#[derive(Debug, Clone)]
+enum CallResultSource {
+    FromState,
+    FromFastStruct {
+        res_var: String,
+        ret_ty: String,
+        out_gprs: Vec<Gpr>,
+        out_xmms: Vec<Xmm>,
+        pre_gprs: BTreeMap<Gpr, ValueId>,
+        pre_xmms: BTreeMap<Xmm, ValueId>,
+    },
+}
+
 struct Emitter {
     ir: String,
     tmp_idx: u32,
@@ -130,6 +292,7 @@ struct Emitter {
     flag_origins: BTreeMap<FlagTokenId, FlagOrigin>,
     needed_intrinsics: BTreeSet<String>,
     needs_deopt_decl: bool,
+    call_sources: BTreeMap<ValueId, CallResultSource>,
 }
 
 impl Emitter {
@@ -141,6 +304,7 @@ impl Emitter {
             flag_origins: BTreeMap::new(),
             needed_intrinsics: BTreeSet::new(),
             needs_deopt_decl: false,
+            call_sources: BTreeMap::new(),
         }
     }
 
@@ -258,11 +422,13 @@ impl Emitter {
 enum EmitMode<'a> {
     StandaloneSsa,
     GuestContext { sym_name: &'a str, omit_header: bool },
+    V2FastInner { sig: &'a V2FastCallee },
 }
 
 /// Emits a self-contained LLVM 21 IR module for a verified `X86Function`.
 pub fn emit_function_ir(func: &X86Function, opts: &EmitOptions) -> Result<String, EmitError> {
-    emit_ir_impl(func, opts, EmitMode::StandaloneSsa).map(|(ir, _, _)| ir)
+    let empty = BTreeMap::new();
+    emit_ir_impl(func, opts, EmitMode::StandaloneSsa, &empty).map(|(ir, _, _)| ir)
 }
 
 /// Emits a `GuestContext`-ABI ARM64EC function (`define dso_local void @"#{sym_name}"(ptr %state) uwtable`)
@@ -273,13 +439,116 @@ pub fn emit_guest_context_function_ir(
     opts: &EmitOptions,
     omit_header: bool,
 ) -> Result<(String, BTreeSet<String>, bool), EmitError> {
-    emit_ir_impl(func, opts, EmitMode::GuestContext { sym_name, omit_header })
+    let empty = BTreeMap::new();
+    emit_guest_context_function_ir_with_callees(func, sym_name, opts, omit_header, &empty)
+}
+
+/// Emits a `GuestContext`-ABI ARM64EC function (and optional `internal fastcc` inner body
+/// for intra-module v2->v2 calls) ready to be linked into a `cross86-aot` `.aot.dll` shard.
+pub fn emit_guest_context_function_ir_with_callees(
+    func: &X86Function,
+    sym_name: &str,
+    opts: &EmitOptions,
+    omit_header: bool,
+    v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
+) -> Result<(String, BTreeSet<String>, bool), EmitError> {
+    if let Some(self_sig) = v2_fast_callees.get(&func.entry_rip) {
+        let (inner_ir, intrinsics, needs_deopt) =
+            emit_ir_impl(func, opts, EmitMode::V2FastInner { sig: self_sig }, v2_fast_callees)?;
+        let mut full = String::with_capacity(inner_ir.len() + 1024);
+        if !omit_header {
+            let _ = writeln!(full, "target triple = \"{}\"\n", opts.triple);
+        }
+        full.push_str(&inner_ir);
+        let _ = writeln!(full, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable {{");
+        let _ = writeln!(full, "entry:");
+        let mut call_args: Vec<String> = Vec::new();
+        if self_sig.needs_state {
+            call_args.push("ptr %state".to_string());
+        }
+        for (i, &g) in self_sig.entry_gprs.iter().enumerate() {
+            let slot = g as u8;
+            let _ = writeln!(full, "  %p_ig{i} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+            let _ = writeln!(full, "  %ig{i} = load i64, ptr %p_ig{i}, align 8");
+            call_args.push(format!("i64 %ig{i}"));
+        }
+        for (i, &x) in self_sig.entry_xmms.iter().enumerate() {
+            let slot = 12 + (x.0 as usize);
+            let _ = writeln!(full, "  %p_ix{i} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+            let _ = writeln!(full, "  %ix{i} = load <2 x i64>, ptr %p_ix{i}, align 16");
+            call_args.push(format!("<2 x i64> %ix{i}"));
+        }
+        let ret_ty = self_sig.ret_ty();
+        let total_outs = self_sig.out_gprs.len() + self_sig.out_xmms.len();
+        if total_outs == 0 {
+            let _ = writeln!(full, "  call fastcc void @\"#{}_v2\"({})", self_sig.sym, call_args.join(", "));
+        } else {
+            let _ = writeln!(full, "  %res = call fastcc {ret_ty} @\"#{}_v2\"({})", self_sig.sym, call_args.join(", "));
+        }
+        let mut rsp_out_var: Option<String> = None;
+        for (i, &g) in self_sig.out_gprs.iter().enumerate() {
+            let v = if total_outs == 1 {
+                "%res".to_string()
+            } else {
+                let vn = format!("%og{i}");
+                let _ = writeln!(full, "  {vn} = extractvalue {ret_ty} %res, {i}");
+                vn
+            };
+            if g == Gpr::Rsp {
+                rsp_out_var = Some(v.clone());
+            }
+            let slot = g as u8;
+            let _ = writeln!(full, "  %p_og{i} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+            let _ = writeln!(full, "  store i64 {v}, ptr %p_og{i}, align 8");
+        }
+        for (j, &x) in self_sig.out_xmms.iter().enumerate() {
+            let idx = self_sig.out_gprs.len() + j;
+            let v = if total_outs == 1 {
+                "%res".to_string()
+            } else {
+                let vn = format!("%ox{j}");
+                let _ = writeln!(full, "  {vn} = extractvalue {ret_ty} %res, {idx}");
+                vn
+            };
+            let slot = 12 + (x.0 as usize);
+            let _ = writeln!(full, "  %p_ox{j} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+            let _ = writeln!(full, "  store <2 x i64> {v}, ptr %p_ox{j}, align 16");
+        }
+        let rsp_v = if let Some(rv) = rsp_out_var {
+            rv
+        } else {
+            let _ = writeln!(full, "  %p_rsp_f = getelementptr inbounds i64, ptr %state, i64 4");
+            let _ = writeln!(full, "  %rsp_f = load i64, ptr %p_rsp_f, align 8");
+            "%rsp_f".to_string()
+        };
+        let _ = writeln!(full, "  %ra_addr = sub i64 {rsp_v}, 8");
+        let _ = writeln!(full, "  %ra_ptr = inttoptr i64 %ra_addr to ptr");
+        let _ = writeln!(full, "  %ra_val = load i64, ptr %ra_ptr, align 8");
+        let _ = writeln!(full, "  %p_rip = getelementptr inbounds i64, ptr %state, i64 20");
+        let _ = writeln!(full, "  store i64 %ra_val, ptr %p_rip, align 8");
+        let _ = writeln!(full, "  ret void");
+        let _ = writeln!(full, "}}\n");
+        if !omit_header {
+            for decl in &intrinsics {
+                let _ = writeln!(full, "{decl}");
+            }
+        }
+        Ok((full, intrinsics, needs_deopt))
+    } else {
+        emit_ir_impl(
+            func,
+            opts,
+            EmitMode::GuestContext { sym_name, omit_header },
+            v2_fast_callees,
+        )
+    }
 }
 
 fn emit_ir_impl(
     func: &X86Function,
     opts: &EmitOptions,
     mode: EmitMode<'_>,
+    v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
 ) -> Result<(String, BTreeSet<String>, bool), EmitError> {
     if let Err(errs) = verify_function(func) {
         return Err(EmitError::VerificationFailed(errs));
@@ -366,6 +635,14 @@ fn emit_ir_impl(
     for b in &func.blocks {
         for inst in &b.insts {
             match &inst.op {
+                X86Op::CallExternal { .. } => {
+                    uses_rip_rel = true;
+                }
+                X86Op::CallDirect { target_va, .. } => {
+                    if !v2_fast_callees.contains_key(target_va) {
+                        uses_rip_rel = true;
+                    }
+                }
                 X86Op::Load { addr, .. }
                 | X86Op::Store { addr, .. }
                 | X86Op::LoadScalarFp { addr, .. }
@@ -405,13 +682,37 @@ fn emit_ir_impl(
             }
             let _ = writeln!(em.ir, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable {{");
         }
+        EmitMode::V2FastInner { sig } => {
+            let mut params: Vec<String> = Vec::new();
+            if sig.needs_state {
+                params.push("ptr %state".to_string());
+            }
+            for &g in &sig.entry_gprs {
+                params.push(format!("i64 {}", Emitter::gpr_arg_name(g)));
+            }
+            for &x in &sig.entry_xmms {
+                params.push(format!("<2 x i64> %arg_xmm{}", x.0));
+            }
+            let ret_ty = sig.ret_ty();
+            let _ = writeln!(
+                em.ir,
+                "define internal fastcc {ret_ty} @\"#{}_v2\"({}) uwtable {{",
+                sig.sym,
+                params.join(", ")
+            );
+        }
     }
 
     let mut cold_deopt_blocks: Vec<String> = Vec::new();
+    let has_state_ptr = match mode {
+        EmitMode::GuestContext { .. } => true,
+        EmitMode::V2FastInner { sig } => sig.needs_state,
+        EmitMode::StandaloneSsa => false,
+    };
 
     for b in &func.blocks {
         let _ = writeln!(em.ir, "{}:", bb_name(b.id));
-        if b.id == BlockId(0) && matches!(mode, EmitMode::GuestContext { .. }) {
+        if b.id == BlockId(0) && has_state_ptr {
             if uses_gs {
                 let _ = writeln!(em.ir, "  %p_gs = getelementptr inbounds i64, ptr %state, i64 17");
                 let _ = writeln!(em.ir, "  %gs_base = load i64, ptr %p_gs, align 8");
@@ -443,7 +744,7 @@ fn emit_ir_impl(
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
                         match mode {
-                            EmitMode::StandaloneSsa => {
+                            EmitMode::StandaloneSsa | EmitMode::V2FastInner { .. } => {
                                 let _ = writeln!(
                                     em.ir,
                                     "  {} = add i64 {}, 0",
@@ -760,7 +1061,9 @@ fn emit_ir_impl(
                 X86Op::Lea(addr) => {
                     if let Some(dst) = inst.dst {
                         let ptr = em.emit_addr(addr);
-                        let _ = writeln!(em.ir, "  {} = ptrtoint ptr {ptr} to i64", val_name(dst));
+                        let dst_w = inst.dst_width.unwrap_or(Width::W64);
+                        let dst_ty = llvm_int_ty(dst_w);
+                        let _ = writeln!(em.ir, "  {} = ptrtoint ptr {ptr} to {dst_ty}", val_name(dst));
                     }
                 }
                 X86Op::Load {
@@ -972,7 +1275,7 @@ fn emit_ir_impl(
                 X86Op::EntryXmm(x) => {
                     if let Some(dst) = inst.dst {
                         match mode {
-                            EmitMode::StandaloneSsa => {
+                            EmitMode::StandaloneSsa | EmitMode::V2FastInner { .. } => {
                                 let _ = writeln!(
                                     em.ir,
                                     "  {} = bitcast <2 x i64> %arg_xmm{} to <2 x i64>",
@@ -1193,12 +1496,285 @@ fn emit_ir_impl(
                 }
                 X86Op::CvtTsd2Si { width, src } => {
                     if let Some(dst) = inst.dst {
-                        let ity = llvm_int_ty(*width);
+                        let (ity, intr, lo_hex, hi_hex, sentinel) = match *width {
+                            Width::W64 => (
+                                "i64",
+                                "@llvm.fptosi.sat.i64.f64",
+                                "0xC3E0000000000000", // -2^63 exact
+                                "0x43E0000000000000", // +2^63 exact
+                                "-9223372036854775808",
+                            ),
+                            _ => (
+                                "i32",
+                                "@llvm.fptosi.sat.i32.f64",
+                                "0xC1E0000000000000", // -2^31 exact
+                                "0x41E0000000000000", // +2^31 exact
+                                "-2147483648",
+                            ),
+                        };
+                        em.needed_intrinsics.insert(format!("declare {ity} {intr}(double)"));
                         let v2d = em.next_tmp();
                         let d0 = em.next_tmp();
+                        let sat = em.next_tmp();
+                        let ok_lo = em.next_tmp();
+                        let ok_hi = em.next_tmp();
+                        let ok = em.next_tmp();
                         let _ = writeln!(em.ir, "  {v2d} = bitcast <2 x i64> {} to <2 x double>", val_name(*src));
                         let _ = writeln!(em.ir, "  {d0} = extractelement <2 x double> {v2d}, i32 0");
-                        let _ = writeln!(em.ir, "  {} = fptosi double {d0} to {ity}", val_name(dst));
+                        let _ = writeln!(em.ir, "  {sat} = call {ity} {intr}(double {d0})");
+                        let _ = writeln!(em.ir, "  {ok_lo} = fcmp oge double {d0}, {lo_hex}");
+                        let _ = writeln!(em.ir, "  {ok_hi} = fcmp olt double {d0}, {hi_hex}");
+                        let _ = writeln!(em.ir, "  {ok} = and i1 {ok_lo}, {ok_hi}");
+                        let _ = writeln!(
+                            em.ir,
+                            "  {} = select i1 {ok}, {ity} {sat}, {ity} {sentinel}",
+                            val_name(dst)
+                        );
+                    }
+                }
+                X86Op::RepStos { elem_w: Width::W8, dst, val, count, df_zero: true } => {
+                    em.needed_intrinsics.insert(
+                        "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)".to_string(),
+                    );
+                    let dp = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {dp} = inttoptr i64 {} to ptr", val_name(*dst));
+                    let _ = writeln!(
+                        em.ir,
+                        "  call void @llvm.memset.p0.i64(ptr {dp}, i8 {}, i64 {}, i1 false)",
+                        val_name(*val),
+                        val_name(*count)
+                    );
+                }
+                X86Op::RepMovs { elem_w: Width::W8, dst, src, count, df_zero: true } => {
+                    em.needed_intrinsics.insert(
+                        "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)".to_string(),
+                    );
+                    em.needed_intrinsics.insert(REP_MOVSB_HELPER_IR.to_string());
+                    let _ = writeln!(
+                        em.ir,
+                        "  call fastcc void @__c86_v2_rep_movsb(i64 {}, i64 {}, i64 {})",
+                        val_name(*dst),
+                        val_name(*src),
+                        val_name(*count)
+                    );
+                }
+                X86Op::RepScas { elem_w: Width::W8, rep_ne, dst, val, count, df_zero: true } => {
+                    em.needed_intrinsics.insert(REP_SCASB_HELPER_IR.to_string());
+                    let rn = if *rep_ne { "true" } else { "false" };
+                    if let Some(d) = inst.dst {
+                        let _ = writeln!(
+                            em.ir,
+                            "  {} = call fastcc i64 @__c86_v2_rep_scasb(i64 {}, i8 {}, i64 {}, i1 {rn})",
+                            val_name(d),
+                            val_name(*dst),
+                            val_name(*val),
+                            val_name(*count)
+                        );
+                    }
+                }
+                X86Op::CallDirect { target_va, next_rip, in_gprs, in_xmms } => {
+                    let tok = inst.dst.unwrap();
+                    let pre_gprs: BTreeMap<Gpr, ValueId> = in_gprs.iter().copied().collect();
+                    let pre_xmms: BTreeMap<Xmm, ValueId> = in_xmms.iter().copied().collect();
+                    let rsp_pre = pre_gprs[&Gpr::Rsp];
+                    let rsp_call = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {rsp_call} = sub i64 {}, 8", val_name(rsp_pre));
+                    if let Some(callee) = v2_fast_callees.get(target_va) {
+                        let mut cargs: Vec<String> = Vec::new();
+                        if callee.needs_state {
+                            cargs.push("ptr %state".to_string());
+                        }
+                        for &g in &callee.entry_gprs {
+                            if g == Gpr::Rsp {
+                                cargs.push(format!("i64 {rsp_call}"));
+                            } else {
+                                cargs.push(format!("i64 {}", val_name(pre_gprs[&g])));
+                            }
+                        }
+                        for &x in &callee.entry_xmms {
+                            if let Some(&xv) = pre_xmms.get(&x) {
+                                cargs.push(format!("<2 x i64> {}", val_name(xv)));
+                            } else {
+                                cargs.push("<2 x i64> zeroinitializer".to_string());
+                            }
+                        }
+                        let rty = callee.ret_ty();
+                        let res_var = em.next_tmp();
+                        if rty == "void" {
+                            let _ = writeln!(
+                                em.ir,
+                                "  call fastcc void @\"#{}_v2\"({})",
+                                callee.sym,
+                                cargs.join(", ")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {res_var} = call fastcc {rty} @\"#{}_v2\"({})",
+                                callee.sym,
+                                cargs.join(", ")
+                            );
+                        }
+                        let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
+                        em.call_sources.insert(
+                            tok,
+                            CallResultSource::FromFastStruct {
+                                res_var,
+                                ret_ty: rty,
+                                out_gprs: callee.out_gprs.clone(),
+                                out_xmms: callee.out_xmms.clone(),
+                                pre_gprs,
+                                pre_xmms,
+                            },
+                        );
+                    } else if has_state_ptr {
+                        em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
+                        let ra_v = em.next_tmp();
+                        let ra_p = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {ra_v} = add i64 %image_slide, {}", *next_rip as i64);
+                        let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
+                        let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
+                        for &(g, v) in in_gprs {
+                            let slot = g as u8;
+                            let p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                            if g == Gpr::Rsp {
+                                let _ = writeln!(em.ir, "  store i64 {rsp_call}, ptr {p}, align 8");
+                            } else {
+                                let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                            }
+                        }
+                        for &(x, v) in in_xmms {
+                            let slot = 12 + (x.0 as usize);
+                            let p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                            let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                        }
+                        let tgt = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {tgt} = add i64 %image_slide, {}", *target_va as i64);
+                        let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
+                        let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
+                        em.call_sources.insert(tok, CallResultSource::FromState);
+                    } else {
+                        return Err(EmitError::UnsupportedOp("CallDirect to external callee without %state".to_string()));
+                    }
+                }
+                X86Op::CallExternal { target, next_rip, deopt, in_xmms } => {
+                    if !has_state_ptr {
+                        return Err(EmitError::UnsupportedOp("CallExternal requires %state".to_string()));
+                    }
+                    let tok = inst.dst.unwrap();
+                    em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
+                    let rsp_pre = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rsp).map(|(_, v)| *v).unwrap();
+                    let rsp_call = em.next_tmp();
+                    let ra_v = em.next_tmp();
+                    let ra_p = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {rsp_call} = sub i64 {}, 8", val_name(rsp_pre));
+                    let _ = writeln!(em.ir, "  {ra_v} = add i64 %image_slide, {}", *next_rip as i64);
+                    let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
+                    let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
+                    for &(g, v) in &deopt.live_gprs {
+                        let slot = g as u8;
+                        let p = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                        if g == Gpr::Rsp {
+                            let _ = writeln!(em.ir, "  store i64 {rsp_call}, ptr {p}, align 8");
+                        } else {
+                            let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                        }
+                    }
+                    for &(x, v) in in_xmms {
+                        let slot = 12 + (x.0 as usize);
+                        let p = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                        let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                    }
+                    let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {}, ptr %state)", val_name(*target));
+                    let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
+                    em.call_sources.insert(tok, CallResultSource::FromState);
+                }
+                X86Op::CallResultGpr { call_id, gpr } => {
+                    if let Some(dst) = inst.dst {
+                        match em.call_sources.get(call_id).cloned() {
+                            Some(CallResultSource::FromState) => {
+                                let slot = *gpr as u8;
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {} = load i64, ptr {p}, align 8", val_name(dst));
+                            }
+                            Some(CallResultSource::FromFastStruct {
+                                res_var,
+                                ret_ty,
+                                out_gprs,
+                                out_xmms,
+                                pre_gprs,
+                                ..
+                            }) => {
+                                let total = out_gprs.len() + out_xmms.len();
+                                if let Some(idx) = out_gprs.iter().position(|g| g == gpr) {
+                                    if total == 1 {
+                                        let _ = writeln!(em.ir, "  {} = add i64 {res_var}, 0", val_name(dst));
+                                    } else {
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {} = extractvalue {ret_ty} {res_var}, {idx}",
+                                            val_name(dst)
+                                        );
+                                    }
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = add i64 {}, 0",
+                                        val_name(dst),
+                                        val_name(pre_gprs[gpr])
+                                    );
+                                }
+                            }
+                            None => {
+                                return Err(EmitError::UnsupportedOp("CallResultGpr without Call source".to_string()));
+                            }
+                        }
+                    }
+                }
+                X86Op::CallResultXmm { call_id, xmm } => {
+                    if let Some(dst) = inst.dst {
+                        match em.call_sources.get(call_id).cloned() {
+                            Some(CallResultSource::FromState) => {
+                                let slot = 12 + (xmm.0 as usize);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
+                            }
+                            Some(CallResultSource::FromFastStruct {
+                                res_var,
+                                ret_ty,
+                                out_gprs,
+                                out_xmms,
+                                pre_xmms,
+                                ..
+                            }) => {
+                                let total = out_gprs.len() + out_xmms.len();
+                                if let Some(j) = out_xmms.iter().position(|x| x == xmm) {
+                                    let idx = out_gprs.len() + j;
+                                    if total == 1 {
+                                        let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> {res_var} to <2 x i64>", val_name(dst));
+                                    } else {
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {} = extractvalue {ret_ty} {res_var}, {idx}",
+                                            val_name(dst)
+                                        );
+                                    }
+                                } else if let Some(&pv) = pre_xmms.get(xmm) {
+                                    let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> {} to <2 x i64>", val_name(dst), val_name(pv));
+                                } else {
+                                    let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> zeroinitializer to <2 x i64>", val_name(dst));
+                                }
+                            }
+                            None => {
+                                return Err(EmitError::UnsupportedOp("CallResultXmm without Call source".to_string()));
+                            }
+                        }
                     }
                 }
                 other => {
@@ -1232,14 +1808,16 @@ fn emit_ir_impl(
                 targets,
                 default,
             } => {
+                let idx_w = em.val_widths.get(idx).copied().unwrap_or(Width::W64);
+                let idx_ty = llvm_int_ty(idx_w);
                 let _ = writeln!(
                     em.ir,
-                    "  switch i32 {}, label %{} [",
+                    "  switch {idx_ty} {}, label %{} [",
                     val_name(*idx),
                     bb_name(*default)
                 );
                 for (i, t) in targets.iter().enumerate() {
-                    let _ = writeln!(em.ir, "    i32 {i}, label %{}", bb_name(*t));
+                    let _ = writeln!(em.ir, "    {idx_ty} {i}, label %{}", bb_name(*t));
                 }
                 let _ = writeln!(em.ir, "  ]");
             }
@@ -1280,6 +1858,40 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  store i64 {ra_val}, ptr {p_rip}, align 8");
                     let _ = writeln!(em.ir, "  ret void");
                 }
+                EmitMode::V2FastInner { sig } => {
+                    let gmap: BTreeMap<Gpr, ValueId> = out_gprs.iter().copied().collect();
+                    let xmap: BTreeMap<Xmm, ValueId> = out_xmms.iter().copied().collect();
+                    let ret_ty = sig.ret_ty();
+                    let total = sig.out_gprs.len() + sig.out_xmms.len();
+                    if total == 0 {
+                        let _ = writeln!(em.ir, "  ret void");
+                    } else if total == 1 {
+                        if let Some(&g) = sig.out_gprs.first() {
+                            let v = gmap.get(&g).copied().map(val_name).unwrap_or_else(|| "0".to_string());
+                            let _ = writeln!(em.ir, "  ret i64 {v}");
+                        } else {
+                            let x = sig.out_xmms[0];
+                            let v = xmap.get(&x).copied().map(val_name).unwrap_or_else(|| "zeroinitializer".to_string());
+                            let _ = writeln!(em.ir, "  ret <2 x i64> {v}");
+                        }
+                    } else {
+                        let mut cur = "poison".to_string();
+                        for (i, &g) in sig.out_gprs.iter().enumerate() {
+                            let v = gmap.get(&g).copied().map(val_name).unwrap_or_else(|| "0".to_string());
+                            let nxt = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {nxt} = insertvalue {ret_ty} {cur}, i64 {v}, {i}");
+                            cur = nxt;
+                        }
+                        for (j, &x) in sig.out_xmms.iter().enumerate() {
+                            let idx = sig.out_gprs.len() + j;
+                            let v = xmap.get(&x).copied().map(val_name).unwrap_or_else(|| "zeroinitializer".to_string());
+                            let nxt = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {nxt} = insertvalue {ret_ty} {cur}, <2 x i64> {v}, {idx}");
+                            cur = nxt;
+                        }
+                        let _ = writeln!(em.ir, "  ret {ret_ty} {cur}");
+                    }
+                }
             },
             Terminator::Deopt { target_rip, deopt } => {
                 let tr = val_name(*target_rip);
@@ -1294,7 +1906,7 @@ fn emit_ir_impl(
     }
     let _ = writeln!(em.ir, "}}\n");
 
-    let omit_footer = matches!(mode, EmitMode::GuestContext { omit_header: true, .. });
+    let omit_footer = matches!(mode, EmitMode::GuestContext { omit_header: true, .. } | EmitMode::V2FastInner { .. });
     if !omit_footer {
         if em.needs_deopt_decl {
             let _ = writeln!(em.ir, "declare void @__c86_deopt_exit(i64) #1");
@@ -1450,6 +2062,7 @@ mod tests {
         ];
         let cfg = LiftConfig {
             rdata_ranges: vec![(0x140002000, 0x140004000)],
+            ..Default::default()
         };
         let mut func = lift_function("tso_5layer", 0x140001000, code, &cfg).expect("lift");
         passes::run_default_pipeline(&mut func, &TsoConfig::default());

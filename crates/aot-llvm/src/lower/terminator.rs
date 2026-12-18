@@ -350,7 +350,7 @@ pub(crate) fn lower_terminator(
                                     let cres = if total_rets == 0 {
                                         writeln!(
                                             ctx.ir,
-                                            "  call fastcc void @\"{callee_ir_sym}\"({}) [ \"deopt\"({}) ]",
+                                            "  call {} void @\"{callee_ir_sym}\"({}) [ \"deopt\"({}) ]", crate::aot_cc_ir(),
                                             c_args.join(", "),
                                             dops.join(", ")
                                         )
@@ -360,7 +360,7 @@ pub(crate) fn lower_terminator(
                                         let rtmp = ctx.next_tmp();
                                         writeln!(
                                             ctx.ir,
-                                            "  {rtmp} = call fastcc {callee_ret_ty} @\"{callee_ir_sym}\"({}) [ \"deopt\"({}) ]",
+                                            "  {rtmp} = call {} {callee_ret_ty} @\"{callee_ir_sym}\"({}) [ \"deopt\"({}) ]", crate::aot_cc_ir(),
                                             c_args.join(", "),
                                             dops.join(", ")
                                         )
@@ -511,7 +511,7 @@ pub(crate) fn lower_terminator(
                                 );
                                 writeln!(
                                     ctx.ir,
-                                    "  {cres} = call fastcc {callee_ret_ty} @\"{callee_ir_sym}\"({})",
+                                    "  {cres} = call {} {callee_ret_ty} @\"{callee_ir_sym}\"({})", crate::aot_cc_ir(),
                                     c_args.join(", ")
                                 )
                                 .unwrap();
@@ -753,18 +753,157 @@ pub(crate) fn lower_terminator(
                             } else {
                                 let rel = ctx.next_tmp();
                                 writeln!(ctx.ir, "  {rel} = add i64 %image_slide, {}", ip as i64).unwrap();
-                                writeln!(ctx.ir, "  store i64 {rel}, ptr %next_rip, align 8").unwrap();
-                                // B6 / M6d.1: RFLAGS are caller-clobbered across x86-64 CALL; kill dead pre-call flags.
-                                writeln!(ctx.ir, "  store i64 0, ptr %nzcv, align 8").unwrap();
-                                writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
-                                writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
-                                writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                                let static_ret_bb = crate::resolve_const_guest_ip(ctx.sb, return_address, 0)
+                                    .and_then(|rip| ctx.ip_to_bb_idx.get(&rip).copied());
+                                if ctx.opts.v2_deopt && ctx.spec.needs_ctx_ptr {
+                                    if let Some(ret_bb) = static_ret_bb {
+                                        // Phase 3.6: Synchronous external/JIT call via `@__c86_ext_call(target_rip, %state)`.
+                                        for g in 0u8..16 {
+                                            if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 {
+                                                let v = ctx.next_tmp();
+                                                let p = ctx.next_tmp();
+                                                writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                                                writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                                writeln!(ctx.ir, "  store i64 {v}, ptr {p}, align 8").unwrap();
+                                            }
+                                        }
+                                        for r in 0u8..16 {
+                                            if (ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize] {
+                                                let slot_idx = 12 + (r as usize);
+                                                let v = ctx.next_tmp();
+                                                let p = ctx.next_tmp();
+                                                writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                                                writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                                writeln!(ctx.ir, "  store <2 x i64> {v}, ptr {p}, align 16").unwrap();
+                                            }
+                                        }
+                                        if ctx.spec.touches_df {
+                                            let dfv = ctx.next_tmp();
+                                            let dfp = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {dfv} = load i64, ptr %df_step, align 8").unwrap();
+                                            writeln!(ctx.ir, "  {dfp} = getelementptr inbounds i64, ptr %state, i64 22").unwrap();
+                                            writeln!(ctx.ir, "  store i64 {dfv}, ptr {dfp}, align 8").unwrap();
+                                        }
+                                        writeln!(ctx.ir, "  call void @__c86_ext_call(i64 {rel}, ptr %state)").unwrap();
+                                        for g in 0u8..16 {
+                                            if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 {
+                                                let p = ctx.next_tmp();
+                                                let v = ctx.next_tmp();
+                                                writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                                writeln!(ctx.ir, "  {v} = load i64, ptr {p}, align 8").unwrap();
+                                                writeln!(ctx.ir, "  store i64 {v}, ptr %gpr_{g}, align 8").unwrap();
+                                            }
+                                        }
+                                        for r in 0u8..16 {
+                                            if (ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize] {
+                                                let slot_idx = 12 + (r as usize);
+                                                let p = ctx.next_tmp();
+                                                let v = ctx.next_tmp();
+                                                writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                                writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr {p}, align 16").unwrap();
+                                                writeln!(ctx.ir, "  store <2 x i64> {v}, ptr %xmm_{r}, align 16").unwrap();
+                                            }
+                                        }
+                                        if ctx.spec.touches_df {
+                                            let dfp = ctx.next_tmp();
+                                            let dfv = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {dfp} = getelementptr inbounds i64, ptr %state, i64 22").unwrap();
+                                            writeln!(ctx.ir, "  {dfv} = load i64, ptr {dfp}, align 8").unwrap();
+                                            writeln!(ctx.ir, "  store i64 {dfv}, ptr %df_step, align 8").unwrap();
+                                        }
+                                        writeln!(ctx.ir, "  store i64 0, ptr %nzcv, align 8").unwrap();
+                                        writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
+                                        writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
+                                        writeln!(ctx.ir, "  br label %bb{ret_bb}").unwrap();
+                                    } else {
+                                        writeln!(ctx.ir, "  store i64 {rel}, ptr %next_rip, align 8").unwrap();
+                                        writeln!(ctx.ir, "  store i64 0, ptr %nzcv, align 8").unwrap();
+                                        writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
+                                        writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
+                                        writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                                    }
+                                } else {
+                                    writeln!(ctx.ir, "  store i64 {rel}, ptr %next_rip, align 8").unwrap();
+                                    // B6 / M6d.1: RFLAGS are caller-clobbered across x86-64 CALL; kill dead pre-call flags.
+                                    writeln!(ctx.ir, "  store i64 0, ptr %nzcv, align 8").unwrap();
+                                    writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
+                                    writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
+                                    writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                                }
                             }
                         }
                         aarch64_ir::ExitTarget::Value(vid) => {
                             let tgt = ctx.load_val(vid);
-                            writeln!(ctx.ir, "  store i64 {tgt}, ptr %next_rip, align 8").unwrap();
-                            writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                            let static_ret_bb = crate::resolve_const_guest_ip(ctx.sb, return_address, 0)
+                                .and_then(|rip| ctx.ip_to_bb_idx.get(&rip).copied());
+                            if ctx.opts.v2_deopt && ctx.spec.needs_ctx_ptr {
+                                if let Some(ret_bb) = static_ret_bb {
+                                    // Phase 3.6: Synchronous indirect/IAT call via `@__c86_ext_call(target_rip, %state)`.
+                                    for g in 0u8..16 {
+                                        if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 {
+                                            let v = ctx.next_tmp();
+                                            let p = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {v} = load i64, ptr %gpr_{g}, align 8").unwrap();
+                                            writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                            writeln!(ctx.ir, "  store i64 {v}, ptr {p}, align 8").unwrap();
+                                        }
+                                    }
+                                    for r in 0u8..16 {
+                                        if (ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize] {
+                                            let slot_idx = 12 + (r as usize);
+                                            let v = ctx.next_tmp();
+                                            let p = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr %xmm_{r}, align 16").unwrap();
+                                            writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                            writeln!(ctx.ir, "  store <2 x i64> {v}, ptr {p}, align 16").unwrap();
+                                        }
+                                    }
+                                    if ctx.spec.touches_df {
+                                        let dfv = ctx.next_tmp();
+                                        let dfp = ctx.next_tmp();
+                                        writeln!(ctx.ir, "  {dfv} = load i64, ptr %df_step, align 8").unwrap();
+                                        writeln!(ctx.ir, "  {dfp} = getelementptr inbounds i64, ptr %state, i64 22").unwrap();
+                                        writeln!(ctx.ir, "  store i64 {dfv}, ptr {dfp}, align 8").unwrap();
+                                    }
+                                    writeln!(ctx.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)").unwrap();
+                                    for g in 0u8..16 {
+                                        if (ctx.spec.local_ssa_gprs & (1u16 << g)) != 0 {
+                                            let p = ctx.next_tmp();
+                                            let v = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
+                                            writeln!(ctx.ir, "  {v} = load i64, ptr {p}, align 8").unwrap();
+                                            writeln!(ctx.ir, "  store i64 {v}, ptr %gpr_{g}, align 8").unwrap();
+                                        }
+                                    }
+                                    for r in 0u8..16 {
+                                        if (ctx.spec.local_ssa_xmms & (1u16 << r)) != 0 && ctx.touched_xmm[r as usize] {
+                                            let slot_idx = 12 + (r as usize);
+                                            let p = ctx.next_tmp();
+                                            let v = ctx.next_tmp();
+                                            writeln!(ctx.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot_idx}").unwrap();
+                                            writeln!(ctx.ir, "  {v} = load <2 x i64>, ptr {p}, align 16").unwrap();
+                                            writeln!(ctx.ir, "  store <2 x i64> {v}, ptr %xmm_{r}, align 16").unwrap();
+                                        }
+                                    }
+                                    if ctx.spec.touches_df {
+                                        let dfp = ctx.next_tmp();
+                                        let dfv = ctx.next_tmp();
+                                        writeln!(ctx.ir, "  {dfp} = getelementptr inbounds i64, ptr %state, i64 22").unwrap();
+                                        writeln!(ctx.ir, "  {dfv} = load i64, ptr {dfp}, align 8").unwrap();
+                                        writeln!(ctx.ir, "  store i64 {dfv}, ptr %df_step, align 8").unwrap();
+                                    }
+                                    writeln!(ctx.ir, "  store i64 0, ptr %nzcv, align 8").unwrap();
+                                    writeln!(ctx.ir, "  store i64 0, ptr %pf, align 8").unwrap();
+                                    writeln!(ctx.ir, "  store i64 0, ptr %af, align 8").unwrap();
+                                    writeln!(ctx.ir, "  br label %bb{ret_bb}").unwrap();
+                                } else {
+                                    writeln!(ctx.ir, "  store i64 {tgt}, ptr %next_rip, align 8").unwrap();
+                                    writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                                }
+                            } else {
+                                writeln!(ctx.ir, "  store i64 {tgt}, ptr %next_rip, align 8").unwrap();
+                                writeln!(ctx.ir, "  br label %epilogue").unwrap();
+                            }
                         }
                         aarch64_ir::ExitTarget::None => {
                             return Err("unsupported Call with ExitTarget::None".to_string());

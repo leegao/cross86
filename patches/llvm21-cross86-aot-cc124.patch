@@ -1,0 +1,99 @@
+diff --git a/llvm/include/llvm/IR/CallingConv.h b/llvm/include/llvm/IR/CallingConv.h
+index 000000000000..111111111111 100644
+--- a/llvm/include/llvm/IR/CallingConv.h
++++ b/llvm/include/llvm/IR/CallingConv.h
+@@ -260,6 +260,13 @@ namespace CallingConv {
+     /// RISC-V VLS calling conventions occupy 112..=123 in LLVM 21.1.8
+     /// (Unknown #80: do NOT reuse 112).
+ 
++    /// cross86 AOT-LLVM v2 ARM64EC-strict calling convention:
++    /// - Args/rets: x0..x7 (GPR), q0..q5 (128-bit XMM)
++    /// - Callee-saved: x19..x22, x25..x27, x29, x30, full 128-bit q6..q15
++    /// - Strictly reserved/unallocatable: x13, x14, x18, x23, x24, x28, v16..v31
++    /// - External cc 0 (Win32) calls use standard AAPCS64 CSR mask so LLVM spills q6..q15.
++    Cross86Aot = 124,
++
+     /// The highest possible ID. Must be some 2^k - 1.
+     MaxID = 1023
+   };
+diff --git a/llvm/lib/Target/AArch64/AArch64CallingConv.td b/llvm/lib/Target/AArch64/AArch64CallingConv.td
+index 000000000000..222222222222 100644
+--- a/llvm/lib/Target/AArch64/AArch64CallingConv.td
++++ b/llvm/lib/Target/AArch64/AArch64CallingConv.td
+@@ -510,6 +510,33 @@ def CC_AArch64_AAPCS_Arm64EC : CallingConv<[
+   CCDelegateTo<CC_AArch64_AAPCS>
+ ]>;
+ 
++// cross86 AOT-LLVM v2 calling convention (cc 124, ARM64EC-strict, full 128-bit Q6..Q15 CSRs).
++def CC_AArch64_Cross86Aot : CallingConv<[
++  CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
++  CCIfType<[i32], CCAssignToRegWithShadow<[W0, W1, W2, W3, W4, W5, W6, W7],
++                                          [X0, X1, X2, X3, X4, X5, X6, X7]>>,
++  CCIfType<[i64], CCAssignToReg<[X0, X1, X2, X3, X4, X5, X6, X7]>>,
++  CCIfType<[f32, f64, v16i8, v8i16, v4i32, v2i64, v4f32, v2f64],
++           CCAssignToReg<[Q0, Q1, Q2, Q3, Q4, Q5]>>,
++  CCIfType<[i32, i64, f32, f64], CCAssignToStack<8, 8>>,
++  CCIfType<[v16i8, v8i16, v4i32, v2i64, v4f32, v2f64], CCAssignToStack<16, 16>>
++]>;
++
++def RetCC_AArch64_Cross86Aot : CallingConv<[
++  CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
++  CCIfType<[i32], CCAssignToReg<[W0, W1, W2, W3, W4, W5, W6, W7]>>,
++  CCIfType<[i64], CCAssignToReg<[X0, X1, X2, X3, X4, X5, X6, X7]>>,
++  CCIfType<[f32, f64, v16i8, v8i16, v4i32, v2i64, v4f32, v2f64],
++           CCAssignToReg<[Q0, Q1, Q2, Q3, Q4, Q5]>>
++]>;
++
++// Callee-saved registers for CC_Cross86_Aot:
++// Preserves ARM64EC-legal GPR CSRs (omitting x23, x24, x28) + full 128-bit Q6..Q15.
++// Emits Windows ARM64 .xdata `0xe7` (`save_any_reg_p`) unwind opcodes verified in Spike S1.
++def CSR_AArch64_Cross86Aot : CalleeSavedRegs<(add LR, FP,
++                                              X19, X20, X21, X22, X25, X26, X27,
++                                              (sequence "Q%u", 6, 15))>;
++
+diff --git a/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp b/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp
+index 000000000000..333333333333 100644
+--- a/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp
++++ b/llvm/lib/Target/AArch64/AArch64RegisterInfo.cpp
+@@ -115,6 +115,9 @@ AArch64RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+   const Function &F = MF->getFunction();
+   CallingConv::ID CC = F.getCallingConv();
+ 
++  if (CC == CallingConv::Cross86Aot)
++    return CSR_AArch64_Cross86Aot_SaveList;
++
+   if (CC == CallingConv::AnyReg)
+     return CSR_AArch64_AllRegs_SaveList;
+ 
+@@ -215,6 +218,9 @@ AArch64RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
+                                           CallingConv::ID CC) const {
+   const AArch64Subtarget &STI = MF.getSubtarget<AArch64Subtarget>();
+ 
++  if (CC == CallingConv::Cross86Aot)
++    return CSR_AArch64_Cross86Aot_RegMask;
++
+   if (CC == CallingConv::GHC)
+     // This is academic because all GHC calls are (supposed to be) tail calls
+     return CSR_AArch64_NoRegs_RegMask;
+diff --git a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+index 000000000000..444444444444 100644
+--- a/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
++++ b/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp
+@@ -7185,6 +7185,8 @@ CCAssignFn *AArch64TargetLowering::CCAssignFnForCall(CallingConv::ID CC,
+   switch (CC) {
+   default:
+     report_fatal_error("Unsupported calling convention.");
++  case CallingConv::Cross86Aot:
++    return CC_AArch64_Cross86Aot;
+   case CallingConv::Fast:
+     if (Subtarget->isTargetWindows() && !Subtarget->isTargetArm64EC())
+       return CC_AArch64_AAPCS;
+@@ -7230,6 +7232,8 @@ CCAssignFn *AArch64TargetLowering::CCAssignFnForReturn(CallingConv::ID CC) const
+   switch (CC) {
+   default:
+     report_fatal_error("Unsupported calling convention.");
++  case CallingConv::Cross86Aot:
++    return RetCC_AArch64_Cross86Aot;
+   case CallingConv::Fast:
+     return RetCC_AArch64_AAPCS;
+   case CallingConv::C:

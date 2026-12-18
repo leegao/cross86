@@ -52,6 +52,8 @@ pub struct FnRegSummary {
     pub uses_guest_addr: bool,
     /// All direct `TerminatorKind::Call` guest VA targets inside this function.
     pub direct_call_targets: BTreeSet<u64>,
+    /// True if this function executes an indirect `TerminatorKind::Call` (`ExitTarget::Value`).
+    pub has_indirect_call: bool,
 }
 
 /// Universal Dual-Entry Fast-ABI signature specification for EVERY native AOT function.
@@ -1111,6 +1113,7 @@ pub fn compute_fn_reg_summary(sb: &SuperBlock) -> FnRegSummary {
     // 4. M7.5: Detect net-zero Win64 callee-saved prologue/epilogue save/restore pairs.
     // Functions with indirect calls can emit post-call continuations that re-enter after
     // spilling clobbered callee-saved regs into `%state`, so skip stripping for them.
+    summary.has_indirect_call = has_indirect_call;
     if !has_indirect_call {
         let (rest_g, rest_x) = detect_restored_callee_saved(sb, num_blocks, entry_idx, &ret_blocks);
         summary.restored_callee_saved_gprs = rest_g & summary.write_gprs;
@@ -1234,7 +1237,8 @@ pub fn compute_module_fast_abi_with_budget(
     // to `%state`, so we keep restored callee-saved regs in normal-return write masks for
     // functions that can have post-call continuations.
     let known_vas: BTreeSet<u64> = module_sbs.keys().copied().collect();
-    for s in summaries.values_mut() {
+    let mut sync_ext_call_vas: BTreeSet<u64> = BTreeSet::new();
+    for (&va, s) in summaries.iter_mut() {
         let mut intra = BTreeSet::new();
         let mut has_ext_call = false;
         for &tgt in &s.direct_call_targets {
@@ -1245,11 +1249,11 @@ pub fn compute_module_fast_abi_with_budget(
                 has_ext_call = true;
             }
         }
-        if has_ext_call || s.has_early_exit {
-            // Note: Indirect calls also set `has_early_exit` and may have post-call continuations.
-            // Conservatively require `!has_ext_call` and check for any non-direct Call continuations.
-        }
-        if has_ext_call {
+        if has_ext_call || s.has_indirect_call {
+            // Unknown #82: Synchronous external/indirect calls (`@__c86_ext_call`) execute
+            // in-place without unwinding AOT callers. Any live register held in a caller's
+            // local SSA must be coherent in `%state` before entry and reloaded after return.
+            sync_ext_call_vas.insert(va);
             s.restored_callee_saved_gprs = 0;
             s.restored_callee_saved_xmms = 0;
         }
@@ -1258,17 +1262,43 @@ pub fn compute_module_fast_abi_with_budget(
 
     // Pass 1: Propagate transitive write masks, early-exit flags, and live-in requirements
     // across the intra-module call graph until fixpoint.
-    let mut trans_live_g: BTreeMap<u64, u16> = summaries.iter().map(|(&va, s)| (va, s.live_in_gprs)).collect();
-    let mut trans_live_x: BTreeMap<u64, u16> = summaries.iter().map(|(&va, s)| (va, s.live_in_xmms)).collect();
+    let mut trans_live_g: BTreeMap<u64, u16> = summaries
+        .iter()
+        .map(|(&va, s)| {
+            let m = if sync_ext_call_vas.contains(&va) { 0xFFFF } else { s.live_in_gprs };
+            (va, m)
+        })
+        .collect();
+    let mut trans_live_x: BTreeMap<u64, u16> = summaries
+        .iter()
+        .map(|(&va, s)| {
+            let m = if sync_ext_call_vas.contains(&va) { 0xFFFF } else { s.live_in_xmms };
+            (va, m)
+        })
+        .collect();
     // M7.5: Net-zero callee-saved registers restored identically on every normal RET do NOT
     // appear modified to callers after normal return, breaking transitive ABI poisoning.
     let mut trans_write_g: BTreeMap<u64, u16> = summaries
         .iter()
-        .map(|(&va, s)| (va, s.write_gprs & !s.restored_callee_saved_gprs))
+        .map(|(&va, s)| {
+            let m = if sync_ext_call_vas.contains(&va) {
+                0xFFFF
+            } else {
+                s.write_gprs & !s.restored_callee_saved_gprs
+            };
+            (va, m)
+        })
         .collect();
     let mut trans_write_x: BTreeMap<u64, u16> = summaries
         .iter()
-        .map(|(&va, s)| (va, s.write_xmms & !s.restored_callee_saved_xmms))
+        .map(|(&va, s)| {
+            let m = if sync_ext_call_vas.contains(&va) {
+                0xFFFF
+            } else {
+                s.write_xmms & !s.restored_callee_saved_xmms
+            };
+            (va, m)
+        })
         .collect();
     let mut trans_early: BTreeMap<u64, bool> = summaries
         .iter()
@@ -1295,8 +1325,8 @@ pub fn compute_module_fast_abi_with_budget(
                 // Only union callee's write masks if callee can return normally to caller;
                 // noreturn callees always spill their own dirty regs on EARLY_EXIT.
                 if summaries[&callee].has_normal_return {
-                    wg |= trans_write_g[&callee];
-                    wx |= trans_write_x[&callee];
+                    wg |= trans_write_g[&callee] & !s.restored_callee_saved_gprs;
+                    wx |= trans_write_x[&callee] & !s.restored_callee_saved_xmms;
                 }
                 if trans_early[&callee] {
                     ee = true;
@@ -1962,5 +1992,35 @@ mod tests {
         let sb_pure = lift_bytes_at(0x2000, pure_bytes);
         let spec_pure = compute_single_fn_fast_abi(&sb_pure);
         assert!(!spec_pure.clobbers_flags_on_ret, "Flag-preserving leaf must NOT set clobbers_flags_on_ret");
+    }
+
+    #[test]
+    fn test_unknown82_sync_ext_call_forces_full_state_coherence_for_callers() {
+        // Unknown #82: Caller (0x1000) sets RCX and calls Helper (0x2000).
+        // Helper (0x2000) does NOT touch RCX locally, but executes an external call (0x9000)
+        // which lowers to synchronous `@__c86_ext_call(target, %state)`.
+        // Helper MUST expose RCX (and all untouched regs) in `ctx_param_gprs` and `ctx_ret_gprs`
+        // so Caller flushes RCX to `%state` before calling Helper and reloads after return.
+        //
+        // Caller (0x1000): mov rcx, rdx; call 0x2000; ret
+        let caller_bytes: &[u8] = &[0x48, 0x89, 0xd1, 0xe8, 0xf8, 0x0f, 0x00, 0x00, 0xc3];
+        // Helper (0x2000): call 0x9000; ret
+        let helper_bytes: &[u8] = &[0xe8, 0xfb, 0x6f, 0x00, 0x00, 0xc3];
+        let sb_caller = lift_bytes_at(0x1000, caller_bytes);
+        let sb_helper = lift_bytes_at(0x2000, helper_bytes);
+        let mut map = BTreeMap::new();
+        map.insert(0x1000u64, &sb_caller);
+        map.insert(0x2000u64, &sb_helper);
+        let specs = compute_module_fast_abi(&map);
+        let helper_spec = &specs[&0x2000];
+        let helper_in = regs_to_mask(&helper_spec.param_gprs) | helper_spec.ctx_param_gprs;
+        let helper_out = regs_to_mask(&helper_spec.ret_gprs) | helper_spec.ctx_ret_gprs;
+        assert_eq!(helper_in, 0xFFFF, "Helper with ext call must require all 16 GPRs coherent");
+        assert_eq!(helper_out, 0xFFFF, "Helper with ext call must expose all 16 GPRs as potentially modified");
+        assert_ne!(
+            helper_spec.ctx_param_gprs & (1 << 1),
+            0,
+            "Untouched RCX must be in helper.ctx_param_gprs so Caller flushes %gpr_1 to %state"
+        );
     }
 }

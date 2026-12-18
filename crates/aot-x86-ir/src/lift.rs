@@ -30,6 +30,8 @@ pub enum LiftError {
 #[derive(Debug, Clone, Default)]
 pub struct LiftConfig {
     pub rdata_ranges: Vec<(u64, u64)>,
+    /// Intra-module function VAs eligible for `CallDirect` (otherwise `CallExternal`).
+    pub known_callees: BTreeSet<u64>,
 }
 
 impl LiftConfig {
@@ -812,6 +814,7 @@ pub fn lift_function(
         }
 
         let mut term: Option<Terminator> = None;
+        let mut df_known_zero = false;
 
         for inst in insts {
             let rip = inst.ip();
@@ -1274,14 +1277,269 @@ pub fn lift_function(
                             });
                         }
                     } else {
-                        let tv = builder.read_operand(inst, 0, Width::W64)?;
-                        let deopt = builder.snapshot_deopt(rip);
-                        term = Some(Terminator::Deopt {
-                            target_rip: tv,
-                            deopt,
+                        return Err(LiftError::UnsupportedMnemonic {
+                            rip,
+                            mnemonic: Mnemonic::Jmp,
                         });
                     }
                     break;
+                }
+                Mnemonic::Cld => {
+                    df_known_zero = true;
+                }
+                Mnemonic::Std => {
+                    df_known_zero = false;
+                }
+                Mnemonic::Stosb if inst.has_rep_prefix() => {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let (val8, _) = builder.emit(Some(Width::W8), false, X86Op::Trunc(Width::W8, rax), rip);
+                    let val8 = val8.unwrap();
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::RepStos {
+                            elem_w: Width::W8,
+                            dst,
+                            val: val8,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: Some(cnt),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let zero = builder.emit_const(Width::W64, 0, rip);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, zero);
+                }
+                Mnemonic::Movsb if inst.has_rep_prefix() => {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let src_v = builder.read_gpr_full(Gpr::Rsi);
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::RepMovs {
+                            elem_w: Width::W8,
+                            dst,
+                            src: src_v,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: Some(cnt),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (new_rsi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: src_v,
+                            rhs: Some(cnt),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let zero = builder.emit_const(Width::W64, 0, rip);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rsi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rsi, new_rsi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, zero);
+                }
+                Mnemonic::Scasb if inst.has_rep_prefix() || inst.has_repne_prefix() => {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let (val8, _) = builder.emit(Some(Width::W8), false, X86Op::Trunc(Width::W8, rax), rip);
+                    let val8 = val8.unwrap();
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    let (rem, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::RepScas {
+                            elem_w: Width::W8,
+                            rep_ne: inst.has_repne_prefix(),
+                            dst,
+                            val: val8,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let rem = rem.unwrap();
+                    let (adv, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Sub,
+                            width: Width::W64,
+                            lhs: cnt,
+                            rhs: Some(rem),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: Some(adv.unwrap()),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, rem);
+                }
+                Mnemonic::Call => {
+                    df_known_zero = false;
+                    let next_rip = inst.next_ip();
+                    let in_gprs: Vec<(Gpr, ValueId)> = Gpr::ALL
+                        .iter()
+                        .map(|&g| (g, builder.read_gpr_full(g)))
+                        .collect();
+                    let in_xmms: Vec<(Xmm, ValueId)> = Xmm::ALL
+                        .iter()
+                        .filter(|&&x| builder.written_xmms.contains(&x))
+                        .map(|&x| (x, builder.read_xmm(x)))
+                        .collect();
+                    let call_tok = if matches!(
+                        inst.op_kind(0),
+                        OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+                    ) && cfg.known_callees.contains(&inst.near_branch_target())
+                    {
+                        let target_va = inst.near_branch_target();
+                        let (tok, _) = builder.emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::CallDirect {
+                                target_va,
+                                next_rip,
+                                in_gprs,
+                                in_xmms,
+                            },
+                            rip,
+                        );
+                        tok.unwrap()
+                    } else {
+                        let target_v = if matches!(
+                            inst.op_kind(0),
+                            OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+                        ) {
+                            let target_va = inst.near_branch_target();
+                            let (tv, _) = builder.emit(
+                                Some(Width::W64),
+                                false,
+                                X86Op::Lea(AddrExpr {
+                                    base: None,
+                                    index: None,
+                                    disp: target_va as i64,
+                                    rip_rel: true,
+                                    seg_gs: false,
+                                }),
+                                rip,
+                            );
+                            tv.unwrap()
+                        } else {
+                            builder.read_operand(inst, 0, Width::W64)?
+                        };
+                        let deopt = builder.snapshot_deopt(next_rip);
+                        let (tok, _) = builder.emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::CallExternal {
+                                target: target_v,
+                                next_rip,
+                                deopt,
+                                in_xmms,
+                            },
+                            rip,
+                        );
+                        tok.unwrap()
+                    };
+                    for g in Gpr::ALL {
+                        let (rv, _) = builder.emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::CallResultGpr {
+                                call_id: call_tok,
+                                gpr: g,
+                            },
+                            rip,
+                        );
+                        builder.cur_gpr.insert(g, rv.unwrap());
+                        if matches!(
+                            g,
+                            Gpr::Rax | Gpr::Rcx | Gpr::Rdx | Gpr::R8 | Gpr::R9 | Gpr::R10 | Gpr::R11 | Gpr::Rsp
+                        ) {
+                            builder.written_gprs.insert(g);
+                        }
+                    }
+                    for x in Xmm::ALL {
+                        if builder.written_xmms.contains(&x)
+                            || x.0 < 6
+                        {
+                            let (rv, _) = builder.emit(
+                                Some(Width::W128),
+                                false,
+                                X86Op::CallResultXmm {
+                                    call_id: call_tok,
+                                    xmm: x,
+                                },
+                                rip,
+                            );
+                            builder.cur_xmm.insert(x, rv.unwrap());
+                            if x.0 < 6 {
+                                builder.written_xmms.insert(x);
+                            }
+                        }
+                    }
                 }
                 Mnemonic::Ret => {
                     let rsp = builder.read_gpr_full(Gpr::Rsp);
@@ -1662,6 +1920,7 @@ pub fn lift_function(
 
     // 5. Wire SSA phis for all reachable non-entry blocks (using predecessor out-states).
     let reachable = crate::verify::reachable_blocks(&builder.func);
+    builder.func.blocks.retain(|b| reachable.contains(&b.id));
     let preds = builder.func.predecessors();
     for b in &mut builder.func.blocks {
         if b.id == BlockId(0) || !reachable.contains(&b.id) {
@@ -1936,6 +2195,7 @@ mod tests {
         ];
         let cfg = LiftConfig {
             rdata_ranges: vec![(0x140002000, 0x140004000)],
+            ..Default::default()
         };
         let mut func = lift_function("tso_layers", 0x140001000, code, &cfg).expect("lift failed");
         passes::run_default_pipeline(&mut func, &TsoConfig::default());
@@ -2133,8 +2393,10 @@ mod tests {
                     dst_width: None,
                     flag_def: None,
                     op: X86Op::CallDirect {
-                        target: crate::ir::FuncId(1),
-                        args: vec![a],
+                        target_va: 0x5000,
+                        next_rip: 0x4005,
+                        in_gprs: vec![(Gpr::Rcx, a)],
+                        in_xmms: vec![],
                     },
                     guest_rip: 0x4003,
                 },

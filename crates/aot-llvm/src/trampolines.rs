@@ -89,12 +89,13 @@ pub fn emit_shared_shape_trampolines_ir(used_shapes: &BTreeSet<u8>) -> String {
                 // Shape 31 dispatches generic `void(ptr %state)` entry wrappers (standard ARM64EC ccc).
                 writeln!(ir, "  call void %body_fn({})", call_args.join(", ")).unwrap();
             } else {
-                writeln!(ir, "  call fastcc void %body_fn({})", call_args.join(", ")).unwrap();
+                let cc = crate::aot_cc_ir();
+                writeln!(ir, "  call {cc} void %body_fn({})", call_args.join(", ")).unwrap();
             }
         } else {
             writeln!(
                 ir,
-                "  %res = call fastcc {ret_ty} %body_fn({})",
+                "  %res = call {} {ret_ty} %body_fn({})", crate::aot_cc_ir(),
                 call_args.join(", ")
             )
             .unwrap();

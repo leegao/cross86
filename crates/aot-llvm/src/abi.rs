@@ -149,14 +149,14 @@ pub(crate) fn emit_fast_abi_outer_thunk(
         if total_rets == 0 {
             writeln!(
                 ir,
-                "  call fastcc void @\"{fast_sym}\"({}){noinline_attr}",
+                "  call {} void @\"{fast_sym}\"({}){noinline_attr}", crate::aot_cc_ir(),
                 call_args.join(", ")
             )
             .unwrap();
         } else {
             writeln!(
                 ir,
-                "  %res = call fastcc {ret_ty} @\"{fast_sym}\"({}){noinline_attr}",
+                "  %res = call {} {ret_ty} @\"{fast_sym}\"({}){noinline_attr}", crate::aot_cc_ir(),
                 call_args.join(", ")
             )
             .unwrap();
@@ -192,7 +192,7 @@ pub(crate) fn emit_fast_abi_outer_thunk(
     }
     writeln!(
         ir,
-        "  %res = call fastcc {ret_ty} @\"{fast_sym}\"({}){noinline_attr}",
+        "  %res = call {} {ret_ty} @\"{fast_sym}\"({}){noinline_attr}", crate::aot_cc_ir(),
         call_args.join(", ")
     )
     .unwrap();
@@ -272,18 +272,18 @@ pub(crate) fn emit_fast_abi_cont_trampoline(
     let fast_sym = fast_ir_symbol_ex(fn_name, external_fast_abi, spec, v2_deopt);
     writeln!(
         ir,
-        "define {link_kw} fastcc {ret_ty} @\"{fast_sym}\"({}) uwtable {{",
+        "define {link_kw} {} {ret_ty} @\"{fast_sym}\"({}) uwtable {{", crate::aot_cc_ir(),
         params.join(", ")
     )
     .unwrap();
     writeln!(ir, "entry:").unwrap();
     if ret_ty == "void" {
-        writeln!(ir, "  tail call fastcc void @\"#{fn_name}_body\"({})", args.join(", ")).unwrap();
+        writeln!(ir, "  tail call {} void @\"#{fn_name}_body\"({})", crate::aot_cc_ir(), args.join(", ")).unwrap();
         writeln!(ir, "  ret void").unwrap();
     } else {
         writeln!(
             ir,
-            "  %r = tail call fastcc {ret_ty} @\"#{fn_name}_body\"({})",
+            "  %r = tail call {} {ret_ty} @\"#{fn_name}_body\"({})", crate::aot_cc_ir(),
             args.join(", ")
         )
         .unwrap();
@@ -344,9 +344,9 @@ pub(crate) fn emit_post_call_continuation_thunks(
         if v2_deopt {
             let total_rets = spec.ret_gprs.len() + spec.ret_xmms.len();
             if total_rets == 0 {
-                writeln!(ir, "  call fastcc void @\"#{fn_name}_body\"({}){noinline_attr}", call_args.join(", ")).unwrap();
+                writeln!(ir, "  call {} void @\"#{fn_name}_body\"({}){noinline_attr}", crate::aot_cc_ir(), call_args.join(", ")).unwrap();
             } else {
-                writeln!(ir, "  %res = call fastcc {ret_ty} @\"#{fn_name}_body\"({}){noinline_attr}", call_args.join(", ")).unwrap();
+                writeln!(ir, "  %res = call {} {ret_ty} @\"#{fn_name}_body\"({}){noinline_attr}", crate::aot_cc_ir(), call_args.join(", ")).unwrap();
                 if total_rets == 1 {
                     if let Some(&g) = spec.ret_gprs.first() {
                         writeln!(ir, "  %rp_g{g} = getelementptr inbounds i64, ptr %state, i64 {g}").unwrap();
@@ -379,7 +379,7 @@ pub(crate) fn emit_post_call_continuation_thunks(
         }
         writeln!(
             ir,
-            "  %res = call fastcc {ret_ty} @\"#{fn_name}_body\"({}){noinline_attr}",
+            "  %res = call {} {ret_ty} @\"#{fn_name}_body\"({}){noinline_attr}", crate::aot_cc_ir(),
             call_args.join(", ")
         )
         .unwrap();
@@ -455,7 +455,7 @@ pub(crate) fn emit_fast_abi_prologue(
     };
     writeln!(
         ctx.ir,
-        "define {link_kw} fastcc {ret_ty} @\"{def_sym}\"({}) uwtable {{",
+        "define {link_kw} {} {ret_ty} @\"{def_sym}\"({}) uwtable {{", crate::aot_cc_ir(),
         params.join(", ")
     )
     .unwrap();

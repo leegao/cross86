@@ -278,6 +278,11 @@ pub fn lift_x86_snippet(
 /// Standard LLVM IR declaration for Phase 3.6 external-call native/JIT bridge.
 pub const EXT_CALL_DECL: &str = "declare void @__c86_ext_call(i64, ptr) noinline\n";
 
+/// Effective LLVM IR calling convention name for internal AOT bodies (`cc 124` if patched LLVM 21, else `fastcc`).
+pub fn aot_cc_ir() -> &'static str {
+    aot_llvm_sys::CallingConv::Cross86Aot.effective_ir_name()
+}
+
 /// Emit standard LLVM intrinsic declarations needed by translated modules.
 pub fn emit_llvm_declarations(ir: &mut String) {
     emit_llvm_declarations_with(ir, true, true);
