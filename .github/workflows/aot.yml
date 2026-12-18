@@ -204,9 +204,10 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
-          ./cross86_aot "--backend=${AOT_BACKEND}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           ls -lh "game/${EXE_NAME}.aot.dll"
-          python3 scripts/check_arm64ec_regs.py "game/${EXE_NAME}.aot.dll"
+          python3 scripts/check_arm64ec_regs.py game/*.obj
+          rm -f game/*.obj game/*.rsp game/*.o
 
       - name: Upload ${{ matrix.exe_name }}.aot.dll
         uses: actions/upload-artifact@v4

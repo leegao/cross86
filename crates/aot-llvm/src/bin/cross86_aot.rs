@@ -196,6 +196,7 @@ fn run() -> Result<(), String> {
     let mut v2_rai_bare_ret = false;
     let mut v2_c86meta = false;
     let mut use_aot_jit = false;
+    let mut keep_objs = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
     let mut fallback_manifest_path: Option<String> = None;
@@ -236,6 +237,8 @@ fn run() -> Result<(), String> {
             use_aot_jit = true;
         } else if a == "--backend=llvm" {
             use_aot_jit = false;
+        } else if a == "--keep-objs" {
+            keep_objs = true;
         } else if a == "--strict-no-fallback" {
             strict_no_fallback = true;
         } else if let Some(v) = a.strip_prefix("--max-fallbacks=") {
@@ -708,7 +711,7 @@ fn run() -> Result<(), String> {
         t0.elapsed().as_secs_f64()
     );
 
-    if sharded {
+    if sharded && !keep_objs {
         for obj in &link_objs {
             // INTENTIONAL: best-effort cleanup of intermediate shard objects
             let _ = fs::remove_file(obj);
