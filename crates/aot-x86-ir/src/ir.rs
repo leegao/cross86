@@ -1,0 +1,599 @@
+//! Core x86-SSA IR data structures (Pillar 4.4.3).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BlockId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FlagTokenId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FuncId(pub u32);
+
+/// Architectural x86-64 64-bit GPRs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Gpr {
+    Rax = 0,
+    Rcx = 1,
+    Rdx = 2,
+    Rbx = 3,
+    Rsp = 4,
+    Rbp = 5,
+    Rsi = 6,
+    Rdi = 7,
+    R8 = 8,
+    R9 = 9,
+    R10 = 10,
+    R11 = 11,
+    R12 = 12,
+    R13 = 13,
+    R14 = 14,
+    R15 = 15,
+}
+
+impl Gpr {
+    pub const ALL: [Gpr; 16] = [
+        Gpr::Rax,
+        Gpr::Rcx,
+        Gpr::Rdx,
+        Gpr::Rbx,
+        Gpr::Rsp,
+        Gpr::Rbp,
+        Gpr::Rsi,
+        Gpr::Rdi,
+        Gpr::R8,
+        Gpr::R9,
+        Gpr::R10,
+        Gpr::R11,
+        Gpr::R12,
+        Gpr::R13,
+        Gpr::R14,
+        Gpr::R15,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Width {
+    W8,
+    W16,
+    W32,
+    W64,
+}
+
+impl Width {
+    pub const fn bits(self) -> u8 {
+        match self {
+            Width::W8 => 8,
+            Width::W16 => 16,
+            Width::W32 => 32,
+            Width::W64 => 64,
+        }
+    }
+
+    pub const fn mask(self) -> u64 {
+        match self {
+            Width::W8 => 0xff,
+            Width::W16 => 0xffff,
+            Width::W32 => 0xffff_ffff,
+            Width::W64 => u64::MAX,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemType {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+}
+
+impl MemType {
+    pub const fn width(self) -> Option<Width> {
+        match self {
+            MemType::I8 => Some(Width::W8),
+            MemType::I16 => Some(Width::W16),
+            MemType::I32 => Some(Width::W32),
+            MemType::I64 => Some(Width::W64),
+            MemType::F32 | MemType::F64 | MemType::V128 => None,
+        }
+    }
+
+    pub const fn byte_size(self) -> u8 {
+        match self {
+            MemType::I8 => 1,
+            MemType::I16 => 2,
+            MemType::I32 | MemType::F32 => 4,
+            MemType::I64 | MemType::F64 => 8,
+            MemType::V128 => 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AluKind {
+    Add,
+    Sub,
+    Adc,
+    Sbb,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Sar,
+    Rol,
+    Ror,
+    Neg,
+    Not,
+    Inc,
+    Dec,
+    Mul,
+    Imul,
+}
+
+impl AluKind {
+    pub const fn is_unary(self) -> bool {
+        matches!(self, AluKind::Neg | AluKind::Not | AluKind::Inc | AluKind::Dec)
+    }
+
+    pub const fn is_shift_or_rotate(self) -> bool {
+        matches!(
+            self,
+            AluKind::Shl | AluKind::Shr | AluKind::Sar | AluKind::Rol | AluKind::Ror
+        )
+    }
+}
+
+/// x86-64 condition codes (`Jcc`, `CMOVcc`, `SETcc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CondCode {
+    O,
+    No,
+    B,
+    Ae,
+    E,
+    Ne,
+    Be,
+    A,
+    S,
+    Ns,
+    P,
+    Np,
+    L,
+    Ge,
+    Le,
+    G,
+}
+
+/// Individual architectural EFLAGS bits (materialized only when explicitly read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlagBit {
+    Cf,
+    Pf,
+    Af,
+    Zf,
+    Sf,
+    Of,
+}
+
+/// First-class CISC memory addressing `[base + index * scale + disp]` (plus optional `gs:` segment).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AddrExpr {
+    pub base: Option<ValueId>,
+    pub index: Option<(ValueId, u8)>,
+    pub disp: i64,
+    pub seg_gs: bool,
+}
+
+impl AddrExpr {
+    pub fn base_disp(base: ValueId, disp: i64) -> Self {
+        Self {
+            base: Some(base),
+            index: None,
+            disp,
+            seg_gs: false,
+        }
+    }
+
+    pub fn abs(addr: i64) -> Self {
+        Self {
+            base: None,
+            index: None,
+            disp: addr,
+            seg_gs: false,
+        }
+    }
+
+    pub fn used_values(&self) -> impl Iterator<Item = ValueId> {
+        self.base
+            .into_iter()
+            .chain(self.index.map(|(v, _)| v))
+    }
+}
+
+/// Memory provenance tag carried through x86-SSA for sound 5-layer TSO relaxation & LLVM AA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemProvenance {
+    /// Proven local guest stack frame (`[rsp + off]`); `escapes == false` permits `Relaxed`.
+    GuestStackFrame { offset: Option<i32>, escapes: bool },
+    /// Immutable read-only PE section (`.rdata`, jump tables, constant pools).
+    ImmutableRdata { section_rva: u32 },
+    /// Thread-local Win64 TEB access (`gs:[off]`).
+    ThreadLocalGs,
+    /// General heap or global memory (requires TSO ordering unless PE volatile metadata relaxes it).
+    HeapOrGlobal,
+}
+
+/// Memory ordering lowered to LLVM atomic/non-atomic loads & stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemOrder {
+    Relaxed,
+    TsoAcquire,
+    TsoRelease,
+    SeqCst,
+}
+
+/// Live architectural guest state at a cold deopt / external call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeoptState {
+    pub guest_rip: u64,
+    pub live_gprs: Vec<(Gpr, ValueId)>,
+    pub live_flags: Option<FlagTokenId>,
+}
+
+impl DeoptState {
+    pub fn empty(guest_rip: u64) -> Self {
+        Self {
+            guest_rip,
+            live_gprs: Vec::new(),
+            live_flags: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhiNode {
+    pub dst: ValueId,
+    pub width: Width,
+    pub incoming: Vec<(BlockId, ValueId)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlagPhiNode {
+    pub dst: FlagTokenId,
+    pub incoming: Vec<(BlockId, FlagTokenId)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum X86Op {
+    Const(Width, u64),
+    EntryGpr(Gpr),
+    EntryFlags,
+    Copy(Width, ValueId),
+    Zext(Width, ValueId),
+    Sext(Width, ValueId),
+    Trunc(Width, ValueId),
+    /// Partial 8-bit (`al`/`ah`) or 16-bit (`ax`) register write preserving upper bits of `dst_full`.
+    InsertSubReg {
+        dst_full: ValueId,
+        src: ValueId,
+        width: Width,
+        high8: bool,
+    },
+    /// Pure SSA ALU op with optional lazy flag production (`flag_needed` cleared by `dead_flags`).
+    Alu {
+        kind: AluKind,
+        width: Width,
+        lhs: ValueId,
+        rhs: Option<ValueId>,
+        carry_in: Option<FlagTokenId>,
+        flag_needed: bool,
+    },
+    /// x86 shift/rotate with explicit `prev_flags` to model shift-by-0 flag preservation soundly.
+    Shift {
+        kind: AluKind,
+        width: Width,
+        val: ValueId,
+        count: ValueId,
+        prev_flags: Option<FlagTokenId>,
+        flag_needed: bool,
+    },
+    /// Symbolic comparison producing a `FlagTokenId` (zero bit-packing!).
+    Cmp {
+        width: Width,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// Symbolic bitwise test (`lhs & rhs`) producing a `FlagTokenId`.
+    Test {
+        width: Width,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// Evaluates a condition code directly from a `FlagTokenId` -> `W8` boolean (`0` or `1`).
+    EvalCond {
+        cc: CondCode,
+        flags: FlagTokenId,
+    },
+    /// Materializes a single EFLAGS bit (`W8`) only if actually read.
+    EvalFlag {
+        bit: FlagBit,
+        flags: FlagTokenId,
+    },
+    /// Conditional select (`CMOVcc`).
+    Select {
+        width: Width,
+        cond: ValueId,
+        true_val: ValueId,
+        false_val: ValueId,
+    },
+    /// Address computation without memory access (`LEA`).
+    Lea(AddrExpr),
+    /// First-class CISC memory load with provenance & ordering.
+    Load {
+        ty: MemType,
+        addr: AddrExpr,
+        prov: MemProvenance,
+        order: MemOrder,
+    },
+    /// First-class CISC memory store with provenance & ordering.
+    Store {
+        ty: MemType,
+        addr: AddrExpr,
+        val: ValueId,
+        prov: MemProvenance,
+        order: MemOrder,
+    },
+    /// Direct Win64 / `Cross86Aot` SSA call (clobbers volatile EFLAGS!).
+    CallDirect {
+        target: FuncId,
+        args: Vec<ValueId>,
+    },
+    /// External Win32 / JIT-bridge call with cold deopt state.
+    CallExternal {
+        target: ValueId,
+        deopt: DeoptState,
+    },
+    /// Non-terminating cold deopt guard (e.g. `#DE` divide-by-zero check).
+    DeoptExit {
+        target_rip: ValueId,
+        deopt: DeoptState,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X86Inst {
+    pub dst: Option<ValueId>,
+    pub dst_width: Option<Width>,
+    pub flag_def: Option<FlagTokenId>,
+    pub op: X86Op,
+    pub guest_rip: u64,
+}
+
+impl X86Inst {
+    /// Collects all `ValueId`s read by this instruction.
+    pub fn used_values(&self) -> Vec<ValueId> {
+        let mut out = Vec::new();
+        match &self.op {
+            X86Op::Const(_, _) | X86Op::EntryGpr(_) | X86Op::EntryFlags => {}
+            X86Op::Copy(_, v)
+            | X86Op::Zext(_, v)
+            | X86Op::Sext(_, v)
+            | X86Op::Trunc(_, v) => out.push(*v),
+            X86Op::InsertSubReg { dst_full, src, .. } => {
+                out.push(*dst_full);
+                out.push(*src);
+            }
+            X86Op::Alu { lhs, rhs, .. } => {
+                out.push(*lhs);
+                if let Some(r) = rhs {
+                    out.push(*r);
+                }
+            }
+            X86Op::Shift { val, count, .. } => {
+                out.push(*val);
+                out.push(*count);
+            }
+            X86Op::Cmp { lhs, rhs, .. } | X86Op::Test { lhs, rhs, .. } => {
+                out.push(*lhs);
+                out.push(*rhs);
+            }
+            X86Op::EvalCond { .. } | X86Op::EvalFlag { .. } => {}
+            X86Op::Select {
+                cond,
+                true_val,
+                false_val,
+                ..
+            } => {
+                out.push(*cond);
+                out.push(*true_val);
+                out.push(*false_val);
+            }
+            X86Op::Lea(addr) | X86Op::Load { addr, .. } => {
+                out.extend(addr.used_values());
+            }
+            X86Op::Store { addr, val, .. } => {
+                out.extend(addr.used_values());
+                out.push(*val);
+            }
+            X86Op::CallDirect { args, .. } => out.extend(args.iter().copied()),
+            X86Op::CallExternal { target, deopt } => {
+                out.push(*target);
+                out.extend(deopt.live_gprs.iter().map(|(_, v)| *v));
+            }
+            X86Op::DeoptExit { target_rip, deopt } => {
+                out.push(*target_rip);
+                out.extend(deopt.live_gprs.iter().map(|(_, v)| *v));
+            }
+        }
+        out
+    }
+
+    /// Collects all `FlagTokenId`s read by this instruction.
+    pub fn used_flags(&self) -> Vec<FlagTokenId> {
+        let mut out = Vec::new();
+        match &self.op {
+            X86Op::Alu {
+                carry_in: Some(f), ..
+            } => out.push(*f),
+            X86Op::Shift {
+                prev_flags: Some(f),
+                ..
+            } => out.push(*f),
+            X86Op::EvalCond { flags, .. } | X86Op::EvalFlag { flags, .. } => out.push(*flags),
+            X86Op::CallExternal { deopt, .. } | X86Op::DeoptExit { deopt, .. } => {
+                if let Some(f) = deopt.live_flags {
+                    out.push(f);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Terminator {
+    Jump(BlockId),
+    CondBranch {
+        cond: ValueId,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    Switch {
+        idx: ValueId,
+        targets: Vec<BlockId>,
+        default: BlockId,
+    },
+    Ret {
+        ret_val: Option<ValueId>,
+        rsp_out: ValueId,
+    },
+    Deopt {
+        target_rip: ValueId,
+        deopt: DeoptState,
+    },
+}
+
+impl Terminator {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Jump(t) => vec![*t],
+            Terminator::CondBranch {
+                then_bb, else_bb, ..
+            } => vec![*then_bb, *else_bb],
+            Terminator::Switch {
+                targets, default, ..
+            } => {
+                let mut v = targets.clone();
+                v.push(*default);
+                v
+            }
+            Terminator::Ret { .. } | Terminator::Deopt { .. } => Vec::new(),
+        }
+    }
+
+    pub fn used_values(&self) -> Vec<ValueId> {
+        match self {
+            Terminator::Jump(_) => Vec::new(),
+            Terminator::CondBranch { cond, .. } => vec![*cond],
+            Terminator::Switch { idx, .. } => vec![*idx],
+            Terminator::Ret { ret_val, rsp_out } => {
+                let mut v = vec![*rsp_out];
+                if let Some(rv) = ret_val {
+                    v.push(*rv);
+                }
+                v
+            }
+            Terminator::Deopt { target_rip, deopt } => {
+                let mut v = vec![*target_rip];
+                v.extend(deopt.live_gprs.iter().map(|(_, val)| *val));
+                v
+            }
+        }
+    }
+
+    pub fn used_flags(&self) -> Vec<FlagTokenId> {
+        match self {
+            Terminator::Deopt { deopt, .. } => deopt.live_flags.into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub guest_rip: u64,
+    pub phis: Vec<PhiNode>,
+    pub flag_phis: Vec<FlagPhiNode>,
+    pub insts: Vec<X86Inst>,
+    pub term: Terminator,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X86Function {
+    pub name: String,
+    pub entry_rip: u64,
+    pub blocks: Vec<BasicBlock>,
+    pub next_value_id: u32,
+    pub next_flag_id: u32,
+}
+
+impl X86Function {
+    pub fn new(name: impl Into<String>, entry_rip: u64) -> Self {
+        Self {
+            name: name.into(),
+            entry_rip,
+            blocks: Vec::new(),
+            next_value_id: 0,
+            next_flag_id: 0,
+        }
+    }
+
+    pub fn alloc_value(&mut self) -> ValueId {
+        let id = ValueId(self.next_value_id);
+        self.next_value_id += 1;
+        id
+    }
+
+    pub fn alloc_flag(&mut self) -> FlagTokenId {
+        let id = FlagTokenId(self.next_flag_id);
+        self.next_flag_id += 1;
+        id
+    }
+
+    pub fn block(&self, id: BlockId) -> Option<&BasicBlock> {
+        self.blocks.iter().find(|b| b.id == id)
+    }
+
+    pub fn block_mut(&mut self, id: BlockId) -> Option<&mut BasicBlock> {
+        self.blocks.iter_mut().find(|b| b.id == id)
+    }
+
+    /// Computes predecessor sets for every block in the function.
+    pub fn predecessors(&self) -> BTreeMap<BlockId, Vec<BlockId>> {
+        let mut preds: BTreeMap<BlockId, Vec<BlockId>> =
+            self.blocks.iter().map(|b| (b.id, Vec::new())).collect();
+        for b in &self.blocks {
+            let mut seen = BTreeSet::new();
+            for succ in b.term.successors() {
+                if seen.insert(succ) {
+                    if let Some(p) = preds.get_mut(&succ) {
+                        p.push(b.id);
+                    }
+                }
+            }
+        }
+        preds
+    }
+}

@@ -251,57 +251,85 @@ pub fn apply_sparse_deopt_with_mask(
     flags_out: &mut [u64; 3],
     already_written_mask: &mut u64,
 ) -> Result<u64, DeoptUnwindError> {
-    let layout_mask = match values.first() {
-        Some(ReconstructedValue::Scalar64(m)) => *m,
-        _ => return Err(DeoptUnwindError::BadHeader),
-    };
-    let mut idx = 1usize;
-    let mut newly_written = 0u64;
-    for r in 0u8..16 {
-        let bit = 1u64 << r;
-        if (layout_mask & bit) != 0 {
-            let v = match values.get(idx) {
-                Some(ReconstructedValue::Scalar64(x)) => *x,
-                _ => return Err(DeoptUnwindError::TruncatedTable),
-            };
-            if (*already_written_mask & bit) == 0 {
-                gpr_out[r as usize] = v;
-                newly_written |= bit;
-            }
-            idx += 1;
-        }
+    // Unknown #70: When LLVM -O2 inlines a callee with a "deopt" bundle into a caller callsite
+    // that also has a "deopt" bundle, InlineFunction concatenates them outer-to-inner:
+    //   [outer_mask, outer_vals..., inner_mask, inner_vals...].
+    // Slice all concatenated sub-frames and apply them innermost-to-outermost so inner values win.
+    if values.is_empty() {
+        return Err(DeoptUnwindError::BadHeader);
     }
-    for x in 0u8..16 {
-        let bit = 1u64 << (16 + x);
-        if (layout_mask & bit) != 0 {
-            let (lo, hi) = match values.get(idx) {
-                Some(ReconstructedValue::Vec128(lo, hi)) => (*lo, *hi),
-                Some(ReconstructedValue::Scalar64(lo)) => (*lo, 0),
-                None => return Err(DeoptUnwindError::TruncatedTable),
-            };
-            if (*already_written_mask & bit) == 0 {
-                xmm_out[x as usize] = [lo, hi];
-                newly_written |= bit;
-            }
-            idx += 1;
+    const MAX_INLINED_SUBFRAMES: usize = 32;
+    let mut subframes = [(0usize, 0u64); MAX_INLINED_SUBFRAMES];
+    let mut n_sub = 0usize;
+    let mut cursor = 0usize;
+    while cursor < values.len() {
+        if n_sub >= MAX_INLINED_SUBFRAMES {
+            return Err(DeoptUnwindError::TruncatedTable);
         }
-    }
-    for f in 0u8..3 {
-        let bit = 1u64 << (32 + f);
-        if (layout_mask & bit) != 0 {
-            let v = match values.get(idx) {
-                Some(ReconstructedValue::Scalar64(x)) => *x,
-                _ => return Err(DeoptUnwindError::TruncatedTable),
-            };
-            if (*already_written_mask & bit) == 0 {
-                flags_out[f as usize] = v;
-                newly_written |= bit;
-            }
-            idx += 1;
+        let layout_mask = match values.get(cursor) {
+            Some(ReconstructedValue::Scalar64(m)) => *m,
+            _ => return Err(DeoptUnwindError::BadHeader),
+        };
+        let expected_vals = (layout_mask & 0x7_FFFF_FFFF).count_ones() as usize;
+        if cursor + 1 + expected_vals > values.len() {
+            return Err(DeoptUnwindError::TruncatedTable);
         }
+        subframes[n_sub] = (cursor, layout_mask);
+        n_sub += 1;
+        cursor += 1 + expected_vals;
     }
-    *already_written_mask |= newly_written;
-    Ok(layout_mask)
+
+    let mut combined_mask = 0u64;
+    for &(start, layout_mask) in subframes[..n_sub].iter().rev() {
+        let mut idx = start + 1;
+        let mut newly_written = 0u64;
+        for r in 0u8..16 {
+            let bit = 1u64 << r;
+            if (layout_mask & bit) != 0 {
+                let v = match values.get(idx) {
+                    Some(ReconstructedValue::Scalar64(x)) => *x,
+                    _ => return Err(DeoptUnwindError::TruncatedTable),
+                };
+                if (*already_written_mask & bit) == 0 {
+                    gpr_out[r as usize] = v;
+                    newly_written |= bit;
+                }
+                idx += 1;
+            }
+        }
+        for x in 0u8..16 {
+            let bit = 1u64 << (16 + x);
+            if (layout_mask & bit) != 0 {
+                let (lo, hi) = match values.get(idx) {
+                    Some(ReconstructedValue::Vec128(lo, hi)) => (*lo, *hi),
+                    Some(ReconstructedValue::Scalar64(lo)) => (*lo, 0),
+                    None => return Err(DeoptUnwindError::TruncatedTable),
+                };
+                if (*already_written_mask & bit) == 0 {
+                    xmm_out[x as usize] = [lo, hi];
+                    newly_written |= bit;
+                }
+                idx += 1;
+            }
+        }
+        for f in 0u8..3 {
+            let bit = 1u64 << (32 + f);
+            if (layout_mask & bit) != 0 {
+                let v = match values.get(idx) {
+                    Some(ReconstructedValue::Scalar64(x)) => *x,
+                    _ => return Err(DeoptUnwindError::TruncatedTable),
+                };
+                if (*already_written_mask & bit) == 0 {
+                    flags_out[f as usize] = v;
+                    newly_written |= bit;
+                }
+                idx += 1;
+            }
+        }
+        *already_written_mask |= newly_written;
+        combined_mask |= layout_mask;
+    }
+    Ok(combined_mask)
 }
 
 /// Parse one or more concatenated LLVM v3 `.llvm_stackmaps` (`.llvm_st`) blobs from a linked
@@ -521,6 +549,405 @@ where
     apply_sparse_deopt_to_guest_state(&scratch[..n], gpr_out, xmm_out, flags_out)
 }
 
+
+/// Pure `#![no_std]` Windows ARM64 `.pdata`/`.xdata` single-frame unwinder (Unknown #69 & #72).
+///
+/// Unwinds one AOT host frame directly from the `.aot.dll`'s PE `.pdata` exception directory and
+/// `.xdata` unwind codes, avoiding Wine Hangover 11.16 ARM64EC `ntdll!RtlVirtualUnwind`'s
+/// AMD64-vs-ARM64 `CONTEXT` layout mismatch (which overflowed 912 B and halted multi-frame unwinds).
+///
+/// Updates `frame.gpr` (`x19..x30`, `sp = gpr[31]`), `frame.xmm` (`q6..q15`), and returns the
+/// caller's return PC (`new_pc`).
+pub fn unwind_arm64_pe_frame<R>(
+    pe_bytes_at_rva: impl Fn(u32, usize) -> Option<&'static [u8]>,
+    pdata_rva: u32,
+    pdata_size: u32,
+    pc_rva: u32,
+    frame: &mut HostFrameSnapshot,
+    mut read_stack_bytes: R,
+) -> Option<u64>
+where
+    R: FnMut(u64, &mut [u8]) -> bool,
+{
+    let entry_count = (pdata_size / 8) as usize;
+    if entry_count == 0 {
+        return None;
+    }
+    let pdata = pe_bytes_at_rva(pdata_rva, entry_count * 8)?;
+
+    // Binary search for greatest BeginAddress <= pc_rva.
+    let mut lo = 0usize;
+    let mut hi = entry_count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let begin = rd_u32(pdata, mid * 8)?;
+        if begin <= pc_rva {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        // Leaf frame with no .pdata entry: caller PC is in x30.
+        return Some(frame.gpr[30]);
+    }
+    let idx = lo - 1;
+    let begin_rva = rd_u32(pdata, idx * 8)?;
+    let unwind_data = rd_u32(pdata, idx * 8 + 4)?;
+    let flag = unwind_data & 3;
+
+    let read_u64 = |read_stack: &mut R, addr: u64| -> Option<u64> {
+        let mut b = [0u8; 8];
+        if !read_stack(addr, &mut b) {
+            return None;
+        }
+        Some(u64::from_le_bytes(b))
+    };
+    let read_u128_pair = |read_stack: &mut R, addr: u64| -> Option<[u64; 2]> {
+        let mut b = [0u8; 16];
+        if !read_stack(addr, &mut b) {
+            return None;
+        }
+        Some([
+            u64::from_le_bytes(b[0..8].try_into().ok()?),
+            u64::from_le_bytes(b[8..16].try_into().ok()?),
+        ])
+    };
+
+    if flag == 1 || flag == 2 {
+        // Packed ARM64 unwind data.
+        let func_len = ((unwind_data >> 2) & 0x7ff) * 4;
+        if pc_rva >= begin_rva.saturating_add(func_len) {
+            return Some(frame.gpr[30]);
+        }
+        let reg_f = ((unwind_data >> 13) & 0x7) as usize;
+        let reg_i = ((unwind_data >> 16) & 0xf) as usize;
+        let h = ((unwind_data >> 20) & 1) != 0;
+        let cr = (unwind_data >> 21) & 3;
+        let frame_size = (((unwind_data >> 23) & 0x1ff) as u64) * 16;
+
+        let mut int_sz = reg_i * 8;
+        if cr == 1 {
+            int_sz += 8;
+        }
+        let fp_sz = if reg_f > 0 { (reg_f + 1) * 8 } else { 0 };
+        let mut reg_save_size = ((int_sz + fp_sz + 15) & !15) as u64;
+        if cr == 3 {
+            reg_save_size += 16;
+        }
+        let home_size = if h { 64u64 } else { 0u64 };
+        let local_alloc = frame_size.saturating_sub(reg_save_size + home_size);
+        let save_base = frame.gpr[31].wrapping_add(local_alloc);
+
+        if cr == 3 {
+            // Chained FP/LR at save_base (frame.gpr[29] == save_base).
+            frame.gpr[29] = read_u64(&mut read_stack_bytes, save_base)?;
+            frame.gpr[30] = read_u64(&mut read_stack_bytes, save_base + 8)?;
+        }
+        let mut cur = save_base + if cr == 3 { 16 } else { 0 };
+        for i in 0..reg_i {
+            let r = 19 + i;
+            if r < 29 {
+                frame.gpr[r] = read_u64(&mut read_stack_bytes, cur)?;
+            }
+            cur += 8;
+        }
+        if cr == 1 {
+            frame.gpr[30] = read_u64(&mut read_stack_bytes, cur)?;
+            cur += 8;
+        }
+        if reg_f > 0 {
+            for i in 0..=reg_f {
+                let f = 8 + i;
+                if f < 16 {
+                    frame.xmm[f][0] = read_u64(&mut read_stack_bytes, cur)?;
+                }
+                cur += 8;
+            }
+        }
+        frame.gpr[31] = frame.gpr[31].wrapping_add(frame_size);
+        return Some(frame.gpr[30]);
+    }
+
+    if flag != 0 {
+        return None;
+    }
+
+    // Unpacked .xdata record at `unwind_data` RVA.
+    let xhdr = pe_bytes_at_rva(unwind_data, 8)?;
+    let word0 = rd_u32(xhdr, 0)?;
+    let func_len = (word0 & 0x3_ffff) * 4;
+    if pc_rva >= begin_rva.saturating_add(func_len) {
+        return Some(frame.gpr[30]);
+    }
+    let e_flag = ((word0 >> 21) & 1) != 0;
+    let mut epilogue_count = ((word0 >> 22) & 0x1f) as usize;
+    let mut code_words = ((word0 >> 27) & 0x1f) as usize;
+    let mut header_bytes = 4usize;
+    if epilogue_count == 0 && code_words == 0 {
+        let word1 = rd_u32(xhdr, 4)?;
+        epilogue_count = (word1 & 0xffff) as usize;
+        code_words = ((word1 >> 16) & 0xff) as usize;
+        header_bytes = 8;
+    }
+    let scope_bytes = if e_flag { 0 } else { epilogue_count * 4 };
+    let code_bytes = code_words * 4;
+    let full_xdata = pe_bytes_at_rva(unwind_data, header_bytes + scope_bytes + code_bytes)?;
+    let codes = &full_xdata[header_bytes + scope_bytes..header_bytes + scope_bytes + code_bytes];
+
+    // Walk unwind opcodes forward (already stored in reverse-prologue = unwind order).
+    let mut i = 0usize;
+    let mut pending_save_next: usize = 0;
+    while i < codes.len() {
+        let b0 = codes[i];
+        if b0 <= 0x1f {
+            // alloc_s: sp += (b0 & 0x1f) * 16
+            frame.gpr[31] = frame.gpr[31].wrapping_add(((b0 & 0x1f) as u64) * 16);
+            i += 1;
+        } else if b0 <= 0x3f {
+            // save_r19r20_x: ldp x19, x20, [sp], #z*8
+            let z = ((b0 & 0x1f) as u64) * 8;
+            let base_sp = frame.gpr[31];
+            frame.gpr[19] = read_u64(&mut read_stack_bytes, base_sp)?;
+            frame.gpr[20] = read_u64(&mut read_stack_bytes, base_sp + 8)?;
+            for k in 1..=pending_save_next {
+                let r = 19 + 2 * k;
+                if r + 1 <= 30 {
+                    frame.gpr[r] = read_u64(&mut read_stack_bytes, base_sp + (k as u64) * 16)?;
+                    frame.gpr[r + 1] = read_u64(&mut read_stack_bytes, base_sp + (k as u64) * 16 + 8)?;
+                }
+            }
+            pending_save_next = 0;
+            frame.gpr[31] = base_sp.wrapping_add(z);
+            i += 1;
+        } else if b0 <= 0x7f {
+            // save_fplr: ldp x29, x30, [sp, #z*8]
+            let z = ((b0 & 0x3f) as u64) * 8;
+            let addr = frame.gpr[31].wrapping_add(z);
+            frame.gpr[29] = read_u64(&mut read_stack_bytes, addr)?;
+            frame.gpr[30] = read_u64(&mut read_stack_bytes, addr + 8)?;
+            i += 1;
+        } else if b0 <= 0xbf {
+            // save_fplr_x: ldp x29, x30, [sp], #(z+1)*8
+            let z = (((b0 & 0x3f) as u64) + 1) * 8;
+            let addr = frame.gpr[31];
+            frame.gpr[29] = read_u64(&mut read_stack_bytes, addr)?;
+            frame.gpr[30] = read_u64(&mut read_stack_bytes, addr + 8)?;
+            frame.gpr[31] = addr.wrapping_add(z);
+            i += 1;
+        } else if b0 <= 0xc7 {
+            // alloc_m (2B)
+            let b1 = *codes.get(i + 1)?;
+            let sz = ((((b0 & 7) as u64) << 8) | (b1 as u64)) * 16;
+            frame.gpr[31] = frame.gpr[31].wrapping_add(sz);
+            i += 2;
+        } else if b0 <= 0xcb {
+            // save_regp (2B): ldp x(19+x), x(20+x), [sp, #z*8]
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 3) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = ((b1 & 0x3f) as u64) * 8;
+            let base = frame.gpr[31].wrapping_add(z);
+            let r0 = 19 + x;
+            if r0 + 1 <= 30 {
+                frame.gpr[r0] = read_u64(&mut read_stack_bytes, base)?;
+                frame.gpr[r0 + 1] = read_u64(&mut read_stack_bytes, base + 8)?;
+            }
+            for k in 1..=pending_save_next {
+                let rk = r0 + 2 * k;
+                if rk + 1 <= 30 {
+                    frame.gpr[rk] = read_u64(&mut read_stack_bytes, base + (k as u64) * 16)?;
+                    frame.gpr[rk + 1] = read_u64(&mut read_stack_bytes, base + (k as u64) * 16 + 8)?;
+                }
+            }
+            pending_save_next = 0;
+            i += 2;
+        } else if b0 <= 0xcf {
+            // save_regp_x (2B): ldp x(19+x), x(20+x), [sp], #(z+1)*8
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 3) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = (((b1 & 0x3f) as u64) + 1) * 8;
+            let base = frame.gpr[31];
+            let r0 = 19 + x;
+            if r0 + 1 <= 30 {
+                frame.gpr[r0] = read_u64(&mut read_stack_bytes, base)?;
+                frame.gpr[r0 + 1] = read_u64(&mut read_stack_bytes, base + 8)?;
+            }
+            for k in 1..=pending_save_next {
+                let rk = r0 + 2 * k;
+                if rk + 1 <= 30 {
+                    frame.gpr[rk] = read_u64(&mut read_stack_bytes, base + (k as u64) * 16)?;
+                    frame.gpr[rk + 1] = read_u64(&mut read_stack_bytes, base + (k as u64) * 16 + 8)?;
+                }
+            }
+            pending_save_next = 0;
+            frame.gpr[31] = base.wrapping_add(z);
+            i += 2;
+        } else if b0 <= 0xd3 {
+            // save_reg (2B): ldr x(19+x), [sp, #z*8]
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 3) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = ((b1 & 0x3f) as u64) * 8;
+            let r0 = 19 + x;
+            if r0 <= 30 {
+                frame.gpr[r0] = read_u64(&mut read_stack_bytes, frame.gpr[31].wrapping_add(z))?;
+            }
+            i += 2;
+        } else if b0 <= 0xd5 {
+            // save_reg_x (2B): ldr x(19+x), [sp], #(z+1)*8
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 1) as usize) << 3) | ((b1 >> 5) as usize);
+            let z = (((b1 & 0x1f) as u64) + 1) * 8;
+            let r0 = 19 + x;
+            if r0 <= 30 {
+                frame.gpr[r0] = read_u64(&mut read_stack_bytes, frame.gpr[31])?;
+            }
+            frame.gpr[31] = frame.gpr[31].wrapping_add(z);
+            i += 2;
+        } else if b0 <= 0xd7 {
+            // save_lrpair (2B): ldp x(19+2*x), lr, [sp, #z*8]
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 1) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = ((b1 & 0x3f) as u64) * 8;
+            let base = frame.gpr[31].wrapping_add(z);
+            let r0 = 19 + 2 * x;
+            if r0 <= 30 {
+                frame.gpr[r0] = read_u64(&mut read_stack_bytes, base)?;
+            }
+            frame.gpr[30] = read_u64(&mut read_stack_bytes, base + 8)?;
+            i += 2;
+        } else if b0 <= 0xd9 {
+            // save_fregp (2B): ldp d(8+x), d(9+x), [sp, #z*8]
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 1) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = ((b1 & 0x3f) as u64) * 8;
+            let base = frame.gpr[31].wrapping_add(z);
+            let f0 = 8 + x;
+            if f0 + 1 < 16 {
+                frame.xmm[f0][0] = read_u64(&mut read_stack_bytes, base)?;
+                frame.xmm[f0 + 1][0] = read_u64(&mut read_stack_bytes, base + 8)?;
+            }
+            for k in 1..=pending_save_next {
+                let fk = f0 + 2 * k;
+                if fk + 1 < 16 {
+                    frame.xmm[fk][0] = read_u64(&mut read_stack_bytes, base + (k as u64) * 16)?;
+                    frame.xmm[fk + 1][0] = read_u64(&mut read_stack_bytes, base + (k as u64) * 16 + 8)?;
+                }
+            }
+            pending_save_next = 0;
+            i += 2;
+        } else if b0 <= 0xdb {
+            // save_fregp_x (2B)
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 1) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = (((b1 & 0x3f) as u64) + 1) * 8;
+            let base = frame.gpr[31];
+            let f0 = 8 + x;
+            if f0 + 1 < 16 {
+                frame.xmm[f0][0] = read_u64(&mut read_stack_bytes, base)?;
+                frame.xmm[f0 + 1][0] = read_u64(&mut read_stack_bytes, base + 8)?;
+            }
+            pending_save_next = 0;
+            frame.gpr[31] = base.wrapping_add(z);
+            i += 2;
+        } else if b0 <= 0xdd {
+            // save_freg (2B)
+            let b1 = *codes.get(i + 1)?;
+            let x = (((b0 & 1) as usize) << 2) | ((b1 >> 6) as usize);
+            let z = ((b1 & 0x3f) as u64) * 8;
+            let f0 = 8 + x;
+            if f0 < 16 {
+                frame.xmm[f0][0] = read_u64(&mut read_stack_bytes, frame.gpr[31].wrapping_add(z))?;
+            }
+            i += 2;
+        } else if b0 == 0xde {
+            // save_freg_x (2B)
+            let b1 = *codes.get(i + 1)?;
+            let x = (b1 >> 5) as usize;
+            let z = (((b1 & 0x1f) as u64) + 1) * 8;
+            let f0 = 8 + x;
+            if f0 < 16 {
+                frame.xmm[f0][0] = read_u64(&mut read_stack_bytes, frame.gpr[31])?;
+            }
+            frame.gpr[31] = frame.gpr[31].wrapping_add(z);
+            i += 2;
+        } else if b0 == 0xe0 {
+            // alloc_l (4B)
+            let b1 = *codes.get(i + 1)? as u64;
+            let b2 = *codes.get(i + 2)? as u64;
+            let b3 = *codes.get(i + 3)? as u64;
+            let sz = ((b1 << 16) | (b2 << 8) | b3) * 16;
+            frame.gpr[31] = frame.gpr[31].wrapping_add(sz);
+            i += 4;
+        } else if b0 == 0xe1 {
+            // set_fp (1B)
+            frame.gpr[31] = frame.gpr[29];
+            i += 1;
+        } else if b0 == 0xe2 {
+            // add_fp (2B)
+            let b1 = *codes.get(i + 1)? as u64;
+            frame.gpr[31] = frame.gpr[29].wrapping_sub(b1 * 8);
+            i += 2;
+        } else if b0 == 0xe3 {
+            // nop
+            i += 1;
+        } else if b0 == 0xe4 || b0 == 0xe5 {
+            // end / end_c
+            break;
+        } else if b0 == 0xe6 {
+            // save_next (1B): applies to the following pair opcode in reverse-prologue order.
+            pending_save_next += 1;
+            i += 1;
+        } else if b0 == 0xe7 {
+            // save_any_reg (3B): supports 128-bit Q6..Q15 pair/single saves.
+            let b1 = *codes.get(i + 1)?;
+            let b2 = *codes.get(i + 2)?;
+            let post_inc = (b1 & 0x80) != 0;
+            let is_pair = (b1 & 0x40) != 0;
+            let reg_class = (b1 >> 4) & 3; // 0=X, 1=D, 2=Q
+            let reg = (b1 & 0x1f) as usize;
+            let off_units = (b2 & 0x3f) as u64;
+            let scale = if reg_class == 2 || post_inc { 16u64 } else { 8u64 };
+            let off = if post_inc { (off_units + 1) * scale } else { off_units * scale };
+            let base = if post_inc { frame.gpr[31] } else { frame.gpr[31].wrapping_add(off) };
+            match reg_class {
+                0 => {
+                    if reg <= 30 {
+                        frame.gpr[reg] = read_u64(&mut read_stack_bytes, base)?;
+                    }
+                    if is_pair && reg + 1 <= 30 {
+                        frame.gpr[reg + 1] = read_u64(&mut read_stack_bytes, base + 8)?;
+                    }
+                }
+                1 => {
+                    if reg < 16 {
+                        frame.xmm[reg][0] = read_u64(&mut read_stack_bytes, base)?;
+                    }
+                    if is_pair && reg + 1 < 16 {
+                        frame.xmm[reg + 1][0] = read_u64(&mut read_stack_bytes, base + 8)?;
+                    }
+                }
+                2 => {
+                    if reg < 16 {
+                        frame.xmm[reg] = read_u128_pair(&mut read_stack_bytes, base)?;
+                    }
+                    if is_pair && reg + 1 < 16 {
+                        frame.xmm[reg + 1] = read_u128_pair(&mut read_stack_bytes, base + 16)?;
+                    }
+                }
+                _ => {}
+            }
+            if post_inc {
+                frame.gpr[31] = base.wrapping_add(off);
+            }
+            i += 3;
+        } else {
+            // Unknown opcode; stop safely.
+            break;
+        }
+    }
+    Some(frame.gpr[30])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,5 +1150,91 @@ mod tests {
         assert_eq!(flags_out[0], 0x6000_0000); // outermost d=0 wrote NZCV last
         assert_eq!(flags_out[1], 0x1234);      // PF untouched
         assert_eq!(flags_out[2], 0x5678);      // AF untouched
+    }
+
+    #[test]
+    fn inlined_concatenated_deopt_bundles_innermost_wins() {
+        // Unknown #70: Outer frame has RAX=0x1111, R8=0x8888; inlined inner frame has R8=0, NZCV=0x4000_0000.
+        // LLVM concatenates them outer-first; apply_sparse_deopt_with_mask must apply inner-first.
+        let outer_mask: u64 = (1u64 << 0) | (1u64 << 8);
+        let inner_mask: u64 = (1u64 << 8) | (1u64 << 32);
+        let values = [
+            ReconstructedValue::Scalar64(outer_mask),
+            ReconstructedValue::Scalar64(0x1111),
+            ReconstructedValue::Scalar64(0x8888),
+            ReconstructedValue::Scalar64(inner_mask),
+            ReconstructedValue::Scalar64(0),
+            ReconstructedValue::Scalar64(0x4000_0000),
+        ];
+        let mut gpr = [0xDEADu64; 16];
+        let mut xmm = [[0u64; 2]; 16];
+        let mut flags = [0u64; 3];
+        let mut written = 0u64;
+        let combined = apply_sparse_deopt_with_mask(&values, &mut gpr, &mut xmm, &mut flags, &mut written).unwrap();
+        assert_eq!(combined, outer_mask | inner_mask);
+        assert_eq!(gpr[0], 0x1111); // from outer (not touched by inner)
+        assert_eq!(gpr[8], 0);      // inner overwrites outer's stale 0x8888
+        assert_eq!(flags[0], 0x4000_0000);
+        assert_eq!(written, outer_mask | inner_mask);
+    }
+
+    #[test]
+    fn unwind_arm64_pe_frame_handles_real_m5b_xdata_and_save_next() {
+        // Real .xdata from m5b_deep_unwind_probe.exe.aot.dll 0x180002664:
+        // sub sp, #224; stp x19,x20,[sp,#160]; stp x21,x22,[sp,#176]; stp x25,x26,[sp,#192]; stp x27,x30,[sp,#208]
+        // Unwind codes: d7 1a, c9 98, e6, c8 14, 0e, e4
+        static PE: [u8; 60] = [
+            // .pdata at RVA 0 (8 bytes): begin=0x2664, xdata_rva=0x10
+            0x64, 0x26, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            // .xdata at RVA 0x10: word0 = func_len/4 (76 = 0x4c) | e=0 | epilog=0 | code_words=2 (2 << 27)
+            0x4c, 0x00, 0x00, 0x10,
+            // 8 bytes of unwind codes:
+            0xd7, 0x1a, 0xc9, 0x98, 0xe6, 0xc8, 0x14, 0x0e,
+            // padding
+            0xe4, 0xe3, 0xe3, 0xe3, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut stack = [0u8; 256];
+        stack[160..168].copy_from_slice(&0x1919u64.to_le_bytes());
+        stack[168..176].copy_from_slice(&0x2020u64.to_le_bytes());
+        stack[176..184].copy_from_slice(&0x2121u64.to_le_bytes());
+        stack[184..192].copy_from_slice(&0x2222u64.to_le_bytes());
+        stack[192..200].copy_from_slice(&0x2525u64.to_le_bytes());
+        stack[200..208].copy_from_slice(&0x2626u64.to_le_bytes());
+        stack[208..216].copy_from_slice(&0x2727u64.to_le_bytes());
+        stack[216..224].copy_from_slice(&0x3030u64.to_le_bytes());
+
+        let mut frame = HostFrameSnapshot {
+            gpr: [0; 32],
+            xmm: [[0; 2]; 16],
+            stack_limit: 0x1000,
+            stack_base: 0x2000,
+        };
+        frame.gpr[31] = 0x1000;
+        let new_pc = unwind_arm64_pe_frame(
+            |rva, len| PE.get(rva as usize..rva as usize + len),
+            0,
+            8,
+            0x2744,
+            &mut frame,
+            |addr, dst| {
+                let off = (addr - 0x1000) as usize;
+                dst.copy_from_slice(&stack[off..off + dst.len()]);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(new_pc, 0x3030);
+        assert_eq!(frame.gpr[31], 0x1000 + 224);
+        assert_eq!(frame.gpr[19], 0x1919);
+        assert_eq!(frame.gpr[20], 0x2020);
+        assert_eq!(frame.gpr[21], 0x2121);
+        assert_eq!(frame.gpr[22], 0x2222);
+        assert_eq!(frame.gpr[25], 0x2525);
+        assert_eq!(frame.gpr[26], 0x2626);
+        assert_eq!(frame.gpr[27], 0x2727);
     }
 }

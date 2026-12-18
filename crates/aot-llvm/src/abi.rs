@@ -705,13 +705,21 @@ pub(crate) fn emit_normal_ret(ctx: &mut LlvmEmitCtx<'_>, has_continuations: bool
             let cont_wb_xmms = ctx.spec.restored_callee_saved_xmms
                 & ctx.spec.local_ssa_xmms
                 & !(ctx.spec.ctx_ret_xmms | ctx.spec.restored_state_wb_xmms);
-            if (cont_wb_gprs | cont_wb_xmms) != 0 {
-                // M7.5: On post-call continuation re-entry (`%cont_idx != 0`), `%state` holds the
-                // clobbered callee-saved values spilled on EARLY_EXIT; write restored values back.
+            if (cont_wb_gprs | cont_wb_xmms) != 0 || ctx.opts.v2_deopt {
+                // M7.5 / Unknown #71: On post-call continuation re-entry (`%cont_idx != 0`), `%state`
+                // holds spilled callee-saved regs AND `[old_rsp]` is NOT the guest return address
+                // (prologue already adjusted RSP), so write restored regs and `%next_rip` to `%state`.
                 let is_normal = ctx.next_tmp();
                 writeln!(ctx.ir, "  {is_normal} = icmp eq i32 %cont_idx, 0").unwrap();
                 writeln!(ctx.ir, "  br i1 {is_normal}, label %ret_normal_body, label %ret_cont_wb, !prof !0").unwrap();
                 writeln!(ctx.ir, "ret_cont_wb:").unwrap();
+                if ctx.opts.v2_deopt {
+                    let nrv = ctx.next_tmp();
+                    let nrp = ctx.next_tmp();
+                    writeln!(ctx.ir, "  {nrv} = load i64, ptr %next_rip, align 8").unwrap();
+                    writeln!(ctx.ir, "  {nrp} = getelementptr inbounds i64, ptr %state, i64 20").unwrap();
+                    writeln!(ctx.ir, "  store i64 {nrv}, ptr {nrp}, align 8").unwrap();
+                }
                 for g in 0u8..16 {
                     if (cont_wb_gprs & (1u16 << g)) != 0 {
                         let v = ctx.next_tmp();

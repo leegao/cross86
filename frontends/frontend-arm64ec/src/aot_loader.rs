@@ -179,6 +179,8 @@ struct AotModuleState {
     image_slide: u64,
     dll_base: u64,
     dll_end: u64,
+    pdata_rva: u32,
+    pdata_size: u32,
     deopt_table: Option<Box<[u8]>>,
     table: C86MetaTable,
     entry_count: usize,
@@ -432,7 +434,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
 
     let dll_base = hmod as u64;
     let base_ptr = dll_base as *const u8;
-    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched) = unsafe {
+    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size) = unsafe {
         let mz = base_ptr.cast::<u16>().read();
         if mz != 0x5a4d {
             if is_aot_strict() {
@@ -467,6 +469,8 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         let mut meta: *const C86MetaHeader = core::ptr::null();
         let mut text: u64 = 0;
         let mut llvm_st: Option<&[u8]> = None;
+        let mut pdata_rva: u32 = 0;
+        let mut pdata_size: u32 = 0;
         for i in 0..num_sec {
             let sh = sec_base.add(i * 40);
             let name = core::slice::from_raw_parts(sh, 8);
@@ -478,6 +482,9 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 text = dll_base + vaddr;
             } else if name == b".llvm_st" && vsize > 0 {
                 llvm_st = Some(core::slice::from_raw_parts(base_ptr.add(vaddr as usize), vsize));
+            } else if &name[..6] == b".pdata" && vsize > 0 {
+                pdata_rva = vaddr as u32;
+                pdata_size = vsize as u32;
             }
         }
         // Patch exported `c86_deopt_handler_ptr` in `.data` with `__cross86_deopt_trampoline` (Unknown #63).
@@ -516,7 +523,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 }
             }
         }
-        (meta, text, size_of_image, llvm_st, patched)
+        (meta, text, size_of_image, llvm_st, patched, pdata_rva, pdata_size)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
         crate::deopt_unwinder::parse_concatenated_llvm_stackmaps_to_c86deopt(raw, dll_base)
@@ -710,6 +717,8 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         image_slide,
         dll_base,
         dll_end: dll_base.saturating_add(dll_size),
+        pdata_rva,
+        pdata_size,
         deopt_table,
         table,
         entry_count,
@@ -1200,23 +1209,16 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     let r = unsafe { &*regs };
     let st = unsafe { &mut *state_ptr };
 
-    let mut ctx = Arm64NtContext {
-        context_flags: CONTEXT_ARM64_FULL,
-        cpsr: 0,
-        x: [0u64; 31],
-        sp: r.gpr[31],
-        pc: r.gpr[30],
-        v: [[0u64; 2]; 32],
-        fpcr: 0,
-        fpsr: 0,
-        bcr: [0u32; 8],
-        bvr: [0u64; 8],
-        wcr: [0u32; 2],
-        wvr: [0u64; 2],
-        _ec_pad: [0u64; 64],
+    // Unknown #69 & #72: Unwind directly using our pure #![no_std] Windows ARM64 .pdata/.xdata
+    // unwinder on HostFrameSnapshot, avoiding Wine Hangover 11.16 ARM64EC RtlVirtualUnwind's
+    // AMD64-vs-ARM64 CONTEXT mismatch (which overflowed 912B and halted multi-frame unwinds).
+    let mut host_frame = crate::deopt_unwinder::HostFrameSnapshot {
+        gpr: r.gpr,
+        xmm: r.xmm,
+        stack_limit: r.gpr[31].saturating_sub(0x4000),
+        stack_base: thunk_sp.saturating_add(0x4000),
     };
-    ctx.x.copy_from_slice(&r.gpr[..31]);
-    ctx.v[..16].copy_from_slice(&r.xmm);
+    let mut cur_pc = r.gpr[30];
 
     let mut gpr_out = st.gpr;
     let mut xmm_out = [[0u64; 2]; 16];
@@ -1228,152 +1230,128 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     let mut flags_out = [st.nzcv, st.pf, st.af];
     let mut already_written_mask: u64 = 0;
 
-    type RtlLookupFn = unsafe extern "system" fn(u64, *mut u64, *mut c_void) -> *const c_void;
-    type RtlVirtualUnwindFn = unsafe extern "system" fn(
-        u32,
-        u64,
-        u64,
-        *const c_void,
-        *mut Arm64NtContext,
-        *mut *mut c_void,
-        *mut u64,
-        *mut c_void,
-    ) -> *const c_void;
-
-    let rtl_lookup: Option<RtlLookupFn> = call_checker::native_ntdll_export(b"RtlLookupFunctionEntry")
-        .map(|a| unsafe { core::mem::transmute(a) });
-    let rtl_unwind: Option<RtlVirtualUnwindFn> = call_checker::native_ntdll_export(b"RtlVirtualUnwind")
-        .map(|a| unsafe { core::mem::transmute(a) });
-
     let mut frames_unwound: usize = 0;
     let mut frames_reconstructed: usize = 0;
-    let mut scratch = [crate::deopt_unwinder::ReconstructedValue::Scalar64(0); 48];
+    let mut scratch = [crate::deopt_unwinder::ReconstructedValue::Scalar64(0); 256];
 
     for depth in 0..256usize {
-        if ctx.pc == 0 || (depth > 0 && ctx.sp >= thunk_sp) {
+        if cur_pc == 0 || (depth > 0 && host_frame.gpr[31] >= thunk_sp) {
             break;
         }
-        if let Some(m) = find_aot_module_by_pc(ctx.pc) {
-            if let Some(ref table) = m.deopt_table {
-                let pc_off = ctx.pc.wrapping_sub(m.dll_base);
-                match crate::deopt_unwinder::lookup_c86deopt_record(table, pc_off) {
-                    Ok((rec, n_rec, n_const)) => {
-                        let mut snap_gpr = [0u64; 32];
-                        snap_gpr[..31].copy_from_slice(&ctx.x);
-                        snap_gpr[31] = ctx.sp;
-                        let mut snap_xmm = [[0u64; 2]; 16];
-                        snap_xmm.copy_from_slice(&ctx.v[..16]);
-                        let snap = crate::deopt_unwinder::HostFrameSnapshot {
-                            gpr: snap_gpr,
-                            xmm: snap_xmm,
-                            stack_limit: ctx.sp.saturating_sub(0x1000),
-                            stack_base: thunk_sp.saturating_add(0x4000),
-                        };
-                        match crate::deopt_unwinder::reconstruct_deopt_values(
-                            table,
-                            rec,
-                            n_rec,
-                            n_const,
-                            &snap,
-                            &mut scratch,
-                            |addr, dst| {
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        addr as *const u8,
-                                        dst.as_mut_ptr(),
-                                        dst.len(),
-                                    );
-                                }
-                                true
-                            },
-                        ) {
-                            Ok(n) => {
-                                if let Err(e) = crate::deopt_unwinder::apply_sparse_deopt_with_mask(
-                                    &scratch[..n],
-                                    &mut gpr_out,
-                                    &mut xmm_out,
-                                    &mut flags_out,
-                                    &mut already_written_mask,
-                                ) {
-                                    let mut msg = String::new();
-                                    let _ = write!(
-                                        &mut msg,
-                                        "AOT deopt apply error depth={} pc_off={:#x} err={:?}",
-                                        depth, pc_off, e
-                                    );
-                                    if is_aot_strict() {
-                                        strict_abort(&msg);
-                                    }
-                                    ntdll::debug_print(&msg);
-                                } else {
-                                    frames_reconstructed += 1;
-                                }
+        let Some(m) = find_aot_module_by_pc(cur_pc) else {
+            break;
+        };
+        if let Some(ref table) = m.deopt_table {
+            let pc_off = cur_pc.wrapping_sub(m.dll_base);
+            match crate::deopt_unwinder::lookup_c86deopt_record(table, pc_off) {
+                Ok((rec, n_rec, n_const)) => {
+                    host_frame.stack_limit = host_frame.gpr[31].saturating_sub(0x1000);
+                    host_frame.stack_base = thunk_sp.saturating_add(0x4000);
+                    match crate::deopt_unwinder::reconstruct_deopt_values(
+                        table,
+                        rec,
+                        n_rec,
+                        n_const,
+                        &host_frame,
+                        &mut scratch,
+                        |addr, dst| {
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    addr as *const u8,
+                                    dst.as_mut_ptr(),
+                                    dst.len(),
+                                );
                             }
-                            Err(e) => {
+                            true
+                        },
+                    ) {
+                        Ok(n) => {
+                            if let Err(e) = crate::deopt_unwinder::apply_sparse_deopt_with_mask(
+                                &scratch[..n],
+                                &mut gpr_out,
+                                &mut xmm_out,
+                                &mut flags_out,
+                                &mut already_written_mask,
+                            ) {
                                 let mut msg = String::new();
                                 let _ = write!(
                                     &mut msg,
-                                    "AOT deopt reconstruct error depth={} pc_off={:#x} err={:?}",
+                                    "AOT deopt apply error depth={} pc_off={:#x} err={:?}",
                                     depth, pc_off, e
                                 );
                                 if is_aot_strict() {
                                     strict_abort(&msg);
                                 }
                                 ntdll::debug_print(&msg);
+                            } else {
+                                frames_reconstructed += 1;
                             }
                         }
-                    }
-                    Err(_) if depth == 0 => {
-                        let mut msg = String::new();
-                        let _ = write!(
-                            &mut msg,
-                            "AOT deopt innermost frame missing .c86deopt record at pc={:#x} (off={:#x}) target_rip={:#x}",
-                            ctx.pc, pc_off, target_rip
-                        );
-                        if is_aot_strict() {
-                            strict_abort(&msg);
+                        Err(e) => {
+                            let mut msg = String::new();
+                            let _ = write!(
+                                &mut msg,
+                                "AOT deopt reconstruct error depth={} pc_off={:#x} err={:?}",
+                                depth, pc_off, e
+                            );
+                            if is_aot_strict() {
+                                strict_abort(&msg);
+                            }
+                            ntdll::debug_print(&msg);
                         }
-                        ntdll::debug_print(&msg);
                     }
-                    Err(_) => {
-                        // Shape trampoline or outer thunk frame without a .c86deopt record; unwind through it.
+                }
+                Err(_) if depth == 0 => {
+                    let mut msg = String::new();
+                    let _ = write!(
+                        &mut msg,
+                        "AOT deopt innermost frame missing .c86deopt record at pc={:#x} (off={:#x}) target_rip={:#x}",
+                        cur_pc, pc_off, target_rip
+                    );
+                    if is_aot_strict() {
+                        strict_abort(&msg);
                     }
+                    ntdll::debug_print(&msg);
+                }
+                Err(_) => {
+                    // Shape trampoline or outer thunk frame without a .c86deopt record; unwind through it.
                 }
             }
         }
 
-        // Unwind one host frame via ntdll!RtlVirtualUnwind using `ctx.pc - 4` so a `bl` at the
-        // very end of a `noreturn` block stays inside `[BeginAddress, EndAddress)`.
-        let Some(lookup) = rtl_lookup else { break };
-        let Some(unwind) = rtl_unwind else { break };
-        let call_pc = ctx.pc.wrapping_sub(4);
-        let mut img_base: u64 = 0;
-        let rf = unsafe { lookup(call_pc, &mut img_base, core::ptr::null_mut()) };
-        if rf.is_null() {
-            // Leaf frame without .pdata: caller PC is in x30.
-            let next_pc = ctx.x[30];
-            if next_pc == 0 || next_pc == ctx.pc {
-                break;
-            }
-            ctx.pc = next_pc;
-        } else {
-            let mut handler_data: *mut c_void = core::ptr::null_mut();
-            let mut estab_frame: u64 = 0;
-            unsafe {
-                unwind(
-                    0,
-                    img_base,
-                    call_pc,
-                    rf,
-                    &mut ctx as *mut Arm64NtContext,
-                    &mut handler_data,
-                    &mut estab_frame,
-                    core::ptr::null_mut(),
-                );
-            }
-        }
+        // Unwind one host frame using `cur_pc - 4` so a `bl` at the end of a `noreturn` block
+        // stays inside `[BeginAddress, BeginAddress + FunctionLength)`.
+        let call_rva = cur_pc.wrapping_sub(4).wrapping_sub(m.dll_base) as u32;
+        let dll_base = m.dll_base;
+        let dll_len = (m.dll_end - m.dll_base) as usize;
+        let next_pc = crate::deopt_unwinder::unwind_arm64_pe_frame(
+            |rva, len| {
+                let start = rva as usize;
+                let end = start.checked_add(len)?;
+                if end > dll_len {
+                    return None;
+                }
+                Some(unsafe { core::slice::from_raw_parts((dll_base as *const u8).add(start), len) })
+            },
+            m.pdata_rva,
+            m.pdata_size,
+            call_rva,
+            &mut host_frame,
+            |addr, dst| {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len());
+                }
+                true
+            },
+        );
         frames_unwound += 1;
-        if ctx.sp >= thunk_sp {
+        match next_pc {
+            Some(npc) if npc != 0 && npc != cur_pc => {
+                cur_pc = npc;
+            }
+            _ => break,
+        }
+        if host_frame.gpr[31] >= thunk_sp {
             break;
         }
     }
