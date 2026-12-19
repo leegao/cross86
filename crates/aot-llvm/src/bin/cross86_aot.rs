@@ -386,6 +386,7 @@ fn run() -> Result<(), String> {
     let mut lifted_sbs: BTreeMap<u64, aarch64_ir::SuperBlock> = BTreeMap::new();
     let mut lifted_metas: BTreeMap<u64, SuperBlockMetadata> = BTreeMap::new();
     let mut v2_lifted_ir: BTreeMap<u64, String> = BTreeMap::new();
+    let mut v2_direct_call_edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut v2_intrinsics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // Unknown #105: Automatically exclude `returns_twice` (`setjmp*`) callers from AOT so
     // `longjmp` never unwinds past an active AOT host frame or resumes at an interior RIP
@@ -524,7 +525,17 @@ fn run() -> Result<(), String> {
                     v2_lifted_fns.push((root_rva, guest_va, sym, v2_fn));
                 }
                 Err(e) => {
-                    let key = format!("v2_lift:{e:?}").chars().take(64).collect::<String>();
+                    let raw = format!("v2_lift:{e:?}");
+                    let key = if let Some(pos) = raw.find("rip: ") {
+                        if let Some(comma) = raw[pos..].find(", ") {
+                            format!("{}{}", &raw[..pos], &raw[pos + comma + 2..])
+                        } else {
+                            raw
+                        }
+                    } else {
+                        raw
+                    };
+                    let key = key.chars().take(64).collect::<String>();
                     *v2_fallback_reasons.entry(key).or_insert(0) += 1;
                 }
             }
@@ -589,6 +600,16 @@ fn run() -> Result<(), String> {
             );
         }
         for (root_rva, guest_va, sym, v2_fn) in active_v2_fns {
+            for b in &v2_fn.blocks {
+                for inst in &b.insts {
+                    if let aot_x86_ir::X86Op::CallDirect { target_va, .. } = &inst.op {
+                        if v2_fast_callees.contains_key(target_va) && *target_va >= pe.image_base {
+                            let callee_rva = (*target_va - pe.image_base) as u32;
+                            v2_direct_call_edges.entry(callee_rva).or_default().push(*root_rva);
+                        }
+                    }
+                }
+            }
             let fn_emit_opts = if let Some(spec) = v2_eh_specs.get(root_rva) {
                 let mut opts = v2_emit_opts.clone();
                 opts.eh_spec = Some(spec.clone());
@@ -639,7 +660,7 @@ fn run() -> Result<(), String> {
         }
         let mut reasons_sorted: Vec<_> = v2_fallback_reasons.into_iter().collect();
         reasons_sorted.sort_by(|a, b| b.1.cmp(&a.1));
-        for (reason, cnt) in reasons_sorted.into_iter().take(6) {
+        for (reason, cnt) in reasons_sorted.into_iter().take(12) {
             eprintln!("[v2] fallback ({cnt}x): {reason}");
         }
     }
@@ -785,6 +806,7 @@ fn run() -> Result<(), String> {
         lifted_metas: &lifted_metas,
         v2_lifted_ir: &v2_lifted_ir,
         v2_intrinsics: &v2_intrinsics,
+        v2_direct_call_edges: &v2_direct_call_edges,
         fast_specs: &fast_specs,
         fast_callees: &fast_callees,
         sym_to_fast_spec: &sym_to_fast_spec,
@@ -953,6 +975,7 @@ fn run() -> Result<(), String> {
             v2_c86meta,
             v2_deopt,
             v2_deopt || use_v2_ir,
+            &v2_direct_call_edges,
         );
         let compile_out = aot_llvm_sys::compile_ir_ex(
             &meta_ir,
@@ -1026,6 +1049,12 @@ fn run() -> Result<(), String> {
     if !builtins_path.is_empty() {
         writeln!(rsp, "{builtins_path}").unwrap();
     }
+    if use_v2_native_eh {
+        let msvcrt_lib = llvm_mingw_dir.join("aarch64-w64-mingw32/lib/libmsvcrt.a");
+        if msvcrt_lib.exists() {
+            writeln!(rsp, "{}", msvcrt_lib.display()).unwrap();
+        }
+    }
     fs::write(&rsp_path, &rsp)
         .map_err(|e| format!("failed to write '{}': {e}", rsp_path.display()))?;
 
@@ -1094,6 +1123,7 @@ fn emit_meta_sections(
     v2_c86meta: bool,
     v2_deopt: bool,
     emit_ext_call_stub: bool,
+    v2_direct_call_edges: &BTreeMap<u32, Vec<u32>>,
 ) {
     if v2_deopt {
         // Unknown #63: Cross-DLL deopt handler pointer (patched by aot_loader at DLL load time)
@@ -1203,14 +1233,45 @@ fn emit_meta_sections(
     //   Header:  magic="C86D" (4B), version=2 (u32), num_pages (u32), num_entries (u32)
     //   Pages:   sorted [(guest_page_idx: u32, start_off: u32, count: u32); num_pages]
     //   Indices: [meta_entry_idx: u32; num_entries]
-    let mut page_map: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    let rva_to_idx: std::collections::BTreeMap<u32, u32> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.guest_rva, i as u32))
+        .collect();
+    let mut page_sets: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
     for (idx, e) in entries.iter().enumerate() {
+        // Transitive closure over direct `_v2fast` callers (Unknown #110):
+        // if guest code in `e` is modified, invalidate `e` AND every caller
+        // that reaches `e` via a direct ARM64 `BL #..._v2`.
+        let mut affected: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
+        affected.insert(idx as u32);
+        queue.push_back(e.guest_rva);
+        let mut visited_rvas: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        visited_rvas.insert(e.guest_rva);
+        while let Some(cur_rva) = queue.pop_front() {
+            if let Some(callers) = v2_direct_call_edges.get(&cur_rva) {
+                for &caller_rva in callers {
+                    if visited_rvas.insert(caller_rva) {
+                        if let Some(&caller_idx) = rva_to_idx.get(&caller_rva) {
+                            affected.insert(caller_idx);
+                        }
+                        queue.push_back(caller_rva);
+                    }
+                }
+            }
+        }
         let start_pg = e.guest_rva >> 12;
         let end_pg = e.guest_rva.saturating_add(e.guest_size.saturating_sub(1)) >> 12;
         for pg in start_pg..=end_pg {
-            page_map.entry(pg).or_default().push(idx as u32);
+            page_sets.entry(pg).or_default().extend(affected.iter().copied());
         }
     }
+    let page_map: std::collections::BTreeMap<u32, Vec<u32>> = page_sets
+        .into_iter()
+        .map(|(pg, s)| (pg, s.into_iter().collect()))
+        .collect();
     let mut raw_deps: Vec<u8> = Vec::new();
     let num_pages = page_map.len() as u32;
     let num_indices: u32 = page_map.values().map(|v| v.len() as u32).sum();
@@ -1269,6 +1330,7 @@ struct ShardCompileContext<'a> {
     lifted_metas: &'a BTreeMap<u64, SuperBlockMetadata>,
     v2_lifted_ir: &'a BTreeMap<u64, String>,
     v2_intrinsics: &'a BTreeSet<String>,
+    v2_direct_call_edges: &'a BTreeMap<u32, Vec<u32>>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
     fast_callees: &'a BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>,
     sym_to_fast_spec: &'a BTreeMap<String, aot_cfg::FastAbiSpec>,
@@ -1329,6 +1391,14 @@ fn append_dedup_v2_intrinsics(ir: &mut String, v2_intrinsics: &BTreeSet<String>)
         .collect();
     for decl in v2_intrinsics {
         if decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit") {
+            continue;
+        }
+        if decl == "declare i32 @__gxx_personality_seh0(...)" {
+            let _ = writeln!(ir, "define linkonce_odr dso_local i32 @__gxx_personality_seh0(...) uwtable {{ ret i32 1 }}");
+            continue;
+        }
+        if decl == "declare i32 @__CxxFrameHandler4(...)" {
+            let _ = writeln!(ir, "define linkonce_odr dso_local i32 @__CxxFrameHandler4(...) uwtable {{ ret i32 1 }}");
             continue;
         }
         let first_line = decl.lines().find(|l| !l.trim().is_empty()).unwrap_or(decl);
@@ -1745,6 +1815,7 @@ fn compile_shard(
             ctx.v2_c86meta,
             ctx.v2_deopt,
             emit_ext_call_stub,
+            ctx.v2_direct_call_edges,
         );
         emit_llvm_declarations_with(&mut ir, !ctx.v2_deopt, !emit_ext_call_stub);
         if ir.contains("!invariant.load !99") {

@@ -179,6 +179,11 @@ pub struct ThreadState {
     native_exclusive: NativeExclusiveState,
     pub(crate) aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
     pub(crate) aot_deopt_depth: usize,
+    /// Unknown #111: preserves a `DispatchTarget` (e.g. `KiUserExceptionDispatcher`
+    /// after `#DE`/`#AV` in JIT) produced inside `run_jit_call_until` while unwinding
+    /// out of an AOT deopt frame so `run_until_native` dispatches it immediately
+    /// instead of re-executing the faulting guest instruction.
+    pub(crate) pending_dispatch_target: Option<DispatchTarget>,
 }
 
 impl ThreadState {
@@ -204,6 +209,7 @@ impl ThreadState {
             native_exclusive: NativeExclusiveState::default(),
             aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor::EMPTY; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
             aot_deopt_depth: 0,
+            pending_dispatch_target: None,
         }
     }
 
@@ -485,7 +491,13 @@ impl ThreadState {
                 && (self.context.rflags_system & TF) == 0
                 && crate::aot_loader::try_execute_aot(self)
             {
+                if self.pending_dispatch_target.is_some() {
+                    return Err(());
+                }
                 continue;
+            }
+            if self.pending_dispatch_target.is_some() {
+                return Err(());
             }
             let runner = Self::ensure_runner(&mut self.runner);
             let code_write_retry = runner.code_write_retry_pending();
@@ -504,10 +516,10 @@ impl ThreadState {
                 }
                 .unwrap_or_else(|error| failure::engine(&self.context, &error))
             };
-            if self
-                .handle_execution(result, code_write_retry, trap_flag_single_step)
-                .is_break()
+            if let ControlFlow::Break(target) =
+                self.handle_execution(result, code_write_retry, trap_flag_single_step)
             {
+                self.pending_dispatch_target = Some(target);
                 return Err(());
             }
         }
@@ -515,6 +527,9 @@ impl ThreadState {
 
     fn run_until_native(&mut self) -> DispatchTarget {
         loop {
+            if let Some(target) = self.pending_dispatch_target.take() {
+                return target;
+            }
             match classify_code_target(self.context.rip) {
                 CodeTarget::Arm64Ec(address) => {
                     self.context.backend.native_return_cookie = 0;
@@ -541,7 +556,13 @@ impl ThreadState {
                 && (self.context.rflags_system & TF) == 0
                 && crate::aot_loader::try_execute_aot(self)
             {
+                if let Some(target) = self.pending_dispatch_target.take() {
+                    return target;
+                }
                 continue;
+            }
+            if let Some(target) = self.pending_dispatch_target.take() {
+                return target;
             }
             let runner = Self::ensure_runner(&mut self.runner);
             let code_write_retry = runner.code_write_retry_pending();

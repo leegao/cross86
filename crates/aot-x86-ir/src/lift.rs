@@ -1917,6 +1917,58 @@ pub fn lift_function_with_rodata(
                     builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
                     builder.cur_gpr.insert(Gpr::Rcx, zero);
                 }
+                Mnemonic::Stosq if inst.has_rep_prefix() => {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::RepStos {
+                            elem_w: Width::W64,
+                            dst,
+                            val: rax,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let sh3 = builder.emit_const(Width::W64, 3, rip);
+                    let (bytes_cnt, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Shl,
+                            width: Width::W64,
+                            lhs: cnt,
+                            rhs: Some(sh3),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: bytes_cnt,
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let zero = builder.emit_const(Width::W64, 0, rip);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, zero);
+                }
                 Mnemonic::Movsb if inst.has_rep_prefix() => {
                     if !df_known_zero {
                         return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
@@ -2468,6 +2520,82 @@ pub fn lift_function_with_rodata(
                     let (res, _) =
                         builder.emit(Some(w), false, X86Op::CvtTsd2Si { width: w, src }, rip);
                     builder.write_operand(&inst, 0, w, res.expect("cvttsd2si"))?;
+                }
+                Mnemonic::Cvtss2sd => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let dst_vec = builder.read_xmm(dst_x);
+                    let src = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F32)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::CvtSs2Sd { dst_vec, src },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("cvtss2sd"));
+                }
+                Mnemonic::Cvtsd2ss => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let dst_vec = builder.read_xmm(dst_x);
+                    let src = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F64)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::CvtSd2Ss { dst_vec, src },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("cvtsd2ss"));
+                }
+                Mnemonic::Cvtsi2ss | Mnemonic::Cvtsi2sd => {
+                    let fp_w = if m == Mnemonic::Cvtsi2ss { FpWidth::F32 } else { FpWidth::F64 };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let int_w = builder.operand_width(&inst, 1)?;
+                    let dst_vec = builder.read_xmm(dst_x);
+                    let src = builder.read_operand(&inst, 1, int_w)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::CvtSi2Fp { fp_w, int_w, dst_vec, src },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("cvtsi2fp"));
+                }
+                Mnemonic::Sqrtss | Mnemonic::Sqrtsd => {
+                    let fp_w = if m == Mnemonic::Sqrtss { FpWidth::F32 } else { FpWidth::F64 };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let dst_vec = builder.read_xmm(dst_x);
+                    let src_vec = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::ScalarFp {
+                            op: FpBinOp::Sqrt,
+                            fp_w,
+                            dst_vec,
+                            src_vec,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("sqrtss/sd"));
                 }
                 // --- Phase 5.3: First-Class Static-Depth SSA `double` x87 FPU Modeling ---
                 Mnemonic::Fld => {

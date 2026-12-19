@@ -18,7 +18,7 @@ mod string_helpers;
 
 pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
-use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
+use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -171,6 +171,7 @@ fn fp_binop_llvm(op: FpBinOp) -> &'static str {
         FpBinOp::Sub => "fsub",
         FpBinOp::Mul => "fmul",
         FpBinOp::Div => "fdiv",
+        FpBinOp::Sqrt => "sqrt",
     }
 }
 
@@ -2050,12 +2051,21 @@ fn emit_ir_impl(
                         let s0 = em.next_tmp();
                         let r0 = em.next_tmp();
                         let rv = em.next_tmp();
-                        let fop = fp_binop_llvm(*op);
                         let _ = writeln!(em.ir, "  {dv} = bitcast <2 x i64> {} to {vty}", val_name(*dst_vec));
                         let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to {vty}", val_name(*src_vec));
-                        let _ = writeln!(em.ir, "  {d0} = extractelement {vty} {dv}, i32 0");
                         let _ = writeln!(em.ir, "  {s0} = extractelement {vty} {sv}, i32 0");
-                        let _ = writeln!(em.ir, "  {r0} = {fop} {sty} {d0}, {s0}");
+                        if matches!(op, FpBinOp::Sqrt) {
+                            let intr = match fp_w {
+                                FpWidth::F32 => "@llvm.sqrt.f32",
+                                FpWidth::F64 => "@llvm.sqrt.f64",
+                            };
+                            em.needed_intrinsics.insert(format!("declare {sty} {intr}({sty})"));
+                            let _ = writeln!(em.ir, "  {r0} = call {sty} {intr}({sty} {s0})");
+                        } else {
+                            let fop = fp_binop_llvm(*op);
+                            let _ = writeln!(em.ir, "  {d0} = extractelement {vty} {dv}, i32 0");
+                            let _ = writeln!(em.ir, "  {r0} = {fop} {sty} {d0}, {s0}");
+                        }
                         let _ = writeln!(em.ir, "  {rv} = insertelement {vty} {dv}, {sty} {r0}, i32 0");
                         let _ = writeln!(em.ir, "  {} = bitcast {vty} {rv} to <2 x i64>", val_name(dst));
                     }
@@ -2249,6 +2259,7 @@ fn emit_ir_impl(
                             FpBinOp::Sub => "fsub",
                             FpBinOp::Mul => "fmul",
                             FpBinOp::Div => "fdiv",
+                            FpBinOp::Sqrt => unreachable!("X87BinF64 does not use Sqrt"),
                         };
                         let _ = writeln!(em.ir, "  {d_out} = {mop} double {dl}, {dr}");
                         let _ = writeln!(em.ir, "  {} = bitcast double {d_out} to i64", val_name(dst));
@@ -2348,11 +2359,67 @@ fn emit_ir_impl(
                         );
                     }
                 }
+                X86Op::CvtSs2Sd { dst_vec, src } => {
+                    if let Some(dst) = inst.dst {
+                        let dv = em.next_tmp();
+                        let sv = em.next_tmp();
+                        let s0 = em.next_tmp();
+                        let d0 = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {dv} = bitcast <2 x i64> {} to <2 x double>", val_name(*dst_vec));
+                        let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to <4 x float>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {s0} = extractelement <4 x float> {sv}, i32 0");
+                        let _ = writeln!(em.ir, "  {d0} = fpext float {s0} to double");
+                        let _ = writeln!(em.ir, "  {rv} = insertelement <2 x double> {dv}, double {d0}, i32 0");
+                        let _ = writeln!(em.ir, "  {} = bitcast <2 x double> {rv} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CvtSd2Ss { dst_vec, src } => {
+                    if let Some(dst) = inst.dst {
+                        let dv = em.next_tmp();
+                        let sv = em.next_tmp();
+                        let s0 = em.next_tmp();
+                        let f0 = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {dv} = bitcast <2 x i64> {} to <4 x float>", val_name(*dst_vec));
+                        let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to <2 x double>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {s0} = extractelement <2 x double> {sv}, i32 0");
+                        let _ = writeln!(em.ir, "  {f0} = fptrunc double {s0} to float");
+                        let _ = writeln!(em.ir, "  {rv} = insertelement <4 x float> {dv}, float {f0}, i32 0");
+                        let _ = writeln!(em.ir, "  {} = bitcast <4 x float> {rv} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CvtSi2Fp { fp_w, int_w, dst_vec, src } => {
+                    if let Some(dst) = inst.dst {
+                        let (vty, sty) = match fp_w {
+                            FpWidth::F32 => ("<4 x float>", "float"),
+                            FpWidth::F64 => ("<2 x double>", "double"),
+                        };
+                        let ity = llvm_int_ty(*int_w);
+                        let dv = em.next_tmp();
+                        let f0 = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {dv} = bitcast <2 x i64> {} to {vty}", val_name(*dst_vec));
+                        let _ = writeln!(em.ir, "  {f0} = sitofp {ity} {} to {sty}", val_name(*src));
+                        let _ = writeln!(em.ir, "  {rv} = insertelement {vty} {dv}, {sty} {f0}, i32 0");
+                        let _ = writeln!(em.ir, "  {} = bitcast {vty} {rv} to <2 x i64>", val_name(dst));
+                    }
+                }
                 X86Op::RepStos { elem_w: Width::W8, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_STOSB_HELPER_IR.to_string());
                     let _ = writeln!(
                         em.ir,
                         "  call fastcc void @__c86_v2_rep_stosb(i64 {}, i8 {}, i64 {})",
+                        val_name(*dst),
+                        val_name(*val),
+                        val_name(*count)
+                    );
+                }
+                X86Op::RepStos { elem_w: Width::W64, dst, val, count, df_zero: true } => {
+                    em.needed_intrinsics.insert(REP_STOSQ_HELPER_IR.to_string());
+                    let _ = writeln!(
+                        em.ir,
+                        "  call fastcc void @__c86_v2_rep_stosq(i64 {}, i64 {}, i64 {})",
                         val_name(*dst),
                         val_name(*val),
                         val_name(*count)
@@ -2410,7 +2477,68 @@ fn emit_ir_impl(
                         }
                         let rty = callee.ret_ty();
                         let res_var = em.next_tmp();
-                        if rty == "void" {
+                        if let Some(eh) = &opts.eh_spec {
+                            if let Some(site) = eh.find_site(inst.guest_rip) {
+                                local_split_idx += 1;
+                                let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                                let eh_tag = format!("{}_{local_split_idx}", b.id.0);
+                                let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
+                                if rty == "void" {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  invoke fastcc void @\"#{}_v2\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        callee.sym,
+                                        cargs.join(", ")
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {res_var} = invoke fastcc {rty} @\"#{}_v2\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        callee.sym,
+                                        cargs.join(", ")
+                                    );
+                                }
+                                let _ = writeln!(em.ir, "{cont_lbl}:");
+                                let mut lp = String::new();
+                                let _ = writeln!(lp, "{lpad_lbl}:");
+                                if eh.personality.uses_win_funclet() {
+                                    let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
+                                } else {
+                                    let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
+                                    let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
+                                    if site.landing_pad_va != 0 && has_state_ptr {
+                                        em.needs_deopt_decl = true;
+                                        let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
+                                        let _ = writeln!(lp, "  %eh_sel_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 1");
+                                        let _ = writeln!(lp, "  %eh_exc64_{eh_tag} = ptrtoint ptr %eh_exc_{eh_tag} to i64");
+                                        let _ = writeln!(lp, "  %eh_sel64_{eh_tag} = zext i32 %eh_sel_{eh_tag} to i64");
+                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
+                                        let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
+                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                        let _ = writeln!(lp, "  unreachable");
+                                    } else {
+                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
+                                    }
+                                }
+                                cold_deopt_blocks.push(lp);
+                            } else if rty == "void" {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  call fastcc void @\"#{}_v2\"({})",
+                                    callee.sym,
+                                    cargs.join(", ")
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc {rty} @\"#{}_v2\"({})",
+                                    callee.sym,
+                                    cargs.join(", ")
+                                );
+                            }
+                        } else if rty == "void" {
                             let _ = writeln!(
                                 em.ir,
                                 "  call fastcc void @\"#{}_v2\"({})",
@@ -2472,6 +2600,7 @@ fn emit_ir_impl(
                             if let Some(site) = eh.find_site(inst.guest_rip) {
                                 local_split_idx += 1;
                                 let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                                let eh_tag = format!("{}_{local_split_idx}", b.id.0);
                                 let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
                                 let _ = writeln!(
                                     em.ir,
@@ -2481,24 +2610,24 @@ fn emit_ir_impl(
                                 let mut lp = String::new();
                                 let _ = writeln!(lp, "{lpad_lbl}:");
                                 if eh.personality.uses_win_funclet() {
-                                    let _ = writeln!(lp, "  %eh_pad_{local_split_idx} = cleanuppad within none []");
-                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{local_split_idx} unwind to caller");
+                                    let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
                                 } else {
                                     let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
-                                    let _ = writeln!(lp, "  %eh_v_{local_split_idx} = landingpad {{ ptr, i32 }} {clause}");
+                                    let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
                                     if site.landing_pad_va != 0 {
                                         em.needs_deopt_decl = true;
-                                        let _ = writeln!(lp, "  %eh_exc_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 0");
-                                        let _ = writeln!(lp, "  %eh_sel_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 1");
-                                        let _ = writeln!(lp, "  %eh_exc64_{local_split_idx} = ptrtoint ptr %eh_exc_{local_split_idx} to i64");
-                                        let _ = writeln!(lp, "  %eh_sel64_{local_split_idx} = zext i32 %eh_sel_{local_split_idx} to i64");
-                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{local_split_idx}, ptr %state, align 8");
-                                        let _ = writeln!(lp, "  %eh_prdx_{local_split_idx} = getelementptr inbounds i64, ptr %state, i64 2");
-                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{local_split_idx}, ptr %eh_prdx_{local_split_idx}, align 8");
+                                        let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
+                                        let _ = writeln!(lp, "  %eh_sel_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 1");
+                                        let _ = writeln!(lp, "  %eh_exc64_{eh_tag} = ptrtoint ptr %eh_exc_{eh_tag} to i64");
+                                        let _ = writeln!(lp, "  %eh_sel64_{eh_tag} = zext i32 %eh_sel_{eh_tag} to i64");
+                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
+                                        let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
+                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
                                         let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
                                         let _ = writeln!(lp, "  unreachable");
                                     } else {
-                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{local_split_idx}");
+                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
                                     }
                                 }
                                 cold_deopt_blocks.push(lp);
@@ -2555,6 +2684,7 @@ fn emit_ir_impl(
                             if let Some(site) = eh.find_site(inst.guest_rip) {
                                 local_split_idx += 1;
                                 let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                                let eh_tag = format!("{}_{local_split_idx}", b.id.0);
                                 let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
                                 let _ = writeln!(
                                     em.ir,
@@ -2564,24 +2694,24 @@ fn emit_ir_impl(
                                 let mut lp = String::new();
                                 let _ = writeln!(lp, "{lpad_lbl}:");
                                 if eh.personality.uses_win_funclet() {
-                                    let _ = writeln!(lp, "  %eh_pad_{local_split_idx} = cleanuppad within none []");
-                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{local_split_idx} unwind to caller");
+                                    let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
                                 } else {
                                     let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
-                                    let _ = writeln!(lp, "  %eh_v_{local_split_idx} = landingpad {{ ptr, i32 }} {clause}");
+                                    let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
                                     if site.landing_pad_va != 0 {
                                         em.needs_deopt_decl = true;
-                                        let _ = writeln!(lp, "  %eh_exc_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 0");
-                                        let _ = writeln!(lp, "  %eh_sel_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 1");
-                                        let _ = writeln!(lp, "  %eh_exc64_{local_split_idx} = ptrtoint ptr %eh_exc_{local_split_idx} to i64");
-                                        let _ = writeln!(lp, "  %eh_sel64_{local_split_idx} = zext i32 %eh_sel_{local_split_idx} to i64");
-                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{local_split_idx}, ptr %state, align 8");
-                                        let _ = writeln!(lp, "  %eh_prdx_{local_split_idx} = getelementptr inbounds i64, ptr %state, i64 2");
-                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{local_split_idx}, ptr %eh_prdx_{local_split_idx}, align 8");
+                                        let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
+                                        let _ = writeln!(lp, "  %eh_sel_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 1");
+                                        let _ = writeln!(lp, "  %eh_exc64_{eh_tag} = ptrtoint ptr %eh_exc_{eh_tag} to i64");
+                                        let _ = writeln!(lp, "  %eh_sel64_{eh_tag} = zext i32 %eh_sel_{eh_tag} to i64");
+                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
+                                        let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
+                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
                                         let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
                                         let _ = writeln!(lp, "  unreachable");
                                     } else {
-                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{local_split_idx}");
+                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
                                     }
                                 }
                                 cold_deopt_blocks.push(lp);

@@ -280,3 +280,20 @@ ovf_ret:
   %o2 = insertvalue { i64, i64, i1 } %o1, i1 true, 2
   ret { i64, i64, i1 } %o2
 }"##;
+
+pub(crate) const REP_STOSQ_HELPER_IR: &str = r#"define internal fastcc void @__c86_v2_rep_stosq(i64 %dst, i64 %val, i64 %cnt) nounwind uwtable "no-builtins" {
+entry:
+  %z = icmp eq i64 %cnt, 0
+  br i1 %z, label %done, label %qloop
+qloop:
+  %qp = phi i64 [ %dst, %entry ], [ %qp_next, %qloop ]
+  %qrem = phi i64 [ %cnt, %entry ], [ %qrem_next, %qloop ]
+  %qptr = inttoptr i64 %qp to ptr
+  store i64 %val, ptr %qptr, align 1
+  %qp_next = add i64 %qp, 8
+  %qrem_next = sub nuw i64 %qrem, 1
+  %qcont = icmp ne i64 %qrem_next, 0
+  br i1 %qcont, label %qloop, label %done
+done:
+  ret void
+}"#;

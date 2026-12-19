@@ -526,11 +526,17 @@ fn main() {
                             )
                         })
                     });
-                    if has_call {
+                    let has_deopt_term = v2_fn.blocks.iter().any(|b| {
+                        matches!(b.term, aot_x86_ir::Terminator::Deopt { .. })
+                    });
+                    if has_call || has_deopt_term {
                         skipped_lift += 1;
-                        *v2_skip_reasons
-                            .entry("v2_harness:CallUnsupportedInSingleFnHarness".to_string())
-                            .or_insert(0) += 1;
+                        let key = if has_call {
+                            "v2_harness:CallUnsupportedInSingleFnHarness"
+                        } else {
+                            "v2_harness:IndirectJumpDeoptUnsupportedInSingleFnHarness"
+                        };
+                        *v2_skip_reasons.entry(key.to_string()).or_insert(0) += 1;
                         continue;
                     }
                     aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);

@@ -199,6 +199,7 @@ pub enum FpBinOp {
     Sub,
     Mul,
     Div,
+    Sqrt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -524,6 +525,23 @@ pub enum X86Op {
         width: Width,
         src: ValueId,
     },
+    /// SSE2 `CVTSS2SD`: widen low f32 lane of `src` to f64, merging into lane 0 of `dst_vec`.
+    CvtSs2Sd {
+        dst_vec: ValueId,
+        src: ValueId,
+    },
+    /// SSE2 `CVTSD2SS`: narrow low f64 lane of `src` to f32, merging into lane 0 of `dst_vec`.
+    CvtSd2Ss {
+        dst_vec: ValueId,
+        src: ValueId,
+    },
+    /// SSE/SSE2 `CVTSI2SS`/`CVTSI2SD`: convert signed i32/i64 `src` to f32/f64, merging into lane 0 of `dst_vec`.
+    CvtSi2Fp {
+        fp_w: FpWidth,
+        int_w: Width,
+        dst_vec: ValueId,
+        src: ValueId,
+    },
     /// Stage C: `REP STOSB/W/D/Q` memory fill (`dst` = RDI, `val` = AL/AX/EAX/RAX, `count` = RCX).
     RepStos {
         elem_w: Width,
@@ -691,6 +709,12 @@ impl X86Inst {
             X86Op::X87BinF64 { lhs, rhs, .. } | X86Op::X87CmpF64 { lhs, rhs } => {
                 out.push(*lhs);
                 out.push(*rhs);
+            }
+            X86Op::CvtSs2Sd { dst_vec, src }
+            | X86Op::CvtSd2Ss { dst_vec, src }
+            | X86Op::CvtSi2Fp { dst_vec, src, .. } => {
+                out.push(*dst_vec);
+                out.push(*src);
             }
             X86Op::LoadScalarFp { addr, .. } => {
                 out.extend(addr.used_values());
