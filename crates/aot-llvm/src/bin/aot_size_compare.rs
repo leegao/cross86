@@ -561,6 +561,8 @@ struct CliOpts {
     bloat_breakdown: bool,
     relax_tso: bool,
     v2_rai_bare_ret: bool,
+    backend_v2: bool,
+    tso_layer: u8,
     target_features: &'static str,
     opt_level: i32,
     max_funcs: Option<usize>,
@@ -691,6 +693,105 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
         })
         .collect();
 
+    // Optional `--backend=v2`: lift functions through `aot-x86-ir` + `aot-llvm-v2`
+    let mut v2_lifted_ir: BTreeMap<u64, String> = BTreeMap::new();
+    let mut v2_intrinsics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if cli.backend_v2 {
+        let imm_ranges = pe.immutable_va_ranges();
+        let all_pe_vas: std::collections::BTreeSet<u64> =
+            all_funcs.iter().map(|f| pe.image_base + f.root_rva as u64).collect();
+        let v2_lift_cfg = aot_x86_ir::lift::LiftConfig {
+            rdata_ranges: imm_ranges.clone(),
+            known_callees: all_pe_vas,
+        };
+        let v2_rodata_slices: Vec<aot_x86_ir::jump_table::RodataSlice<'_>> = imm_ranges
+            .iter()
+            .filter_map(|&(va_lo, va_hi)| {
+                let rva = va_lo.checked_sub(pe.image_base)? as u32;
+                let len = va_hi.saturating_sub(va_lo) as usize;
+                let bytes = pe.read_bytes_rva(rva, len)?;
+                Some(aot_x86_ir::jump_table::RodataSlice { va: va_lo, bytes })
+            })
+            .collect();
+        let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
+            has_volatile_metadata: pe.has_volatile_metadata || cli.relax_tso,
+            volatile_meta: if pe.has_volatile_metadata && !pe.volatile_info_ranges.is_empty() {
+                Some(aot_x86_ir::passes::tso_relax::VolatileMetaTable {
+                    image_base: pe.image_base,
+                    access_rvas: pe.volatile_access_rvas.clone(),
+                    info_ranges: pe.volatile_info_ranges.clone(),
+                })
+            } else {
+                None
+            },
+            hardware_tso: false,
+            max_layer: cli.tso_layer,
+        };
+        let v2_emit_opts = aot_llvm_v2::EmitOptions {
+            triple: "arm64ec-pc-windows-msvc".to_string(),
+            cpu: "generic".to_string(),
+            features: cli.target_features.to_string(),
+            opt_level: cli.opt_level.clamp(0, 3) as u8,
+            flush_state_on_deopt: false,
+        };
+        let mut v2_fns: Vec<(u32, u64, String, aot_x86_ir::X86Function)> = Vec::new();
+        for &f in &funcs {
+            if f.spans.len() > 1 {
+                continue;
+            }
+            let root_rva = f.root_rva;
+            let primary_span = f
+                .spans
+                .iter()
+                .find(|&&(b, _)| b == root_rva)
+                .copied()
+                .unwrap_or(f.spans[0]);
+            let guest_size = primary_span.1.saturating_sub(primary_span.0);
+            let Some(bytes) = pe.read_bytes_rva(primary_span.0, guest_size as usize) else {
+                continue;
+            };
+            let guest_va = pe.image_base + root_rva as u64;
+            let sym = format!("c86_aot_fn_{root_rva:08x}");
+            if let Ok(mut x86_fn) = aot_x86_ir::lift::lift_function_with_rodata(
+                &sym,
+                guest_va,
+                bytes,
+                &v2_lift_cfg,
+                &v2_rodata_slices,
+            ) {
+                aot_x86_ir::passes::run_default_pipeline(&mut x86_fn, &v2_tso_cfg);
+                if aot_x86_ir::verify::verify_function(&x86_fn).is_ok() {
+                    v2_fns.push((root_rva, guest_va, sym, x86_fn));
+                }
+            }
+        }
+        let fn_refs: Vec<(u64, &str, &aot_x86_ir::X86Function)> = v2_fns
+            .iter()
+            .map(|(_, va, sym, f)| (*va, sym.as_str(), f))
+            .collect();
+        let v2_fast_map = aot_llvm_v2::build_v2_fast_callees(&fn_refs);
+        for (_root_rva, guest_va, sym, x86_fn) in &v2_fns {
+            if let Ok((ir_text, intrs, _needs_deopt)) =
+                aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                    x86_fn,
+                    sym,
+                    &v2_emit_opts,
+                    true,
+                    &v2_fast_map,
+                )
+            {
+                v2_intrinsics.extend(intrs);
+                v2_lifted_ir.insert(*guest_va, ir_text);
+            }
+        }
+        eprintln!(
+            "aot-llvm-v2 (--tso-layer={}): lifted {}/{} functions natively",
+            cli.tso_layer,
+            v2_lifted_ir.len(),
+            funcs.len()
+        );
+    }
+
     let mut llvm_ir = String::new();
     writeln!(llvm_ir, "target triple = \"arm64ec-pc-windows-msvc\"\n").unwrap();
     let mut matched: Vec<(u32, String, u32, usize, usize, bool)> = Vec::new(); // (rva, mangled, guest_bytes, x86_insns, jit_insns, no_dce)
@@ -730,24 +831,37 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
                 "invariant violation: lifted function {guest_va:#x} ({sym}) missing from lifted_metas"
             )
         })?;
-        let Ok(fn_ir) = translate_superblock_with_meta(
-            &sym,
-            sb,
-            TranslateOptions {
-                has_volatile_metadata: vol_meta,
-                linkage: EmitLinkage::ExternalArm64ec,
-                omit_declarations: true,
-                noinline_thunk_call: cli.separate_thunks,
-                cold_thunks: false,
-                v2_rai_bare_ret: cli.v2_rai_bare_ret,
-                ..Default::default()
-            },
-            self_fast,
-            fast_callees_opt,
-            fn_meta,
-        ) else {
-            llvm_fail += 1;
-            continue;
+        let fn_ir = if cli.backend_v2 {
+            match v2_lifted_ir.get(&guest_va) {
+                Some(ir) => ir.clone(),
+                None => {
+                    llvm_fail += 1;
+                    continue;
+                }
+            }
+        } else {
+            match translate_superblock_with_meta(
+                &sym,
+                sb,
+                TranslateOptions {
+                    has_volatile_metadata: vol_meta,
+                    linkage: EmitLinkage::ExternalArm64ec,
+                    omit_declarations: true,
+                    noinline_thunk_call: cli.separate_thunks,
+                    cold_thunks: false,
+                    v2_rai_bare_ret: cli.v2_rai_bare_ret,
+                    ..Default::default()
+                },
+                self_fast,
+                fast_callees_opt,
+                fn_meta,
+            ) {
+                Ok(ir) => ir,
+                Err(_) => {
+                    llvm_fail += 1;
+                    continue;
+                }
+            }
         };
 
         let mut sb_jit = sb.clone();
@@ -787,7 +901,30 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
         return Ok(None);
     }
 
-    emit_llvm_declarations(&mut llvm_ir);
+    let initial_ir_bytes = llvm_ir.len();
+    let initial_ir_lines = llvm_ir.lines().count();
+    println!(
+        "  INITIAL_LLVM_IR [{}]: {} bytes ({} lines, {:.1} B/fn across {} funcs)",
+        if cli.backend_v2 { "v2" } else { "v1" },
+        initial_ir_bytes,
+        initial_ir_lines,
+        initial_ir_bytes as f64 / matched.len().max(1) as f64,
+        matched.len()
+    );
+    if cli.backend_v2 {
+        for intr in &v2_intrinsics {
+            writeln!(llvm_ir, "{intr}").unwrap();
+        }
+        if llvm_ir.contains("@__c86_deopt_exit") && !v2_intrinsics.iter().any(|d| d.contains("@__c86_deopt_exit")) {
+            writeln!(llvm_ir, "declare void @__c86_deopt_exit(i64)").unwrap();
+        }
+        if llvm_ir.contains("@__c86_ext_call") && !v2_intrinsics.iter().any(|d| d.contains("@__c86_ext_call")) {
+            writeln!(llvm_ir, "declare void @__c86_ext_call(i64, ptr)").unwrap();
+        }
+        writeln!(llvm_ir, "!99 = !{{}}").unwrap();
+    } else {
+        emit_llvm_declarations(&mut llvm_ir);
+    }
     aot_llvm_sys::init_aarch64();
     let obj_out = aot_llvm_sys::compile_ir_ex(
         &llvm_ir,
@@ -1047,6 +1184,8 @@ fn main() {
         bloat_breakdown: false,
         relax_tso: false,
         v2_rai_bare_ret: false,
+        backend_v2: false,
+        tso_layer: 4,
         target_features: "",
         opt_level: 2,
         max_funcs: None,
@@ -1073,6 +1212,11 @@ fn main() {
                 "--bloat-breakdown" => cli.bloat_breakdown = true,
                 "--relax-tso" => cli.relax_tso = true,
                 "--v2-rai-bare-ret" => cli.v2_rai_bare_ret = true,
+                "--backend=v2" => cli.backend_v2 = true,
+                "--backend=v1" => cli.backend_v2 = false,
+                s if s.starts_with("--tso-layer=") => {
+                    cli.tso_layer = s["--tso-layer=".len()..].parse::<u8>().unwrap_or(4).clamp(1, 5);
+                }
                 "--rcpc" => cli.target_features = "+rcpc",
                 "--rcpc2" => cli.target_features = "+rcpc-immo",
                 "--opt" => {

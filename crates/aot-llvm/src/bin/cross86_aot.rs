@@ -324,7 +324,8 @@ fn run() -> Result<(), String> {
     };
 
     let target_triple = "arm64ec-pc-windows-msvc";
-    let target_features = if enable_rcpc2 { "+rcpc-immo" } else { "" };
+    let effective_rcpc2 = enable_rcpc2 || (tso_max_layer >= 5 && aot_llvm_v2::host_supports_rcpc2());
+    let target_features = if effective_rcpc2 { "+rcpc-immo" } else { "" };
 
     let out_dll_path = PathBuf::from(out_dll);
     if let Some(parent) = out_dll_path.parent() {
@@ -383,6 +384,74 @@ fn run() -> Result<(), String> {
     let mut lifted_metas: BTreeMap<u64, SuperBlockMetadata> = BTreeMap::new();
     let mut v2_lifted_ir: BTreeMap<u64, String> = BTreeMap::new();
     let mut v2_intrinsics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Unknown #105: Automatically exclude `returns_twice` (`setjmp*`) callers from AOT so
+    // `longjmp` never unwinds past an active AOT host frame or resumes at an interior RIP
+    // with orphaned host state.
+    {
+        let rt_iat_rvas = pe.import_iat_rvas_matching(|sym| {
+            let low = sym.to_ascii_lowercase();
+            low == "setjmp" || low == "_setjmp" || low == "_setjmpex"
+                || low == "__intrinsic_setjmp" || low == "__intrinsic_setjmpex"
+        });
+        if !rt_iat_rvas.is_empty() {
+            let mut rt_thunk_rvas: BTreeSet<u32> = BTreeSet::new();
+            // Pass 1: find 1-instruction `ff 25 <disp32>` thunks pointing to setjmp* IAT slots.
+            for f in &funcs {
+                let rva = f.root_rva;
+                if let Some(b6) = pe.read_bytes_rva(rva, 6) {
+                    if b6[0] == 0xff && b6[1] == 0x25 {
+                        let disp = i32::from_le_bytes([b6[2], b6[3], b6[4], b6[5]]) as i64;
+                        let target_rva = (rva as i64 + 6 + disp) as u32;
+                        if rt_iat_rvas.contains(&target_rva) {
+                            rt_thunk_rvas.insert(rva);
+                        }
+                    }
+                }
+            }
+            // Pass 2: scan functions for `e8 <rel32>` calling a setjmp* thunk or `ff 15 <disp32>` calling IAT directly.
+            let mut auto_excluded = 0usize;
+            for f in &funcs {
+                let rva = f.root_rva;
+                if rt_thunk_rvas.contains(&rva) {
+                    continue;
+                }
+                let mut calls_setjmp = false;
+                for &(sp_start, sp_end) in &f.spans {
+                    let len = sp_end.saturating_sub(sp_start) as usize;
+                    let Some(bytes) = pe.read_bytes_rva(sp_start, len) else { continue };
+                    for off in 0..bytes.len().saturating_sub(5) {
+                        if bytes[off] == 0xe8 && off + 5 <= bytes.len() {
+                            let rel = i32::from_le_bytes([bytes[off+1], bytes[off+2], bytes[off+3], bytes[off+4]]) as i64;
+                            let target_rva = (sp_start as i64 + off as i64 + 5 + rel) as u32;
+                            if rt_thunk_rvas.contains(&target_rva) {
+                                calls_setjmp = true;
+                                break;
+                            }
+                        } else if bytes[off] == 0xff && bytes[off + 1] == 0x15 && off + 6 <= bytes.len() {
+                            let disp = i32::from_le_bytes([bytes[off+2], bytes[off+3], bytes[off+4], bytes[off+5]]) as i64;
+                            let target_rva = (sp_start as i64 + off as i64 + 6 + disp) as u32;
+                            if rt_iat_rvas.contains(&target_rva) {
+                                calls_setjmp = true;
+                                break;
+                            }
+                        }
+                    }
+                    if calls_setjmp { break; }
+                }
+                if calls_setjmp {
+                    bisect.exclude_rvas.insert(rva);
+                    auto_excluded += 1;
+                }
+            }
+            if auto_excluded > 0 {
+                eprintln!(
+                    "Auto-excluded {auto_excluded} returns_twice (setjmp*) caller(s) from AOT ({} IAT slots, {} thunks)",
+                    rt_iat_rvas.len(),
+                    rt_thunk_rvas.len()
+                );
+            }
+        }
+    }
     let imm_ranges = pe.immutable_va_ranges();
     if use_v2_ir && !pe.has_writable_code_section {
         let all_pe_vas: BTreeSet<u64> = funcs.iter().map(|f| pe.image_base + f.root_rva as u64).collect();
@@ -684,7 +753,7 @@ fn run() -> Result<(), String> {
         use_v2_ir,
         fn_shape_ids: &fn_shape_ids,
         use_aot_jit,
-        enable_rcpc2,
+        enable_rcpc2: effective_rcpc2,
         arm64ec_clang: &arm64ec_clang,
         out_dll_path: &out_dll_path,
     };
@@ -828,7 +897,7 @@ fn run() -> Result<(), String> {
             &pe,
             &entries,
             true,
-            enable_rcpc2,
+            effective_rcpc2,
             v2_c86meta,
             v2_deopt,
             v2_deopt || use_v2_ir,
@@ -1078,17 +1147,42 @@ fn emit_meta_sections(
         writeln!(ir, "] }}, section \".c86meta\", align 8\n").unwrap();
     }
 
-    let deps_str = format!(
-        "C86D\0v1\0img_size={:#x}\0vol_meta={}\0funcs={}\0",
-        pe.image_size,
-        pe.has_volatile_metadata as u8,
-        entries.len()
-    );
-    let deps_bytes: Vec<String> = deps_str.bytes().map(|b| format!("i8 {b}")).collect();
+    // Phase 5.4: Emit `.c86deps` v2 binary per-4KB-page dependency table:
+    //   Header:  magic="C86D" (4B), version=2 (u32), num_pages (u32), num_entries (u32)
+    //   Pages:   sorted [(guest_page_idx: u32, start_off: u32, count: u32); num_pages]
+    //   Indices: [meta_entry_idx: u32; num_entries]
+    let mut page_map: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let start_pg = e.guest_rva >> 12;
+        let end_pg = e.guest_rva.saturating_add(e.guest_size.saturating_sub(1)) >> 12;
+        for pg in start_pg..=end_pg {
+            page_map.entry(pg).or_default().push(idx as u32);
+        }
+    }
+    let mut raw_deps: Vec<u8> = Vec::new();
+    let num_pages = page_map.len() as u32;
+    let num_indices: u32 = page_map.values().map(|v| v.len() as u32).sum();
+    raw_deps.extend_from_slice(b"C86D");
+    raw_deps.extend_from_slice(&2u32.to_le_bytes());
+    raw_deps.extend_from_slice(&num_pages.to_le_bytes());
+    raw_deps.extend_from_slice(&num_indices.to_le_bytes());
+    let mut cur_off = 0u32;
+    for (&pg, idxs) in &page_map {
+        raw_deps.extend_from_slice(&pg.to_le_bytes());
+        raw_deps.extend_from_slice(&cur_off.to_le_bytes());
+        raw_deps.extend_from_slice(&(idxs.len() as u32).to_le_bytes());
+        cur_off += idxs.len() as u32;
+    }
+    for idxs in page_map.values() {
+        for &idx in idxs {
+            raw_deps.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    let deps_bytes: Vec<String> = raw_deps.iter().map(|b| format!("i8 {b}")).collect();
     writeln!(
         ir,
         "@c86_deps_table = internal constant [{} x i8] [{}], section \".c86deps\", align 4\n",
-        deps_str.len(),
+        raw_deps.len(),
         deps_bytes.join(", ")
     )
     .unwrap();

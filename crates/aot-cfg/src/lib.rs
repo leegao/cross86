@@ -1,5 +1,6 @@
 pub mod abi_shape;
 pub use abi_shape::*;
+pub mod eh_lsda;
 pub mod pdata_summary;
 pub use pdata_summary::*;
 pub mod pdata_verify;
@@ -77,6 +78,58 @@ pub struct PeImage {
 }
 
 impl PeImage {
+    /// Scan the PE32+ import directory and return IAT slot RVAs whose imported symbol name
+    /// satisfies `pred` (case-insensitive matching is up to `pred`).
+    pub fn import_iat_rvas_matching<F: Fn(&str) -> bool>(&self, pred: F) -> std::collections::BTreeSet<u32> {
+        let mut out = std::collections::BTreeSet::new();
+        if self.raw.len() < 0x100 {
+            return out;
+        }
+        let pe_off = u32::from_le_bytes(self.raw[0x3c..0x40].try_into().unwrap()) as usize;
+        let opt_off = pe_off + 24;
+        if opt_off + 128 > self.raw.len() {
+            return out;
+        }
+        let imp_rva = u32::from_le_bytes(self.raw[opt_off + 112 + 8..opt_off + 112 + 12].try_into().unwrap());
+        if imp_rva == 0 {
+            return out;
+        }
+        let mut desc_rva = imp_rva;
+        for _ in 0..4096 {
+            let Some(desc) = self.read_bytes_rva(desc_rva, 20) else { break };
+            let orig_first_thunk = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+            let name_rva = u32::from_le_bytes(desc[12..16].try_into().unwrap());
+            let first_thunk = u32::from_le_bytes(desc[16..20].try_into().unwrap());
+            if orig_first_thunk == 0 && name_rva == 0 && first_thunk == 0 {
+                break;
+            }
+            let lookup_rva = if orig_first_thunk != 0 { orig_first_thunk } else { first_thunk };
+            if lookup_rva != 0 && first_thunk != 0 {
+                for idx in 0u32..16384 {
+                    let Some(tb) = self.read_bytes_rva(lookup_rva.wrapping_add(idx * 8), 8) else { break };
+                    let entry = u64::from_le_bytes(tb.try_into().unwrap());
+                    if entry == 0 {
+                        break;
+                    }
+                    if (entry & (1u64 << 63)) != 0 {
+                        continue; // import by ordinal
+                    }
+                    let hint_name_rva = (entry & 0x7fff_ffff) as u32;
+                    if let Some(nb) = self.read_bytes_rva(hint_name_rva.wrapping_add(2), 64) {
+                        let len = nb.iter().position(|&b| b == 0).unwrap_or(nb.len());
+                        if let Ok(sym) = std::str::from_utf8(&nb[..len]) {
+                            if pred(sym) {
+                                out.insert(first_thunk.wrapping_add(idx * 8));
+                            }
+                        }
+                    }
+                }
+            }
+            desc_rva = desc_rva.wrapping_add(20);
+        }
+        out
+    }
+
     /// Return `[start_va, end_va)` ranges for all read-only, non-writable PE sections
     /// (e.g., `.rdata`, `.text` constant pools) whose contents cannot be mutated by other threads.
     pub fn immutable_va_ranges(&self) -> Vec<(u64, u64)> {

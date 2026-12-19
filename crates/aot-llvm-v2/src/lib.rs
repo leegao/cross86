@@ -36,6 +36,27 @@ pub enum EmitError {
     LlvmCompileFailed(String),
 }
 
+/// Returns `true` iff the current host CPU supports ARMv8.4-A `FEAT_LRCPC2` (`ldapur`/`stlur`).
+///
+/// Layer 5 TSO (`+rcpc-immo`) must NEVER be enabled on live QEMU/Hangover runs unless this
+/// probe (or an explicit `--rcpc2` override on verified RCPC2 hardware) returns `true`.
+pub fn host_supports_rcpc2() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        if let Ok(cpuinfo) = std::fs::read_to_string("/proc/cpuinfo") {
+            return cpuinfo
+                .lines()
+                .filter(|l| l.starts_with("Features"))
+                .any(|l| l.split_whitespace().any(|tok| tok == "ilrcpc"));
+        }
+        false
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    {
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub triple: String,
@@ -507,9 +528,17 @@ fn emit_ir_impl(
                                     width: *width,
                                     src: *src,
                                 },
-                                _ => FlagOrigin::ResultZero {
+                                BitOpKind::Tzcnt | BitOpKind::Lzcnt => FlagOrigin::BitCount {
                                     width: *width,
+                                    src: *src,
                                     res,
+                                    is_popcnt: false,
+                                },
+                                BitOpKind::Popcnt => FlagOrigin::BitCount {
+                                    width: *width,
+                                    src: *src,
+                                    res,
+                                    is_popcnt: true,
                                 },
                             };
                             em.flag_origins.insert(fdef, origin);
@@ -568,7 +597,8 @@ fn emit_ir_impl(
                             em.flag_origins.insert(fdef, origin);
                         }
                     }
-                    X86Op::FpCmp { fp_w, lhs, rhs } => {
+                    X86Op::X87CmpF64 { lhs, rhs } => { em.flag_origins.insert(fdef, FlagOrigin::X87Cmp { lhs: *lhs, rhs: *rhs }); }
+                        X86Op::FpCmp { fp_w, lhs, rhs } => {
                         em.flag_origins.insert(
                             fdef,
                             FlagOrigin::FpCmp {
@@ -1117,9 +1147,31 @@ fn emit_ir_impl(
                             }
                             AluKind::Inc => {
                                 let _ = writeln!(em.ir, "  {d} = add {ty} {l}, 1");
+                                if let Some(fdef) = inst.flag_def {
+                                    let prev_cf = carry_in
+                                        .and_then(|ft| em.flag_origins.get(&ft).cloned())
+                                        .map(Box::new);
+                                    em.flag_origins.insert(fdef, FlagOrigin::IncDec {
+                                        width: *width,
+                                        is_inc: true,
+                                        res: dst,
+                                        prev_cf,
+                                    });
+                                }
                             }
                             AluKind::Dec => {
                                 let _ = writeln!(em.ir, "  {d} = sub {ty} {l}, 1");
+                                if let Some(fdef) = inst.flag_def {
+                                    let prev_cf = carry_in
+                                        .and_then(|ft| em.flag_origins.get(&ft).cloned())
+                                        .map(Box::new);
+                                    em.flag_origins.insert(fdef, FlagOrigin::IncDec {
+                                        width: *width,
+                                        is_inc: false,
+                                        res: dst,
+                                        prev_cf,
+                                    });
+                                }
                             }
                             AluKind::Adc | AluKind::Sbb => {
                                 let r_id = rhs.unwrap_or(*lhs);
@@ -2084,6 +2136,93 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {} = bitcast {vty} {sv} to <2 x i64>", val_name(dst));
                     }
                 }
+                X86Op::X87UnaryF64 { op, src } => {
+                    if let Some(dst) = inst.dst {
+                        let d_in = em.next_tmp();
+                        let d_out = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {d_in} = bitcast i64 {} to double", val_name(*src));
+                        match op {
+                            aot_x86_ir::X87UnaryOp::Neg => {
+                                let _ = writeln!(em.ir, "  {d_out} = fneg double {d_in}");
+                            }
+                            aot_x86_ir::X87UnaryOp::Abs => {
+                                em.needed_intrinsics.insert("declare double @llvm.fabs.f64(double)".to_string());
+                                let _ = writeln!(em.ir, "  {d_out} = call double @llvm.fabs.f64(double {d_in})");
+                            }
+                            aot_x86_ir::X87UnaryOp::Sqrt => {
+                                em.needed_intrinsics.insert("declare double @llvm.sqrt.f64(double)".to_string());
+                                let _ = writeln!(em.ir, "  {d_out} = call double @llvm.sqrt.f64(double {d_in})");
+                            }
+                            aot_x86_ir::X87UnaryOp::Rint => {
+                                em.needed_intrinsics.insert("declare double @llvm.rint.f64(double)".to_string());
+                                let _ = writeln!(em.ir, "  {d_out} = call double @llvm.rint.f64(double {d_in})");
+                            }
+                        }
+                        let _ = writeln!(em.ir, "  {} = bitcast double {d_out} to i64", val_name(dst));
+                    }
+                }
+                X86Op::X87BinF64 { op, lhs, rhs } => {
+                    if let Some(dst) = inst.dst {
+                        let dl = em.next_tmp();
+                        let dr = em.next_tmp();
+                        let d_out = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {dl} = bitcast i64 {} to double", val_name(*lhs));
+                        let _ = writeln!(em.ir, "  {dr} = bitcast i64 {} to double", val_name(*rhs));
+                        let mop = match op {
+                            FpBinOp::Add => "fadd",
+                            FpBinOp::Sub => "fsub",
+                            FpBinOp::Mul => "fmul",
+                            FpBinOp::Div => "fdiv",
+                        };
+                        let _ = writeln!(em.ir, "  {d_out} = {mop} double {dl}, {dr}");
+                        let _ = writeln!(em.ir, "  {} = bitcast double {d_out} to i64", val_name(dst));
+                    }
+                }
+                X86Op::X87F32ToF64(src) => {
+                    if let Some(dst) = inst.dst {
+                        let f32v = em.next_tmp();
+                        let f64v = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {f32v} = bitcast i32 {} to float", val_name(*src));
+                        let _ = writeln!(em.ir, "  {f64v} = fpext float {f32v} to double");
+                        let _ = writeln!(em.ir, "  {} = bitcast double {f64v} to i64", val_name(dst));
+                    }
+                }
+                X86Op::X87F64ToF32(src) => {
+                    if let Some(dst) = inst.dst {
+                        let f64v = em.next_tmp();
+                        let f32v = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {f64v} = bitcast i64 {} to double", val_name(*src));
+                        let _ = writeln!(em.ir, "  {f32v} = fptrunc double {f64v} to float");
+                        let _ = writeln!(em.ir, "  {} = bitcast float {f32v} to i32", val_name(dst));
+                    }
+                }
+                X86Op::X87SiToF64 { src_w, src } => {
+                    if let Some(dst) = inst.dst {
+                        let f64v = em.next_tmp();
+                        let ty = llvm_int_ty(*src_w);
+                        let _ = writeln!(em.ir, "  {f64v} = sitofp {ty} {} to double", val_name(*src));
+                        let _ = writeln!(em.ir, "  {} = bitcast double {f64v} to i64", val_name(dst));
+                    }
+                }
+                X86Op::X87F64ToSi { dst_w, src, truncate } => {
+                    if let Some(dst) = inst.dst {
+                        let f64v = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {f64v} = bitcast i64 {} to double", val_name(*src));
+                        let fv = if *truncate {
+                            f64v
+                        } else {
+                            em.needed_intrinsics.insert("declare double @llvm.rint.f64(double)".to_string());
+                            let rv = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {rv} = call double @llvm.rint.f64(double {f64v})");
+                            rv
+                        };
+                        let ty = llvm_int_ty(*dst_w);
+                        let _ = writeln!(em.ir, "  {} = fptosi double {fv} to {ty}", val_name(dst));
+                    }
+                }
+                X86Op::X87CmpF64 { .. } => {
+                    // Lazy flag producer (FlagOrigin::X87Cmp): zero instructions until consumed.
+                }
                 X86Op::CvtPs2Pd { src } => {
                     if let Some(dst) = inst.dst {
                         let v4 = em.next_tmp();
@@ -2845,5 +2984,80 @@ mod tests {
             insns,
             insns as f64 / 12.0
         );
+    }
+
+    /// Layer 5 TSO (`+rcpc-immo` / `FEAT_LRCPC2`): verifies that enabling `enable_rcpc2`
+    /// lowers `load atomic ... acquire` / `store atomic ... release` with immediate offsets
+    /// to native ARMv8.4 `ldapur`/`stlur` with 0 forbidden ARM64EC registers.
+    #[test]
+    fn layer5_tso_rcpc2_emits_ldapur_stlur_with_zero_forbidden_regs() {
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+0x10] (heap acquire load with imm offset)
+            0x48, 0x89, 0x42, 0x18, // mov [rdx+0x18], rax (heap release store with imm offset)
+            0xc3, // ret
+        ];
+        let mut func =
+            lift_function("tso_layer5_rcpc2", 0x140008000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+
+        let opts = EmitOptions {
+            features: "+lse,+rcpc,+rcpc-immo".to_string(),
+            ..Default::default()
+        };
+        let (_ir, obj) = compile_function_arm64ec(&func, &opts).expect("compile -O2 +rcpc-immo");
+        let disasm = disassemble_coff(&obj, "tso_layer5_rcpc2");
+        assert_zero_forbidden_ec_regs(&disasm);
+        assert!(
+            disasm.contains("ldapur") && disasm.contains("stlur"),
+            "expected ARMv8.4 RCPC2 ldapur + stlur in disassembly:
+{disasm}"
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        assert!(!host_supports_rcpc2(), "x86_64 host must never report RCPC2");
+    }
+
+    /// Phase 5.3 end-to-end: static-depth SSA `double` x87 FPU modeling compiles
+    /// `fld dword; fsqrt; fadd qword; fchs; fstp qword; ret` directly to native
+    /// ARM64EC `fcvt`/`fsqrt`/`fadd`/`fneg` on `d0..d15` with zero `GuestContext` traffic
+    /// and zero forbidden ARM64EC registers.
+    #[test]
+    fn phase5_3_x87_static_depth_ssa_compiles_clean_to_d0_d15_and_zero_forbidden_regs() {
+        let code: &[u8] = &[
+            0xd9, 0x01,       // fld dword ptr [rcx]
+            0xd9, 0xfa,       // fsqrt
+            0xdc, 0x02,       // fadd qword ptr [rdx]
+            0xd9, 0xe0,       // fchs
+            0x41, 0xdd, 0x18, // fstp qword ptr [r8]
+            0xc3,             // ret
+        ];
+        let mut func =
+            lift_function("x87_ssa_f64", 0x140009000, code, &LiftConfig::default()).expect("lift");
+        let tso_cfg = TsoConfig {
+            has_volatile_metadata: true,
+            volatile_meta: None,
+            hardware_tso: false,
+            max_layer: 4,
+        };
+        passes::run_default_pipeline(&mut func, &tso_cfg);
+
+        let (ir, obj) =
+            compile_function_arm64ec(&func, &EmitOptions::default()).expect("compile -O2");
+        assert!(ir.contains("fpext float"), "expected fpext float -> double:
+{ir}");
+        assert!(ir.contains("@llvm.sqrt.f64"), "expected @llvm.sqrt.f64:
+{ir}");
+        assert!(ir.contains("fadd double"), "expected fadd double:
+{ir}");
+        assert!(ir.contains("fneg double"), "expected fneg double:
+{ir}");
+
+        let disasm = disassemble_coff(&obj, "x87_ssa_f64");
+        assert_zero_forbidden_ec_regs(&disasm);
+        assert!(disasm.contains("fsqrt"), "expected native AArch64 fsqrt:
+{disasm}");
+        assert!(disasm.contains("fadd"), "expected native AArch64 fadd:
+{disasm}");
+        assert!(disasm.contains("fneg"), "expected native AArch64 fneg:
+{disasm}");
     }
 }

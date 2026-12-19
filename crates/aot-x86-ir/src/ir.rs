@@ -202,6 +202,14 @@ pub enum FpBinOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum X87UnaryOp {
+    Neg,
+    Abs,
+    Sqrt,
+    Rint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VecBitOp {
     Xor,
     And,
@@ -591,6 +599,37 @@ pub enum X86Op {
         count: ValueId,
         prev_flags: Option<FlagTokenId>,
     },
+    /// Phase 5.3: Static-depth SSA `double` x87 unary op (operating on IEEE-754 `f64` bit patterns in `W64`).
+    X87UnaryF64 {
+        op: X87UnaryOp,
+        src: ValueId,
+    },
+    /// Phase 5.3: Static-depth SSA `double` x87 binary op (`FADD`/`FSUB`/`FMUL`/`FDIV`).
+    X87BinF64 {
+        op: FpBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// Phase 5.3: `FLD m32fp` (`float` bits in `W32` -> `double` bits in `W64`).
+    X87F32ToF64(ValueId),
+    /// Phase 5.3: `FST`/`FSTP m32fp` (`double` bits in `W64` -> `float` bits in `W32`).
+    X87F64ToF32(ValueId),
+    /// Phase 5.3: `FILD m16/m32/m64` (signed integer -> `double` bits in `W64`).
+    X87SiToF64 {
+        src_w: Width,
+        src: ValueId,
+    },
+    /// Phase 5.3: `FIST`/`FISTP`/`FISTTP` (`double` bits in `W64` -> signed integer).
+    X87F64ToSi {
+        dst_w: Width,
+        src: ValueId,
+        truncate: bool,
+    },
+    /// Phase 5.3: `FCOMI`/`FUCOMI` (`double` bits in `W64` vs `W64`, setting EFLAGS identically to `UCOMISD`).
+    X87CmpF64 {
+        lhs: ValueId,
+        rhs: ValueId,
+    },
     /// Non-terminating cold deopt guard (e.g. `#DE` divide-by-zero check).
     DeoptExit {
         target_rip: ValueId,
@@ -640,8 +679,18 @@ impl X86Inst {
                 out.push(*lhs);
                 out.push(*rhs);
             }
-            X86Op::CvtPs2Pd { src } | X86Op::CvtTsd2Si { src, .. } => {
+            X86Op::CvtPs2Pd { src }
+            | X86Op::CvtTsd2Si { src, .. }
+            | X86Op::X87UnaryF64 { src, .. }
+            | X86Op::X87F32ToF64(src)
+            | X86Op::X87F64ToF32(src)
+            | X86Op::X87SiToF64 { src, .. }
+            | X86Op::X87F64ToSi { src, .. } => {
                 out.push(*src);
+            }
+            X86Op::X87BinF64 { lhs, rhs, .. } | X86Op::X87CmpF64 { lhs, rhs } => {
+                out.push(*lhs);
+                out.push(*rhs);
             }
             X86Op::LoadScalarFp { addr, .. } => {
                 out.extend(addr.used_values());

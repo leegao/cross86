@@ -15,6 +15,7 @@ pub mod jump_table;
 pub mod lift;
 pub mod passes;
 pub mod verify;
+pub mod x87;
 
 pub use ir::*;
 pub use verify::{VerifyError, verify_function};

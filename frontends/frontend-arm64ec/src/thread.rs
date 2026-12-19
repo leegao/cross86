@@ -177,6 +177,8 @@ pub struct ThreadState {
     exceptions: ExceptionStack,
     memory_events: UnsafeCell<ThreadEvents>,
     native_exclusive: NativeExclusiveState,
+    pub(crate) aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
+    pub(crate) aot_deopt_depth: usize,
 }
 
 impl ThreadState {
@@ -200,6 +202,8 @@ impl ThreadState {
             exceptions: ExceptionStack::new(),
             memory_events: UnsafeCell::new(ThreadEvents::new()),
             native_exclusive: NativeExclusiveState::default(),
+            aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor::EMPTY; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
+            aot_deopt_depth: 0,
         }
     }
 

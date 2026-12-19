@@ -239,86 +239,106 @@ unsafe extern "C" {
     fn cross86_aot_call_arm64ec(ec_target: u64, state: *mut MiniGuestState);
 }
 
-/// Phase 3.4 per-thread anchor linking an active AOT invocation to its `MiniGuestState`,
-/// saved host `sp` inside `__cross86_jit_to_aot[_shape]_thunk`, and owning `ThreadState`.
+/// Maximum nested AOT->ext_call->JIT->AOT anchor depth per thread.
+pub(crate) const AOT_DEOPT_ANCHOR_CAP: usize = 64;
+
+/// Phase 3.4 / Unknown #105 lock-free per-thread anchor stored directly in `ThreadState`.
+///
+/// Storing anchors in `ThreadState` (instead of a global intrusive linked list behind a
+/// spinlock) eliminates:
+/// 1. Global lock contention / deadlocks under multi-threaded AOT execution (`T030`).
+/// 2. Self-cycles and dangling stack pointers when Windows SEH (`RtlUnwindEx`) or
+///    `ExitThread` unwinds past `DeoptAnchorGuard` without running `Drop` (`T069`).
+#[derive(Copy, Clone)]
 #[repr(C)]
-struct AotDeoptAnchor {
-    teb: u64,
-    state_ptr: *mut MiniGuestState,
-    thunk_sp: u64,
-    thread_state: *mut crate::thread::ThreadState,
-    prev: *mut AotDeoptAnchor,
+pub(crate) struct AotDeoptAnchor {
+    pub(crate) frame_sp: u64,
+    pub(crate) state_ptr: *mut MiniGuestState,
+    pub(crate) thunk_sp: u64,
+    pub(crate) thread_state: *mut crate::thread::ThreadState,
 }
 
-static DEOPT_ANCHOR_HEAD: AtomicPtr<AotDeoptAnchor> = AtomicPtr::new(core::ptr::null_mut());
-static DEOPT_ANCHOR_LOCK: AtomicBool = AtomicBool::new(false);
-
-fn lock_deopt_anchors() {
-    while DEOPT_ANCHOR_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-}
-
-fn unlock_deopt_anchors() {
-    DEOPT_ANCHOR_LOCK.store(false, Ordering::Release);
+impl AotDeoptAnchor {
+    pub(crate) const EMPTY: Self = Self {
+        frame_sp: 0,
+        state_ptr: core::ptr::null_mut(),
+        thunk_sp: 0,
+        thread_state: core::ptr::null_mut(),
+    };
 }
 
 struct DeoptAnchorGuard {
-    node: *mut AotDeoptAnchor,
+    thread_state: *mut crate::thread::ThreadState,
+    prev_depth: usize,
+    frame_sp: u64,
 }
 
 impl DeoptAnchorGuard {
-    unsafe fn push(node: *mut AotDeoptAnchor) -> Self {
-        lock_deopt_anchors();
-        let head = DEOPT_ANCHOR_HEAD.load(Ordering::Relaxed);
-        unsafe { (*node).prev = head };
-        DEOPT_ANCHOR_HEAD.store(node, Ordering::Release);
-        unlock_deopt_anchors();
-        Self { node }
+    unsafe fn push(
+        thread_state: *mut crate::thread::ThreadState,
+        frame_sp: u64,
+        state_ptr: *mut MiniGuestState,
+    ) -> Option<(Self, *mut u64)> {
+        let ts = unsafe { &mut *thread_state };
+        // ARM64 host stack grows downward: any active anchor with `frame_sp <= current_frame_sp`
+        // belonged to an invocation that was bypassed by SEH / RtlUnwindEx / longjmp without Drop.
+        while ts.aot_deopt_depth > 0
+            && ts.aot_deopt_anchors[ts.aot_deopt_depth - 1].frame_sp <= frame_sp
+        {
+            ts.aot_deopt_depth -= 1;
+        }
+        let idx = ts.aot_deopt_depth;
+        if idx >= AOT_DEOPT_ANCHOR_CAP {
+            return None;
+        }
+        ts.aot_deopt_anchors[idx] = AotDeoptAnchor {
+            frame_sp,
+            state_ptr,
+            thunk_sp: 0,
+            thread_state,
+        };
+        ts.aot_deopt_depth = idx + 1;
+        let thunk_sp_ptr = unsafe { &mut (*thread_state).aot_deopt_anchors[idx].thunk_sp as *mut u64 };
+        Some((
+            Self {
+                thread_state,
+                prev_depth: idx,
+                frame_sp,
+            },
+            thunk_sp_ptr,
+        ))
     }
 }
 
 impl Drop for DeoptAnchorGuard {
     fn drop(&mut self) {
-        lock_deopt_anchors();
-        let mut cur = DEOPT_ANCHOR_HEAD.load(Ordering::Relaxed);
-        let mut prev_link: *mut *mut AotDeoptAnchor = core::ptr::null_mut();
-        while !cur.is_null() {
-            let next = unsafe { (*cur).prev };
-            if cur == self.node {
-                if prev_link.is_null() {
-                    DEOPT_ANCHOR_HEAD.store(next, Ordering::Release);
-                } else {
-                    unsafe { *prev_link = next };
-                }
-                break;
-            }
-            prev_link = unsafe { &mut (*cur).prev as *mut *mut AotDeoptAnchor };
-            cur = next;
+        let ts = unsafe { &mut *self.thread_state };
+        if ts.aot_deopt_depth > self.prev_depth
+            && ts.aot_deopt_anchors[self.prev_depth].frame_sp == self.frame_sp
+        {
+            ts.aot_deopt_depth = self.prev_depth;
         }
-        unlock_deopt_anchors();
     }
 }
 
-fn find_active_deopt_anchor(
-    teb: u64,
-) -> Option<(*mut MiniGuestState, u64, *mut crate::thread::ThreadState)> {
-    lock_deopt_anchors();
-    let mut cur = DEOPT_ANCHOR_HEAD.load(Ordering::Acquire);
-    let mut found = None;
-    while !cur.is_null() {
-        let node = unsafe { &*cur };
-        if node.teb == teb {
-            found = Some((node.state_ptr, node.thunk_sp, node.thread_state));
-            break;
-        }
-        cur = node.prev;
+fn find_active_deopt_anchor() -> Option<(*mut MiniGuestState, u64, *mut crate::thread::ThreadState)> {
+    let cpu_area = crate::abi::current_cpu_area();
+    if cpu_area.is_null() {
+        return None;
     }
-    unlock_deopt_anchors();
-    found
+    let ts_ptr = unsafe {
+        (*cpu_area).emulator_data[crate::abi::EMULATOR_DATA_THREAD_STATE]
+            .cast::<crate::thread::ThreadState>()
+    };
+    if ts_ptr.is_null() {
+        return None;
+    }
+    let ts = unsafe { &*ts_ptr };
+    if ts.aot_deopt_depth == 0 {
+        return None;
+    }
+    let top = ts.aot_deopt_anchors[ts.aot_deopt_depth - 1];
+    Some((top.state_ptr, top.thunk_sp, top.thread_state))
 }
 
 #[inline]
@@ -1105,20 +1125,18 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     // Convert `thread` into raw pointer before pushing anchor / entering assembly thunks so
     // any re-entrant `#cross86_aot_ext_call_bridge` call has exclusive access without aliasing.
     let thread_ptr: *mut crate::thread::ThreadState = thread;
-    let mut anchor = AotDeoptAnchor {
-        teb: current_teb() as u64,
-        state_ptr: &mut st as *mut MiniGuestState,
-        thunk_sp: 0,
-        thread_state: thread_ptr,
-        prev: core::ptr::null_mut(),
+    let frame_sp = &st as *const MiniGuestState as u64;
+    let Some((anchor_guard, thunk_sp_ptr)) = (unsafe {
+        DeoptAnchorGuard::push(thread_ptr, frame_sp, &mut st as *mut MiniGuestState)
+    }) else {
+        return false;
     };
-    let anchor_guard = unsafe { DeoptAnchorGuard::push(&mut anchor as *mut AotDeoptAnchor) };
     // Unknown #81: Count entry before invoking AOT so process-terminating functions
     // (e.g. `main()` calling `ExitProcess` via `@__c86_ext_call`) still record their hit.
     let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
     let aot_fn = match target {
         DispatchTarget::V1Direct(fn_ptr) => {
-            unsafe { jit_to_aot_thunk(fn_ptr, &mut st, &mut anchor.thunk_sp as *mut u64) };
+            unsafe { jit_to_aot_thunk(fn_ptr, &mut st, thunk_sp_ptr) };
             fn_ptr
         }
         DispatchTarget::V2Shape { trampoline, body_fn } => {
@@ -1127,7 +1145,7 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
                     trampoline,
                     &mut st,
                     body_fn,
-                    &mut anchor.thunk_sp as *mut u64,
+                    thunk_sp_ptr,
                 )
             };
             body_fn
@@ -1240,8 +1258,7 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     regs: *const DeoptHostRegs,
 ) -> u64 {
     let hit_no = AOT_DEOPT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
-    let teb = current_teb() as u64;
-    let Some((state_ptr, thunk_sp, _thread_state)) = find_active_deopt_anchor(teb) else {
+    let Some((state_ptr, thunk_sp, _thread_state)) = find_active_deopt_anchor() else {
         strict_abort("Phase 3.4 deopt trampoline entered without active AotDeoptAnchor");
     };
     if state_ptr.is_null() || thunk_sp == 0 || regs.is_null() {
@@ -1505,7 +1522,138 @@ fn safe_read_guest_bytes<const N: usize>(addr: u64) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// Lock-free 128-entry cache for `is_nonlocal_or_context_ec_target`.
+/// Stores `(ec_addr & !3) | (1 + (is_nonlocal as u64))` (`0` = empty).
+const NONLOCAL_EC_CACHE_SIZE: usize = 128;
+static NONLOCAL_EC_CACHE: [AtomicU64; NONLOCAL_EC_CACHE_SIZE] = {
+    const ZERO: AtomicU64 = AtomicU64::new(0);
+    [ZERO; NONLOCAL_EC_CACHE_SIZE]
+};
+
+fn ascii_contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=(haystack.len() - needle.len()) {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            if haystack[i + j].to_ascii_lowercase() != needle[j].to_ascii_lowercase() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_nonlocal_export_name(name: &[u8]) -> bool {
+    ascii_contains_ci(name, b"setjmp")
+        || ascii_contains_ci(name, b"longjmp")
+        || ascii_contains_ci(name, b"rtlunwind")
+        || ascii_contains_ci(name, b"rtlcapturecontext")
+        || ascii_contains_ci(name, b"rtlrestorecontext")
+        || ascii_contains_ci(name, b"raiseexception")
+        || ascii_contains_ci(name, b"cxxthrowexception")
+}
+
+/// Returns `true` if `ec_addr` belongs to a Windows non-local control-flow or context-capture
+/// export (`setjmp`, `longjmp`, `RtlUnwind*`, `RtlCaptureContext`, `RaiseException`, etc.).
+///
+/// Unknown #105: Such exports MUST NOT be invoked directly via `__cross86_aot_call_arm64ec`
+/// from inside an AOT frame, because `setjmp`/`RtlCaptureContext` would capture the ephemeral
+/// bridge stack and `longjmp`/`RtlUnwindEx` would unwind past the AOT host frame. Returning
+/// `true` causes `cross86_aot_ext_call_bridge` / `run_jit_call_until` to bail out cleanly to
+/// `prepare_dispatch`, letting Wine's ARM64EC dispatcher invoke them on the canonical stack.
+fn is_nonlocal_or_context_ec_target(ec_addr: u64) -> bool {
+    let key = ec_addr & !3;
+    if key == 0 {
+        return false;
+    }
+    let idx = (((key >> 2) ^ (key >> 11)) as usize) & (NONLOCAL_EC_CACHE_SIZE - 1);
+    let cached = NONLOCAL_EC_CACHE[idx].load(Ordering::Relaxed);
+    if (cached & !3) == key && (cached & 3) != 0 {
+        return (cached & 3) == 2;
+    }
+
+    let mut is_nonlocal = false;
+    if let Some((dll_base, dll_size, _)) = ntdll::module_info_for_address(ec_addr as *const c_void) {
+        if dll_size >= 0x100 && is_readable_guest_range(dll_base, 0x100) {
+            if let Some(e_lfanew) = safe_read_guest_u32(dll_base + 0x3c) {
+                let pe = dll_base.wrapping_add(e_lfanew as u64);
+                if safe_read_guest_u32(pe) == Some(0x0000_4550) {
+                    let magic = safe_read_guest_bytes::<2>(pe + 24)
+                        .map(u16::from_le_bytes)
+                        .unwrap_or(0);
+                    if magic == 0x020b {
+                        let exp_rva = safe_read_guest_u32(pe + 0x88).unwrap_or(0) as u64;
+                        let exp_size = safe_read_guest_u32(pe + 0x8c).unwrap_or(0) as u64;
+                        if exp_rva != 0 && exp_size >= 40 && exp_rva + 40 <= dll_size {
+                            let exp = dll_base + exp_rva;
+                            let num_names = safe_read_guest_u32(exp + 24).unwrap_or(0).min(16384) as u64;
+                            let fn_rva = safe_read_guest_u32(exp + 28).unwrap_or(0) as u64;
+                            let names_rva = safe_read_guest_u32(exp + 32).unwrap_or(0) as u64;
+                            let ords_rva = safe_read_guest_u32(exp + 36).unwrap_or(0) as u64;
+                            if fn_rva != 0 && names_rva != 0 && ords_rva != 0 {
+                                for i in 0..num_names {
+                                    let Some(name_rva) = safe_read_guest_u32(dll_base + names_rva + i * 4) else {
+                                        break;
+                                    };
+                                    let name_ptr = dll_base + name_rva as u64;
+                                    let Some(buf) = safe_read_guest_bytes::<48>(name_ptr) else {
+                                        continue;
+                                    };
+                                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                                    if !is_nonlocal_export_name(&buf[..len]) {
+                                        continue;
+                                    }
+                                    let Some(ord_b) = safe_read_guest_bytes::<2>(dll_base + ords_rva + i * 2) else {
+                                        continue;
+                                    };
+                                    let ord = u16::from_le_bytes(ord_b) as u64;
+                                    let Some(target_rva) = safe_read_guest_u32(dll_base + fn_rva + ord * 4) else {
+                                        continue;
+                                    };
+                                    let sym_va = dll_base + target_rva as u64;
+                                    if sym_va == ec_addr {
+                                        is_nonlocal = true;
+                                        break;
+                                    }
+                                    // Follow ARM64X `.hexpthk` or `e9 rel32` jump to ARM64EC body.
+                                    if let Some(b14) = safe_read_guest_bytes::<14>(sym_va) {
+                                        if b14[0..10] == [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9] {
+                                            let rel = i32::from_le_bytes([b14[10], b14[11], b14[12], b14[13]]) as i64;
+                                            if sym_va.wrapping_add(14).wrapping_add(rel as u64) == ec_addr {
+                                                is_nonlocal = true;
+                                                break;
+                                            }
+                                        } else if b14[0] == 0xe9 {
+                                            let rel = i32::from_le_bytes([b14[1], b14[2], b14[3], b14[4]]) as i64;
+                                            if sym_va.wrapping_add(5).wrapping_add(rel as u64) == ec_addr {
+                                                is_nonlocal = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    NONLOCAL_EC_CACHE[idx].store(key | if is_nonlocal { 2 } else { 1 }, Ordering::Relaxed);
+    is_nonlocal
+}
+
 fn has_valid_ientry_thunk(ec_addr: u64) -> bool {
+    if is_nonlocal_or_context_ec_target(ec_addr) {
+        return false;
+    }
     let Some(word) = ec_addr.checked_sub(4).and_then(safe_read_guest_u32) else {
         return false;
     };
@@ -1609,8 +1757,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
         return 0;
     }
 
-    let teb = current_teb() as u64;
-    let Some((outer_state_ptr, thunk_sp, thread_ptr)) = find_active_deopt_anchor(teb) else {
+    let Some((outer_state_ptr, thunk_sp, thread_ptr)) = find_active_deopt_anchor() else {
         strict_abort("Phase 3.6 ext_call bridge entered without active AotDeoptAnchor");
     };
     if outer_state_ptr.is_null() || thunk_sp == 0 || thread_ptr.is_null() {

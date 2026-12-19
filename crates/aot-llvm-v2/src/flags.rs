@@ -77,6 +77,13 @@ pub(crate) enum FlagOrigin {
         width: Width,
         src: ValueId,
     },
+    /// `TZCNT` / `LZCNT` (`CF = (src == 0), ZF = (res == 0)`) and `POPCNT` (`ZF = (src == 0), CF=OF=SF=PF=0`).
+    BitCount {
+        width: Width,
+        src: ValueId,
+        res: ValueId,
+        is_popcnt: bool,
+    },
     /// `SHL` / `SHR` / `SAR` / `POPCNT` / `TZCNT` / `LZCNT` (currently exact for `ZF`/`SF`/`PF` when result-defined).
     ResultZero {
         width: Width,
@@ -85,6 +92,11 @@ pub(crate) enum FlagOrigin {
     /// `UCOMISS` / `UCOMISD` (`ZF=1, PF=1, CF=1` on unordered NaN).
     FpCmp {
         fp_w: FpWidth,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// Phase 5.3: `FCOMI` / `FUCOMI` on scalar `double` bits in `i64` (identical flags to `UCOMISD`).
+    X87Cmp {
         lhs: ValueId,
         rhs: ValueId,
     },
@@ -537,6 +549,66 @@ pub(crate) fn emit_eval_cond_i1(
                 ))),
             }
         }
+        FlagOrigin::BitCount { width, src, res, is_popcnt } => {
+            let ty = llvm_int_ty(*width);
+            let s = val_name(*src);
+            let r = val_name(*res);
+            if *is_popcnt {
+                // POPCNT: ZF = (src == 0); CF = OF = SF = PF = 0.
+                match cc {
+                    CondCode::E | CondCode::Ne => {
+                        let t = next_tmp(tmp_idx);
+                        let pred = if cc == CondCode::E { "eq" } else { "ne" };
+                        let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {s}, 0");
+                        Ok(t)
+                    }
+                    CondCode::B | CondCode::S | CondCode::O | CondCode::P | CondCode::L => {
+                        Ok("false".to_string())
+                    }
+                    CondCode::Ae | CondCode::Ns | CondCode::No | CondCode::Np | CondCode::Ge => {
+                        Ok("true".to_string())
+                    }
+                    CondCode::Be | CondCode::Le => {
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {t} = icmp eq {ty} {s}, 0");
+                        Ok(t)
+                    }
+                    CondCode::A | CondCode::G => {
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {t} = icmp ne {ty} {s}, 0");
+                        Ok(t)
+                    }
+                }
+            } else {
+                // TZCNT / LZCNT: CF = (src == 0), ZF = (res == 0).
+                match cc {
+                    CondCode::B | CondCode::Ae => {
+                        let t = next_tmp(tmp_idx);
+                        let pred = if cc == CondCode::B { "eq" } else { "ne" };
+                        let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {s}, 0");
+                        Ok(t)
+                    }
+                    CondCode::E | CondCode::Ne => {
+                        let t = next_tmp(tmp_idx);
+                        let pred = if cc == CondCode::E { "eq" } else { "ne" };
+                        let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {r}, 0");
+                        Ok(t)
+                    }
+                    CondCode::Be | CondCode::A => {
+                        let cf = next_tmp(tmp_idx);
+                        let zf = next_tmp(tmp_idx);
+                        let be = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {cf} = icmp eq {ty} {s}, 0");
+                        let _ = writeln!(ir, "  {zf} = icmp eq {ty} {r}, 0");
+                        let _ = writeln!(ir, "  {be} = or i1 {cf}, {zf}");
+                        if cc == CondCode::Be { Ok(be) } else { Ok(emit_not_i1(ir, tmp_idx, &be)) }
+                    }
+                    _ => Err(EmitError::UnsupportedOp(format!(
+                        "CondCode::{cc:?} on BitCount"
+                    ))),
+                }
+            }
+        }
         FlagOrigin::ResultZero { width, res } => {
             let ty = llvm_int_ty(*width);
             let r = val_name(*res);
@@ -827,6 +899,30 @@ pub(crate) fn emit_eval_cond_i1(
                 }
                 _ => Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on Shift"))),
             }
+        }
+        FlagOrigin::X87Cmp { lhs, rhs } => {
+            let l = next_tmp(tmp_idx);
+            let r = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {l} = bitcast i64 {} to double", val_name(*lhs));
+            let _ = writeln!(ir, "  {r} = bitcast i64 {} to double", val_name(*rhs));
+            let pred = match cc {
+                CondCode::A => "ogt",
+                CondCode::Ae => "oge",
+                CondCode::B => "ult",
+                CondCode::Be => "ule",
+                CondCode::E => "ueq",
+                CondCode::Ne => "one",
+                CondCode::P => "uno",
+                CondCode::Np => "ord",
+                _ => {
+                    return Err(EmitError::UnsupportedOp(format!(
+                        "CondCode::{cc:?} on X87Cmp"
+                    )));
+                }
+            };
+            let t = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {t} = fcmp {pred} double {l}, {r}");
+            Ok(t)
         }
         FlagOrigin::FpCmp { fp_w, lhs, rhs } => {
             let (vty, sty) = match fp_w {

@@ -9,6 +9,7 @@
 //! - Multi-block CFG construction with pruned SSA phis (including loop back-edges)
 
 use std::collections::{BTreeMap, BTreeSet};
+use crate::X87UnaryOp;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
@@ -267,6 +268,8 @@ struct SsaBuilder<'a> {
     cur_gpr: BTreeMap<Gpr, ValueId>,
     cur_xmm: BTreeMap<Xmm, ValueId>,
     cur_flags: FlagTokenId,
+    /// Phase 5.3: Static-depth SSA `double` x87 stack (`cur_x87[0]` = `ST(0)`, `len <= 8`).
+    cur_x87: Vec<ValueId>,
     cur_insts: Vec<X86Inst>,
     written_gprs: BTreeSet<Gpr>,
     written_xmms: BTreeSet<Xmm>,
@@ -789,6 +792,7 @@ pub fn lift_function_with_rodata(
         cur_gpr: BTreeMap::new(),
         cur_xmm: BTreeMap::new(),
         cur_flags: FlagTokenId(0),
+        cur_x87: Vec::new(),
         cur_insts: Vec::new(),
         written_gprs: BTreeSet::new(),
         written_xmms: BTreeSet::new(),
@@ -815,6 +819,7 @@ pub fn lift_function_with_rodata(
         builder.cur_gpr = builder.block_in_gpr[bb_id].clone();
         builder.cur_xmm = builder.block_in_xmm[bb_id].clone();
         builder.cur_flags = builder.block_in_flags[bb_id];
+        builder.cur_x87.clear();
 
         // Entry block defines architectural entry GPRs, XMMs & EntryFlags.
         if *bb_id == BlockId(0) {
@@ -1796,9 +1801,15 @@ pub fn lift_function_with_rodata(
                             default,
                         });
                     } else {
-                        return Err(LiftError::UnsupportedMnemonic {
-                            rip,
-                            mnemonic: Mnemonic::Jmp,
+                        // Phase 5.1: Post-teardown indirect tail call (`jmp [rip+iat]`, `jmp rax`,
+                        // `jmp [rcx+off]`). RSP already holds the caller's return address; exit cleanly
+                        // via Terminator::Deopt to the dynamic runtime target_rip without polluting
+                        // the intra-function CFG.
+                        let tv = builder.read_operand(inst, 0, Width::W64)?;
+                        let deopt = builder.snapshot_deopt(rip);
+                        term = Some(Terminator::Deopt {
+                            target_rip: tv,
+                            deopt,
                         });
                     }
                     break;
@@ -2400,6 +2411,241 @@ pub fn lift_function_with_rodata(
                     let (res, _) =
                         builder.emit(Some(w), false, X86Op::CvtTsd2Si { width: w, src }, rip);
                     builder.write_operand(&inst, 0, w, res.expect("cvttsd2si"))?;
+                }
+                // --- Phase 5.3: First-Class Static-Depth SSA `double` x87 FPU Modeling ---
+                Mnemonic::Fld => {
+                    if crate::x87::is_ext80_memory(inst) {
+                        if builder.cur_x87.is_empty() {
+                            let tv = builder.emit_const(Width::W64, rip, rip);
+                            let deopt = builder.snapshot_deopt(rip);
+                            term = Some(Terminator::Deopt { target_rip: tv, deopt });
+                            break;
+                        }
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    if builder.cur_x87.len() >= 8 {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let val = if inst.op_kind(0) == OpKind::Register {
+                        let idx = crate::x87::st_reg_index(inst.op0_register()).ok_or(
+                            LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                        )? as usize;
+                        *builder.cur_x87.get(idx).ok_or(
+                            LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                        )?
+                    } else {
+                        match inst.memory_size() {
+                            iced_x86::MemorySize::Float32 | iced_x86::MemorySize::UInt32 | iced_x86::MemorySize::Int32 => {
+                                let bits32 = builder.read_operand(inst, 0, Width::W32)?;
+                                builder.emit(Some(Width::W64), false, X86Op::X87F32ToF64(bits32), rip).0.unwrap()
+                            }
+                            iced_x86::MemorySize::Float64 | iced_x86::MemorySize::UInt64 | iced_x86::MemorySize::Int64 => {
+                                builder.read_operand(inst, 0, Width::W64)?
+                            }
+                            _ => return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m }),
+                        }
+                    };
+                    builder.cur_x87.insert(0, val);
+                }
+                Mnemonic::Fild => {
+                    if builder.cur_x87.len() >= 8 {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let src_w = match inst.memory_size() {
+                        iced_x86::MemorySize::Int16 | iced_x86::MemorySize::UInt16 => Width::W16,
+                        iced_x86::MemorySize::Int32 | iced_x86::MemorySize::UInt32 => Width::W32,
+                        iced_x86::MemorySize::Int64 | iced_x86::MemorySize::UInt64 => Width::W64,
+                        _ => return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m }),
+                    };
+                    let iv = builder.read_operand(inst, 0, src_w)?;
+                    let fv = builder.emit(Some(Width::W64), false, X86Op::X87SiToF64 { src_w, src: iv }, rip).0.unwrap();
+                    builder.cur_x87.insert(0, fv);
+                }
+                Mnemonic::Fldz | Mnemonic::Fld1 | Mnemonic::Fldpi | Mnemonic::Fldl2t | Mnemonic::Fldl2e | Mnemonic::Fldlg2 | Mnemonic::Fldln2 => {
+                    if builder.cur_x87.len() >= 8 {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let c: f64 = match m {
+                        Mnemonic::Fldz => 0.0,
+                        Mnemonic::Fld1 => 1.0,
+                        Mnemonic::Fldpi => std::f64::consts::PI,
+                        Mnemonic::Fldl2t => std::f64::consts::LOG2_10,
+                        Mnemonic::Fldl2e => std::f64::consts::LOG2_E,
+                        Mnemonic::Fldlg2 => std::f64::consts::LOG10_2,
+                        Mnemonic::Fldln2 => std::f64::consts::LN_2,
+                        _ => unreachable!(),
+                    };
+                    let fv = builder.emit_const(Width::W64, c.to_bits(), rip);
+                    builder.cur_x87.insert(0, fv);
+                }
+                Mnemonic::Fst | Mnemonic::Fstp => {
+                    if crate::x87::is_ext80_memory(inst) {
+                        if builder.cur_x87.is_empty() {
+                            let tv = builder.emit_const(Width::W64, rip, rip);
+                            let deopt = builder.snapshot_deopt(rip);
+                            term = Some(Terminator::Deopt { target_rip: tv, deopt });
+                            break;
+                        }
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let top = *builder.cur_x87.first().ok_or(
+                        LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                    )?;
+                    if inst.op_kind(0) == OpKind::Register {
+                        let idx = crate::x87::st_reg_index(inst.op0_register()).ok_or(
+                            LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                        )? as usize;
+                        if idx >= builder.cur_x87.len() {
+                            return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                        }
+                        builder.cur_x87[idx] = top;
+                    } else {
+                        match inst.memory_size() {
+                            iced_x86::MemorySize::Float32 | iced_x86::MemorySize::UInt32 | iced_x86::MemorySize::Int32 => {
+                                let bits32 = builder.emit(Some(Width::W32), false, X86Op::X87F64ToF32(top), rip).0.unwrap();
+                                builder.write_operand(inst, 0, Width::W32, bits32)?;
+                            }
+                            iced_x86::MemorySize::Float64 | iced_x86::MemorySize::UInt64 | iced_x86::MemorySize::Int64 => {
+                                builder.write_operand(inst, 0, Width::W64, top)?;
+                            }
+                            _ => return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m }),
+                        }
+                    }
+                    if m == Mnemonic::Fstp {
+                        builder.cur_x87.remove(0);
+                    }
+                }
+                Mnemonic::Fist | Mnemonic::Fistp | Mnemonic::Fisttp => {
+                    let top = *builder.cur_x87.first().ok_or(
+                        LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                    )?;
+                    let dst_w = match inst.memory_size() {
+                        iced_x86::MemorySize::Int16 | iced_x86::MemorySize::UInt16 => Width::W16,
+                        iced_x86::MemorySize::Int32 | iced_x86::MemorySize::UInt32 => Width::W32,
+                        iced_x86::MemorySize::Int64 | iced_x86::MemorySize::UInt64 => Width::W64,
+                        _ => return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m }),
+                    };
+                    let truncate = m == Mnemonic::Fisttp;
+                    let iv = builder.emit(Some(dst_w), false, X86Op::X87F64ToSi { dst_w, src: top, truncate }, rip).0.unwrap();
+                    builder.write_operand(inst, 0, dst_w, iv)?;
+                    if matches!(m, Mnemonic::Fistp | Mnemonic::Fisttp) {
+                        builder.cur_x87.remove(0);
+                    }
+                }
+                Mnemonic::Fxch => {
+                    let idx = if inst.op_count() >= 1 && inst.op_kind(0) == OpKind::Register {
+                        crate::x87::st_reg_index(inst.op0_register()).unwrap_or(1) as usize
+                    } else {
+                        1
+                    };
+                    if idx >= builder.cur_x87.len() || builder.cur_x87.is_empty() {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    builder.cur_x87.swap(0, idx);
+                }
+                Mnemonic::Fnop | Mnemonic::Ffree => {}
+                Mnemonic::Fchs | Mnemonic::Fabs | Mnemonic::Fsqrt | Mnemonic::Frndint => {
+                    let top = *builder.cur_x87.first().ok_or(
+                        LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                    )?;
+                    let uop = match m {
+                        Mnemonic::Fchs => X87UnaryOp::Neg,
+                        Mnemonic::Fabs => X87UnaryOp::Abs,
+                        Mnemonic::Fsqrt => X87UnaryOp::Sqrt,
+                        Mnemonic::Frndint => X87UnaryOp::Rint,
+                        _ => unreachable!(),
+                    };
+                    let res = builder.emit(Some(Width::W64), false, X86Op::X87UnaryF64 { op: uop, src: top }, rip).0.unwrap();
+                    builder.cur_x87[0] = res;
+                }
+                Mnemonic::Fadd | Mnemonic::Faddp | Mnemonic::Fsub | Mnemonic::Fsubp
+                | Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fmul | Mnemonic::Fmulp
+                | Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fdivr | Mnemonic::Fdivrp => {
+                    let pop = matches!(
+                        m,
+                        Mnemonic::Faddp | Mnemonic::Fsubp | Mnemonic::Fsubrp
+                        | Mnemonic::Fmulp | Mnemonic::Fdivp | Mnemonic::Fdivrp
+                    );
+                    let rev = matches!(
+                        m,
+                        Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fdivr | Mnemonic::Fdivrp
+                    );
+                    let bop = match m {
+                        Mnemonic::Fadd | Mnemonic::Faddp => FpBinOp::Add,
+                        Mnemonic::Fsub | Mnemonic::Fsubp | Mnemonic::Fsubr | Mnemonic::Fsubrp => FpBinOp::Sub,
+                        Mnemonic::Fmul | Mnemonic::Fmulp => FpBinOp::Mul,
+                        Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fdivr | Mnemonic::Fdivrp => FpBinOp::Div,
+                        _ => unreachable!(),
+                    };
+                    if inst.op_count() == 1 && inst.op_kind(0) == OpKind::Memory {
+                        let st0 = *builder.cur_x87.first().ok_or(
+                            LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                        )?;
+                        let mem_v = match inst.memory_size() {
+                            iced_x86::MemorySize::Float32 | iced_x86::MemorySize::UInt32 | iced_x86::MemorySize::Int32 => {
+                                let b32 = builder.read_operand(inst, 0, Width::W32)?;
+                                builder.emit(Some(Width::W64), false, X86Op::X87F32ToF64(b32), rip).0.unwrap()
+                            }
+                            iced_x86::MemorySize::Float64 | iced_x86::MemorySize::UInt64 | iced_x86::MemorySize::Int64 => {
+                                builder.read_operand(inst, 0, Width::W64)?
+                            }
+                            _ => return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m }),
+                        };
+                        let (lhs, rhs) = if rev { (mem_v, st0) } else { (st0, mem_v) };
+                        let res = builder.emit(Some(Width::W64), false, X86Op::X87BinF64 { op: bop, lhs, rhs }, rip).0.unwrap();
+                        builder.cur_x87[0] = res;
+                    } else {
+                        let (dst_idx, src_idx) = if inst.op_count() == 2
+                            && inst.op_kind(0) == OpKind::Register
+                            && inst.op_kind(1) == OpKind::Register
+                        {
+                            let d = crate::x87::st_reg_index(inst.op0_register()).ok_or(
+                                LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                            )? as usize;
+                            let sr = crate::x87::st_reg_index(inst.op1_register()).ok_or(
+                                LiftError::UnsupportedMnemonic { rip, mnemonic: m },
+                            )? as usize;
+                            (d, sr)
+                        } else {
+                            (1, 0)
+                        };
+                        if dst_idx >= builder.cur_x87.len() || src_idx >= builder.cur_x87.len() {
+                            return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                        }
+                        let dv = builder.cur_x87[dst_idx];
+                        let sv = builder.cur_x87[src_idx];
+                        let (lhs, rhs) = if rev { (sv, dv) } else { (dv, sv) };
+                        let res = builder.emit(Some(Width::W64), false, X86Op::X87BinF64 { op: bop, lhs, rhs }, rip).0.unwrap();
+                        builder.cur_x87[dst_idx] = res;
+                        if pop {
+                            builder.cur_x87.remove(0);
+                        }
+                    }
+                }
+                Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
+                    let src_idx = if inst.op_count() >= 2 && inst.op_kind(1) == OpKind::Register {
+                        crate::x87::st_reg_index(inst.op1_register()).unwrap_or(1) as usize
+                    } else {
+                        1
+                    };
+                    if builder.cur_x87.is_empty() || src_idx >= builder.cur_x87.len() {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let lhs = builder.cur_x87[0];
+                    let rhs = builder.cur_x87[src_idx];
+                    let (_, ftok) = builder.emit(None, true, X86Op::X87CmpF64 { lhs, rhs }, rip);
+                    builder.cur_flags = ftok.expect("x87 cmp flags");
+                    if matches!(m, Mnemonic::Fcomip | Mnemonic::Fucomip) {
+                        builder.cur_x87.remove(0);
+                    }
+                }
+                // Cold deopt for depth-0 ext80 / control / status-word / transcendental x87 ops
+                // (e.g., cold `%Lf` branches in MinGW's statically linked `printf` CRT).
+                Mnemonic::Fninit | Mnemonic::Finit | Mnemonic::Fldcw | Mnemonic::Fnstcw | Mnemonic::Fnstsw | Mnemonic::Fsin | Mnemonic::Fcos if builder.cur_x87.is_empty() => {
+                    let tv = builder.emit_const(Width::W64, rip, rip);
+                    let deopt = builder.snapshot_deopt(rip);
+                    term = Some(Terminator::Deopt { target_rip: tv, deopt });
+                    break;
                 }
                 _ => {
                     return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
