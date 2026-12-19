@@ -174,6 +174,7 @@ fn summarize_fn<'a>(func: &'a X86Function, sym: &'a str) -> Option<FnSummary<'a>
                 defs.insert(dst, DefKind::Inst(&inst.op));
             }
             match &inst.op {
+                X86Op::EntryFlags => return None,
                 X86Op::EntryGpr(g) => {
                     all_entry_gprs.insert(*g);
                 }

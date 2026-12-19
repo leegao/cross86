@@ -123,6 +123,68 @@ pub(crate) enum FlagOrigin {
         count: ValueId,
         res: ValueId,
     },
+    /// Materialized x86 RFLAGS `i64` (from a `FlagPhiNode` or `EntryFlags`):
+    /// bits in `var`: CF=0, PF=2, ZF=6, SF=7, OF=11.
+    /// `defined_mask`: bit0=CF, bit1=PF, bit2=ZF, bit3=SF, bit4=OF.
+    MaterializedRflags {
+        var: String,
+        defined_mask: u8,
+    },
+}
+
+pub(crate) const FLAG_BIT_CF: u8 = 1 << 0;
+pub(crate) const FLAG_BIT_PF: u8 = 1 << 1;
+pub(crate) const FLAG_BIT_ZF: u8 = 1 << 2;
+pub(crate) const FLAG_BIT_SF: u8 = 1 << 3;
+pub(crate) const FLAG_BIT_OF: u8 = 1 << 4;
+
+/// Packs all flags defined by `origin` into an x86 RFLAGS `i64` SSA value
+/// (`CF=0, PF=2, ZF=6, SF=7, OF=11`, base `514 = IF|reserved1`) and returns `defined_mask`.
+pub(crate) fn emit_pack_rflags_bits(
+    ir: &mut String,
+    tmp_idx: &mut u32,
+    needed_intrinsics: &mut BTreeSet<String>,
+    origin: &FlagOrigin,
+    dst_var: &str,
+) -> u8 {
+    if let FlagOrigin::MaterializedRflags { var, defined_mask } = origin {
+        let _ = writeln!(ir, "  {dst_var} = add i64 {var}, 0");
+        return *defined_mask;
+    }
+    let mut mask = 0u8;
+    let mut acc = "514".to_string();
+    let specs: [(CondCode, u8, u32); 5] = [
+        (CondCode::B, FLAG_BIT_CF, 0),
+        (CondCode::P, FLAG_BIT_PF, 2),
+        (CondCode::E, FLAG_BIT_ZF, 6),
+        (CondCode::S, FLAG_BIT_SF, 7),
+        (CondCode::O, FLAG_BIT_OF, 11),
+    ];
+    for (cc, bit, shift) in specs {
+        let mut probe_ir = String::new();
+        let mut probe_tmp = *tmp_idx;
+        let mut probe_intr = needed_intrinsics.clone();
+        if let Ok(b_i1) = emit_eval_cond_i1(&mut probe_ir, &mut probe_tmp, &mut probe_intr, cc, origin) {
+            ir.push_str(&probe_ir);
+            *tmp_idx = probe_tmp;
+            *needed_intrinsics = probe_intr;
+            mask |= bit;
+            let z = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {z} = zext i1 {b_i1} to i64");
+            let shifted = if shift == 0 {
+                z
+            } else {
+                let s = next_tmp(tmp_idx);
+                let _ = writeln!(ir, "  {s} = shl i64 {z}, {shift}");
+                s
+            };
+            let next_acc = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {next_acc} = or i64 {acc}, {shifted}");
+            acc = next_acc;
+        }
+    }
+    let _ = writeln!(ir, "  {dst_var} = add i64 {acc}, 0");
+    mask
 }
 
 fn llvm_int_ty(w: Width) -> &'static str {
@@ -806,6 +868,110 @@ pub(crate) fn emit_eval_cond_i1(
             let _ = writeln!(ir, "  {rs} = extractelement {vty} {rv}, i32 0");
             let _ = writeln!(ir, "  {cmp} = fcmp {pred} {sty} {ls}, {rs}");
             Ok(cmp)
+        }
+        FlagOrigin::MaterializedRflags { var, defined_mask } => {
+            let need = match cc {
+                CondCode::B | CondCode::Ae => FLAG_BIT_CF,
+                CondCode::E | CondCode::Ne => FLAG_BIT_ZF,
+                CondCode::Be | CondCode::A => FLAG_BIT_CF | FLAG_BIT_ZF,
+                CondCode::S | CondCode::Ns => FLAG_BIT_SF,
+                CondCode::P | CondCode::Np => FLAG_BIT_PF,
+                CondCode::O | CondCode::No => FLAG_BIT_OF,
+                CondCode::L | CondCode::Ge => FLAG_BIT_SF | FLAG_BIT_OF,
+                CondCode::Le | CondCode::G => FLAG_BIT_ZF | FLAG_BIT_SF | FLAG_BIT_OF,
+            };
+            if (defined_mask & need) != need {
+                return Err(EmitError::UnsupportedOp(format!(
+                    "CondCode::{cc:?} on MaterializedRflags missing flags (need={need:#x}, have={defined_mask:#x})"
+                )));
+            }
+            let extract_bit = |ir: &mut String, tmp_idx: &mut u32, shift: u32| -> String {
+                let s = if shift == 0 {
+                    var.clone()
+                } else {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = lshr i64 {var}, {shift}");
+                    t
+                };
+                let b = next_tmp(tmp_idx);
+                let _ = writeln!(ir, "  {b} = trunc i64 {s} to i1");
+                b
+            };
+            match cc {
+                CondCode::B => Ok(extract_bit(ir, tmp_idx, 0)),
+                CondCode::Ae => {
+                    let cf = extract_bit(ir, tmp_idx, 0);
+                    Ok(emit_not_i1(ir, tmp_idx, &cf))
+                }
+                CondCode::E => Ok(extract_bit(ir, tmp_idx, 6)),
+                CondCode::Ne => {
+                    let zf = extract_bit(ir, tmp_idx, 6);
+                    Ok(emit_not_i1(ir, tmp_idx, &zf))
+                }
+                CondCode::Be => {
+                    let cf = extract_bit(ir, tmp_idx, 0);
+                    let zf = extract_bit(ir, tmp_idx, 6);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = or i1 {cf}, {zf}");
+                    Ok(t)
+                }
+                CondCode::A => {
+                    let cf = extract_bit(ir, tmp_idx, 0);
+                    let zf = extract_bit(ir, tmp_idx, 6);
+                    let o = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {o} = or i1 {cf}, {zf}");
+                    Ok(emit_not_i1(ir, tmp_idx, &o))
+                }
+                CondCode::S => Ok(extract_bit(ir, tmp_idx, 7)),
+                CondCode::Ns => {
+                    let sf = extract_bit(ir, tmp_idx, 7);
+                    Ok(emit_not_i1(ir, tmp_idx, &sf))
+                }
+                CondCode::P => Ok(extract_bit(ir, tmp_idx, 2)),
+                CondCode::Np => {
+                    let pf = extract_bit(ir, tmp_idx, 2);
+                    Ok(emit_not_i1(ir, tmp_idx, &pf))
+                }
+                CondCode::O => Ok(extract_bit(ir, tmp_idx, 11)),
+                CondCode::No => {
+                    let of = extract_bit(ir, tmp_idx, 11);
+                    Ok(emit_not_i1(ir, tmp_idx, &of))
+                }
+                CondCode::L => {
+                    let sf = extract_bit(ir, tmp_idx, 7);
+                    let of = extract_bit(ir, tmp_idx, 11);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = xor i1 {sf}, {of}");
+                    Ok(t)
+                }
+                CondCode::Ge => {
+                    let sf = extract_bit(ir, tmp_idx, 7);
+                    let of = extract_bit(ir, tmp_idx, 11);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp eq i1 {sf}, {of}");
+                    Ok(t)
+                }
+                CondCode::Le => {
+                    let zf = extract_bit(ir, tmp_idx, 6);
+                    let sf = extract_bit(ir, tmp_idx, 7);
+                    let of = extract_bit(ir, tmp_idx, 11);
+                    let x = next_tmp(tmp_idx);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {x} = xor i1 {sf}, {of}");
+                    let _ = writeln!(ir, "  {t} = or i1 {zf}, {x}");
+                    Ok(t)
+                }
+                CondCode::G => {
+                    let zf = extract_bit(ir, tmp_idx, 6);
+                    let sf = extract_bit(ir, tmp_idx, 7);
+                    let of = extract_bit(ir, tmp_idx, 11);
+                    let x = next_tmp(tmp_idx);
+                    let o = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {x} = xor i1 {sf}, {of}");
+                    let _ = writeln!(ir, "  {o} = or i1 {zf}, {x}");
+                    Ok(emit_not_i1(ir, tmp_idx, &o))
+                }
+            }
         }
     }
 }

@@ -458,8 +458,15 @@ fn run() -> Result<(), String> {
         }
         // Pass 2: Build intra-module v2->v2 fastcc callee table (for single-shard modules)
         // via interprocedural modified/needed register & `needs_state` fixpoint (Unknown #87).
+        // Apply --v2-exclude-rva and --v2-max-funcs BEFORE building v2_fast_callees so
+        // excluded/capped functions are never referenced as direct _v2fast callees.
+        let active_v2_fns: Vec<&(u32, u64, String, aot_x86_ir::X86Function)> = v2_lifted_fns
+            .iter()
+            .filter(|(rva, _, _, _)| !v2_exclude_rvas.contains(rva))
+            .take(v2_max_funcs.unwrap_or(usize::MAX))
+            .collect();
         let v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = if !sharded {
-            let fn_refs: Vec<(u64, &str, &aot_x86_ir::X86Function)> = v2_lifted_fns
+            let fn_refs: Vec<(u64, &str, &aot_x86_ir::X86Function)> = active_v2_fns
                 .iter()
                 .map(|(_, va, sym, f)| (*va, sym.as_str(), f))
                 .collect();
@@ -467,15 +474,7 @@ fn run() -> Result<(), String> {
         } else {
             BTreeMap::new()
         };
-        for (root_rva, guest_va, sym, v2_fn) in &v2_lifted_fns {
-            if v2_exclude_rvas.contains(root_rva) {
-                continue;
-            }
-            if let Some(cap) = v2_max_funcs {
-                if v2_lifted_ir.len() >= cap {
-                    continue;
-                }
-            }
+        for (root_rva, guest_va, sym, v2_fn) in active_v2_fns {
             match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
                 v2_fn,
                 sym,

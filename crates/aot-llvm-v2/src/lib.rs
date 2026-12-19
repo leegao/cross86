@@ -17,7 +17,7 @@ mod state_sync;
 mod string_helpers;
 
 pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, V2FastCallee};
-use flags::{emit_eval_cond_i1, FlagOrigin};
+use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,7 +77,7 @@ fn llvm_mem_ty(ty: MemType) -> (&'static str, u32) {
         MemType::I64 => ("i64", 8),
         MemType::F32 => ("float", 4),
         MemType::F64 => ("double", 8),
-        MemType::V128 => ("<2 x i64>", 16),
+        MemType::V128 => ("<2 x i64>", 1),
     }
 }
 
@@ -414,6 +414,15 @@ fn emit_ir_impl(
                             },
                         );
                     }
+                    X86Op::EntryFlags => {
+                        em.flag_origins.insert(
+                            fdef,
+                            FlagOrigin::MaterializedRflags {
+                                var: format!("%entry_rflags_{}", fdef.0),
+                                defined_mask: 0x1F,
+                            },
+                        );
+                    }
                     X86Op::Test { width, lhs, rhs } => {
                         em.flag_origins.insert(
                             fdef,
@@ -736,6 +745,55 @@ fn emit_ir_impl(
         }
     }
 
+    // Pre-scan flag_phis: map each predecessor block -> list of (phi_dst, incoming_tok)
+    // to materialize right before that predecessor's terminator, and pre-register all
+    // FlagPhiNode destinations so backedges and cross-block flag phis resolve cleanly.
+    let mut flag_phi_preds: BTreeMap<BlockId, Vec<(FlagTokenId, FlagTokenId)>> = BTreeMap::new();
+    let mut flag_phi_masks: BTreeMap<FlagTokenId, u8> = BTreeMap::new();
+    let mut flag_phi_needed: BTreeMap<FlagTokenId, u8> = BTreeMap::new();
+    for b in &func.blocks {
+        for fphi in &b.flag_phis {
+            em.flag_origins.insert(
+                fphi.dst,
+                FlagOrigin::MaterializedRflags {
+                    var: format!("%fphi_{}", fphi.dst.0),
+                    defined_mask: 0x1F,
+                },
+            );
+            flag_phi_masks.insert(fphi.dst, 0x1F);
+            let mut seen_preds = BTreeSet::new();
+            for &(pred_bb, in_tok) in &fphi.incoming {
+                if seen_preds.insert(pred_bb) {
+                    flag_phi_preds.entry(pred_bb).or_default().push((fphi.dst, in_tok));
+                }
+            }
+        }
+        for inst in &b.insts {
+            match &inst.op {
+                X86Op::EvalCond { cc, flags } => {
+                    let need = match cc {
+                        aot_x86_ir::CondCode::B | aot_x86_ir::CondCode::Ae => 1 << 0,
+                        aot_x86_ir::CondCode::P | aot_x86_ir::CondCode::Np => 1 << 1,
+                        aot_x86_ir::CondCode::E | aot_x86_ir::CondCode::Ne => 1 << 2,
+                        aot_x86_ir::CondCode::S | aot_x86_ir::CondCode::Ns => 1 << 3,
+                        aot_x86_ir::CondCode::O | aot_x86_ir::CondCode::No => 1 << 4,
+                        aot_x86_ir::CondCode::Be | aot_x86_ir::CondCode::A => (1 << 0) | (1 << 2),
+                        aot_x86_ir::CondCode::L | aot_x86_ir::CondCode::Ge => (1 << 3) | (1 << 4),
+                        aot_x86_ir::CondCode::Le | aot_x86_ir::CondCode::G => (1 << 2) | (1 << 3) | (1 << 4),
+                    };
+                    *flag_phi_needed.entry(*flags).or_insert(0) |= need;
+                }
+                X86Op::MaterializeRflags { flags } => {
+                    *flag_phi_needed.entry(*flags).or_insert(0) |= 0x1F;
+                }
+                X86Op::Alu { kind: AluKind::Adc | AluKind::Sbb, carry_in: Some(flags), .. } => {
+                    *flag_phi_needed.entry(*flags).or_insert(0) |= 1 << 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
     for b in &func.blocks {
         let mut cur_sync = block_entry_sync.get(&b.id).cloned().unwrap_or_default();
         let mut local_split_idx = 0usize;
@@ -769,6 +827,26 @@ fn emit_ir_impl(
                 "  {} = phi {} {}",
                 val_name(phi.dst),
                 ty,
+                incoming.join(", ")
+            );
+        }
+        for fphi in &b.flag_phis {
+            let mut incoming: Vec<String> = Vec::new();
+            for &(pred_bb, _) in &fphi.incoming {
+                let plbl = block_exit_labels
+                    .get(&pred_bb)
+                    .map(|s| s.as_str())
+                    .unwrap_or("bb0");
+                let mult = edge_multiplicity.get(&(pred_bb, b.id)).copied().unwrap_or(1);
+                let in_var = format!("%fphi_in_{}_{}", fphi.dst.0, pred_bb.0);
+                for _ in 0..mult {
+                    incoming.push(format!("[ {in_var}, %{plbl} ]"));
+                }
+            }
+            let _ = writeln!(
+                em.ir,
+                "  %fphi_{} = phi i64 {}",
+                fphi.dst.0,
                 incoming.join(", ")
             );
         }
@@ -807,7 +885,78 @@ fn emit_ir_impl(
                         }
                     }
                 }
-                X86Op::EntryFlags => {}
+                X86Op::EntryFlags => {
+                    if let Some(fdef) = inst.flag_def {
+                        if !has_state_ptr {
+                            return Err(EmitError::UnsupportedOp(
+                                "live EntryFlags in non-GuestContext mode".to_string(),
+                            ));
+                        }
+                        let dst_var = format!("%entry_rflags_{}", fdef.0);
+                        // Unpack MiniGuestState: nzcv (i64[16]: N=31, Z=30, !CF=29, V=28),
+                        // pf (i64[18]: even popcount of low byte => PF=1), af (i64[19]: bit 4).
+                        let p_nzcv = em.next_tmp();
+                        let nzcv = em.next_tmp();
+                        let cf_raw = em.next_tmp();
+                        let cf_bit = em.next_tmp();
+                        let zf_raw = em.next_tmp();
+                        let zf_bit = em.next_tmp();
+                        let sf_raw = em.next_tmp();
+                        let sf_bit = em.next_tmp();
+                        let of_raw = em.next_tmp();
+                        let of_bit = em.next_tmp();
+                        let p_pf = em.next_tmp();
+                        let pf_raw = em.next_tmp();
+                        let pf_b = em.next_tmp();
+                        let pf_pop = em.next_tmp();
+                        let pf_odd = em.next_tmp();
+                        let pf_ev = em.next_tmp();
+                        let pf_64 = em.next_tmp();
+                        let pf_bit = em.next_tmp();
+                        let p_af = em.next_tmp();
+                        let af_raw = em.next_tmp();
+                        let af_bit = em.next_tmp();
+                        let r1 = em.next_tmp();
+                        let r2 = em.next_tmp();
+                        let r3 = em.next_tmp();
+                        let r4 = em.next_tmp();
+                        em.needed_intrinsics.insert("declare i8 @llvm.ctpop.i8(i8)".to_string());
+                        let _ = writeln!(em.ir, "  {p_nzcv} = getelementptr inbounds i64, ptr %state, i64 16");
+                        let _ = writeln!(em.ir, "  {nzcv} = load i64, ptr {p_nzcv}, align 8");
+                        let _ = writeln!(em.ir, "  {cf_raw} = lshr i64 {nzcv}, 29");
+                        let _ = writeln!(em.ir, "  {cf_bit} = and i64 {cf_raw}, 1");
+                        let cf_inv = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {cf_inv} = xor i64 {cf_bit}, 1");
+                        let _ = writeln!(em.ir, "  {zf_raw} = lshr i64 {nzcv}, 30");
+                        let _ = writeln!(em.ir, "  {zf_bit} = and i64 {zf_raw}, 1");
+                        let zf_sh = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {zf_sh} = shl i64 {zf_bit}, 6");
+                        let _ = writeln!(em.ir, "  {sf_raw} = lshr i64 {nzcv}, 31");
+                        let _ = writeln!(em.ir, "  {sf_bit} = and i64 {sf_raw}, 1");
+                        let sf_sh = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {sf_sh} = shl i64 {sf_bit}, 7");
+                        let _ = writeln!(em.ir, "  {of_raw} = lshr i64 {nzcv}, 28");
+                        let _ = writeln!(em.ir, "  {of_bit} = and i64 {of_raw}, 1");
+                        let of_sh = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {of_sh} = shl i64 {of_bit}, 11");
+                        let _ = writeln!(em.ir, "  {p_pf} = getelementptr inbounds i64, ptr %state, i64 18");
+                        let _ = writeln!(em.ir, "  {pf_raw} = load i64, ptr {p_pf}, align 8");
+                        let _ = writeln!(em.ir, "  {pf_b} = trunc i64 {pf_raw} to i8");
+                        let _ = writeln!(em.ir, "  {pf_pop} = call i8 @llvm.ctpop.i8(i8 {pf_b})");
+                        let _ = writeln!(em.ir, "  {pf_odd} = and i8 {pf_pop}, 1");
+                        let _ = writeln!(em.ir, "  {pf_ev} = xor i8 {pf_odd}, 1");
+                        let _ = writeln!(em.ir, "  {pf_64} = zext i8 {pf_ev} to i64");
+                        let _ = writeln!(em.ir, "  {pf_bit} = shl i64 {pf_64}, 2");
+                        let _ = writeln!(em.ir, "  {p_af} = getelementptr inbounds i64, ptr %state, i64 19");
+                        let _ = writeln!(em.ir, "  {af_raw} = load i64, ptr {p_af}, align 8");
+                        let _ = writeln!(em.ir, "  {af_bit} = and i64 {af_raw}, 16");
+                        let _ = writeln!(em.ir, "  {r1} = or i64 {cf_inv}, {pf_bit}");
+                        let _ = writeln!(em.ir, "  {r2} = or i64 {r1}, {af_bit}");
+                        let _ = writeln!(em.ir, "  {r3} = or i64 {r2}, {zf_sh}");
+                        let _ = writeln!(em.ir, "  {r4} = or i64 {r3}, {sf_sh}");
+                        let _ = writeln!(em.ir, "  {dst_var} = or i64 {r4}, {of_sh}");
+                    }
+                }
                 X86Op::Const(w, c) => {
                     if let Some(dst) = inst.dst {
                         let ty = llvm_int_ty(*w);
@@ -1235,18 +1384,20 @@ fn emit_ir_impl(
                         };
                         match order {
                             MemOrder::Relaxed => {
+                                // Unknown #106: x86-64 relaxed guest loads (including movdqu/movups) may be unaligned.
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {} = load {lty}, ptr {ptr}, align {align}{inv}",
+                                    "  {} = load {lty}, ptr {ptr}, align 1{inv}",
                                     val_name(dst)
                                 );
                             }
                             MemOrder::TsoAcquire => {
                                 if *ty == MemType::V128 {
                                     // ARM64EC LLVM 21: 128-bit atomic loads require i128 + bitcast (or volatile/relaxed).
+                                    // Unknown #106: use align 1 for unaligned x86-64 SIMD loads (movdqu/movups/movupd).
                                     let _ = writeln!(
                                         em.ir,
-                                        "  {} = load <2 x i64>, ptr {ptr}, align 16",
+                                        "  {} = load <2 x i64>, ptr {ptr}, align 1",
                                         val_name(dst)
                                     );
                                     let _ = writeln!(em.ir, "  fence acquire");
@@ -1280,12 +1431,14 @@ fn emit_ir_impl(
                     let v = val_name(*val);
                     match order {
                         MemOrder::Relaxed => {
-                            let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align {align}");
+                            // Unknown #106: x86-64 relaxed guest stores (including movdqu/movups) may be unaligned.
+                            let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
                             if *ty == MemType::V128 {
                                 let _ = writeln!(em.ir, "  fence release");
-                                let _ = writeln!(em.ir, "  store <2 x i64> {v}, ptr {ptr}, align 16");
+                                // Unknown #106: use align 1 for unaligned x86-64 SIMD stores (movdqu/movups/movupd).
+                                let _ = writeln!(em.ir, "  store <2 x i64> {v}, ptr {ptr}, align 1");
                             } else {
                                 let _ = writeln!(
                                     em.ir,
@@ -2248,6 +2401,27 @@ fn emit_ir_impl(
             }
         }
 
+        if let Some(fphi_outs) = flag_phi_preds.get(&b.id) {
+            for &(phi_dst, in_tok) in fphi_outs {
+                let origin = em.flag_origins.get(&in_tok).cloned().ok_or_else(|| {
+                    EmitError::UnsupportedOp(format!(
+                        "unresolved incoming FlagTokenId({}) for FlagPhiNode({}) in bb{}",
+                        in_tok.0, phi_dst.0, b.id.0
+                    ))
+                })?;
+                let dst_var = format!("%fphi_in_{}_{}", phi_dst.0, b.id.0);
+                let pred_mask = emit_pack_rflags_bits(
+                    &mut em.ir,
+                    &mut em.tmp_idx,
+                    &mut em.needed_intrinsics,
+                    &origin,
+                    &dst_var,
+                );
+                if let Some(m) = flag_phi_masks.get_mut(&phi_dst) {
+                    *m &= pred_mask;
+                }
+            }
+        }
         match &b.term {
             Terminator::Jump(t) => {
                 let _ = writeln!(em.ir, "  br label %{}", bb_name(*t));
@@ -2372,6 +2546,15 @@ fn emit_ir_impl(
         }
     }
 
+    for (phi_dst, have_mask) in &flag_phi_masks {
+        let need_mask = flag_phi_needed.get(phi_dst).copied().unwrap_or(0);
+        if (have_mask & need_mask) != need_mask {
+            return Err(EmitError::UnsupportedOp(format!(
+                "FlagPhiNode({}) missing required flag bits across predecessors (need={need_mask:#x}, have={have_mask:#x})",
+                phi_dst.0
+            )));
+        }
+    }
     for cb in cold_deopt_blocks {
         em.ir.push_str(&cb);
     }
