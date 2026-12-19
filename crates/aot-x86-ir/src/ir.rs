@@ -542,6 +542,16 @@ pub enum X86Op {
         dst_vec: ValueId,
         src: ValueId,
     },
+    /// SSE2 `MOVD`/`MOVQ` GPR->XMM: zero-extend i32/i64 into lane 0 of `<2 x i64>`.
+    MovGprToXmm {
+        width: Width,
+        src: ValueId,
+    },
+    /// SSE2 `MOVD`/`MOVQ` XMM->GPR: extract low i32/i64 lane from `<2 x i64>`.
+    MovXmmToGpr {
+        width: Width,
+        src: ValueId,
+    },
     /// Stage C: `REP STOSB/W/D/Q` memory fill (`dst` = RDI, `val` = AL/AX/EAX/RAX, `count` = RCX).
     RepStos {
         elem_w: Width,
@@ -699,6 +709,8 @@ impl X86Inst {
             }
             X86Op::CvtPs2Pd { src }
             | X86Op::CvtTsd2Si { src, .. }
+            | X86Op::MovGprToXmm { src, .. }
+            | X86Op::MovXmmToGpr { src, .. }
             | X86Op::X87UnaryF64 { src, .. }
             | X86Op::X87F32ToF64(src)
             | X86Op::X87F64ToF32(src)

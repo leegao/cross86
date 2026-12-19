@@ -249,37 +249,54 @@ impl C86DepsV2 {
 }
 
 static AOT_SMC_PATCHED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static AOT_SMC_PATCH_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Phase 5.4 (S3-validated): Atomically patch the first 4-byte AArch64 instruction of an
-/// invalidated AOT entry to `RET` (`0xD65F03C0`) with `dc cvau; dsb ish; ic ivau; dsb ish; isb`.
-/// Any racing thread entering the invalidated entry returns immediately with `st.next_rip == 0`
-/// and falls back cleanly to JIT with 0 happy-path SMC overhead.
+/// Phase 5.4 (S3-validated) + Phase 6.3 (Unknown #117 W^X serialization):
+/// Atomically patch the first 4-byte AArch64 instruction of an invalidated AOT entry to
+/// `RET` (`0xD65F03C0`) with `dc cvau; dsb ish; ic ivau; dsb ish; isb`.
+/// Serialized by `AOT_SMC_PATCH_LOCK` so concurrent invalidations on the same 4 KB `.text`
+/// page can never observe `old_prot == PAGE_EXECUTE_READWRITE` and leave a page permanently RWX.
 unsafe fn patch_aot_entry_ret(fn_ptr: u64) -> bool {
     if fn_ptr == 0 || (fn_ptr & 3) != 0 {
         return false;
     }
+    const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     const INSN_RET: u32 = 0xD65F_03C0;
-    let page = (fn_ptr & !0xFFF) as *mut core::ffi::c_void;
-    let Ok(old_prot) = ntdll::protect(page, 4096, PAGE_EXECUTE_READWRITE) else {
-        return false;
-    };
-    let insn_ptr = fn_ptr as *const core::sync::atomic::AtomicU32;
-    unsafe {
-        (*insn_ptr).store(INSN_RET, Ordering::Release);
-        core::arch::asm!(
-            "dc cvau, {p}",
-            "dsb ish",
-            "ic ivau, {p}",
-            "dsb ish",
-            "isb",
-            p = in(reg) fn_ptr,
-            options(nostack, preserves_flags)
-        );
+    while AOT_SMC_PATCH_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
     }
-    let _ = ntdll::protect(page, 4096, old_prot);
-    AOT_SMC_PATCHED_ENTRIES.fetch_add(1, Ordering::Relaxed);
-    true
+    let page = (fn_ptr & !0xFFF) as *mut core::ffi::c_void;
+    let patched = if let Ok(old_prot) = ntdll::protect(page, 4096, PAGE_EXECUTE_READWRITE) {
+        let insn_ptr = fn_ptr as *const core::sync::atomic::AtomicU32;
+        unsafe {
+            (*insn_ptr).store(INSN_RET, Ordering::Release);
+            core::arch::asm!(
+                "dc cvau, {p}",
+                "dsb ish",
+                "ic ivau, {p}",
+                "dsb ish",
+                "isb",
+                p = in(reg) fn_ptr,
+                options(nostack, preserves_flags)
+            );
+        }
+        let restore_prot = if old_prot == PAGE_EXECUTE_READWRITE {
+            PAGE_EXECUTE_READ
+        } else {
+            old_prot
+        };
+        let _ = ntdll::protect(page, 4096, restore_prot);
+        AOT_SMC_PATCHED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    };
+    AOT_SMC_PATCH_LOCK.store(false, Ordering::Release);
+    patched
 }
 
 struct AotModuleState {

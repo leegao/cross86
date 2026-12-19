@@ -2359,6 +2359,38 @@ fn emit_ir_impl(
                         );
                     }
                 }
+                X86Op::MovGprToXmm { width, src } => {
+                    if let Some(dst) = inst.dst {
+                        let v64 = if matches!(width, Width::W64) {
+                            val_name(*src)
+                        } else {
+                            let z = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {z} = zext i32 {} to i64", val_name(*src));
+                            z
+                        };
+                        let _ = writeln!(
+                            em.ir,
+                            "  {} = insertelement <2 x i64> zeroinitializer, i64 {v64}, i32 0",
+                            val_name(dst)
+                        );
+                    }
+                }
+                X86Op::MovXmmToGpr { width, src } => {
+                    if let Some(dst) = inst.dst {
+                        if matches!(width, Width::W64) {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {} = extractelement <2 x i64> {}, i32 0",
+                                val_name(dst),
+                                val_name(*src)
+                            );
+                        } else {
+                            let v4 = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {v4} = bitcast <2 x i64> {} to <4 x i32>", val_name(*src));
+                            let _ = writeln!(em.ir, "  {} = extractelement <4 x i32> {v4}, i32 0", val_name(dst));
+                        }
+                    }
+                }
                 X86Op::CvtSs2Sd { dst_vec, src } => {
                     if let Some(dst) = inst.dst {
                         let dv = em.next_tmp();

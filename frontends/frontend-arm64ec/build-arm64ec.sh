@@ -48,8 +48,9 @@ case "$profile" in
   dev) output_profile=debug ;;
   *) output_profile="$profile" ;;
 esac
-out="$root/target/$target/$output_profile"
-service_out="$root/target/$service_target/$output_profile/cross86-cache-service.exe"
+target_dir="${CARGO_TARGET_DIR:-$root/target}"
+out="$target_dir/$target/$output_profile"
+service_out="$target_dir/$service_target/$output_profile/cross86-cache-service.exe"
 mkdir -p "$out"
 "$arm64ec_dlltool" \
   -d "$root/frontends/frontend-arm64ec/ntdll-cross86.def" \

@@ -457,13 +457,8 @@ fn run() -> Result<(), String> {
         }
     }
     let imm_ranges = pe.immutable_va_ranges();
-    if use_v2_ir && !pe.has_writable_code_section {
-        let all_pe_vas: BTreeSet<u64> = funcs.iter().map(|f| pe.image_base + f.root_rva as u64).collect();
-        let v2_lift_cfg = aot_x86_ir::lift::LiftConfig {
-            rdata_ranges: imm_ranges.clone(),
-            known_callees: all_pe_vas,
-        };
-        let v2_rodata_slices: Vec<aot_x86_ir::jump_table::RodataSlice<'_>> = imm_ranges
+    let v2_rodata_slices: Vec<aot_x86_ir::jump_table::RodataSlice<'_>> = if use_v2_ir && !pe.has_writable_code_section {
+        imm_ranges
             .iter()
             .filter_map(|&(va_lo, va_hi)| {
                 let rva = va_lo.checked_sub(pe.image_base)? as u32;
@@ -471,8 +466,21 @@ fn run() -> Result<(), String> {
                 let bytes = pe.read_bytes_rva(rva, len)?;
                 Some(aot_x86_ir::jump_table::RodataSlice { va: va_lo, bytes })
             })
-            .collect();
-        let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let v2_lift_cfg_opt = if use_v2_ir && !pe.has_writable_code_section {
+        let all_pe_vas: BTreeSet<u64> = funcs.iter().map(|f| pe.image_base + f.root_rva as u64).collect();
+        Some(aot_x86_ir::lift::LiftConfig {
+            rdata_ranges: imm_ranges.clone(),
+            known_callees: all_pe_vas,
+        })
+    } else {
+        None
+    };
+    let v2_tso_cfg_opt = if use_v2_ir && !pe.has_writable_code_section {
+        Some(aot_x86_ir::passes::tso_relax::TsoConfig {
             has_volatile_metadata: pe.has_volatile_metadata,
             volatile_meta: if pe.has_volatile_metadata && !pe.volatile_info_ranges.is_empty() {
                 Some(aot_x86_ir::passes::tso_relax::VolatileMetaTable {
@@ -485,15 +493,29 @@ fn run() -> Result<(), String> {
             },
             hardware_tso: false,
             max_layer: tso_max_layer,
-        };
-        let v2_emit_opts = aot_llvm_v2::EmitOptions {
+        })
+    } else {
+        None
+    };
+    let v2_emit_opts_opt = if use_v2_ir && !pe.has_writable_code_section {
+        Some(aot_llvm_v2::EmitOptions {
             triple: target_triple.to_string(),
             cpu: "generic".to_string(),
             features: target_features.to_string(),
             opt_level: opt_level.clamp(0, 3) as u8,
             flush_state_on_deopt: false,
             eh_spec: None,
-        };
+        })
+    } else {
+        None
+    };
+    if use_v2_ir && !pe.has_writable_code_section && sharded {
+        eprintln!("[v2] sharded streaming mode (Unknown #118): lifting & emitting per shard on the fly (0 full-binary IR retention)");
+    }
+    if use_v2_ir && !pe.has_writable_code_section && !sharded {
+        let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
+        let v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
+        let v2_emit_opts = v2_emit_opts_opt.as_ref().unwrap();
         let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut v2_lifted_rvas: Vec<u32> = Vec::new();
         let mut v2_lifted_fns: Vec<(u32, u64, String, aot_x86_ir::X86Function)> = Vec::new();
@@ -519,9 +541,9 @@ fn run() -> Result<(), String> {
             };
             let guest_va = pe.image_base + root_rva as u64;
             let sym = format!("c86_aot_fn_{root_rva:08x}");
-            match aot_x86_ir::lift::lift_function_with_rodata(&sym, guest_va, bytes, &v2_lift_cfg, &v2_rodata_slices) {
+            match aot_x86_ir::lift::lift_function_with_rodata(&sym, guest_va, bytes, v2_lift_cfg, &v2_rodata_slices) {
                 Ok(mut v2_fn) => {
-                    aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);
+                    aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, v2_tso_cfg);
                     v2_lifted_fns.push((root_rva, guest_va, sym, v2_fn));
                 }
                 Err(e) => {
@@ -664,7 +686,7 @@ fn run() -> Result<(), String> {
             eprintln!("[v2] fallback ({cnt}x): {reason}");
         }
     }
-    if !use_aot_jit && enable_direct_calls && !pe.has_writable_code_section {
+    if !use_aot_jit && enable_direct_calls && !pe.has_writable_code_section && !(use_v2_ir && sharded) {
         for f in &funcs {
             let root_rva = f.root_rva;
             if !bisect.allows(root_rva) {
@@ -807,6 +829,10 @@ fn run() -> Result<(), String> {
         v2_lifted_ir: &v2_lifted_ir,
         v2_intrinsics: &v2_intrinsics,
         v2_direct_call_edges: &v2_direct_call_edges,
+        v2_lift_cfg: v2_lift_cfg_opt.as_ref(),
+        v2_rodata_slices: &v2_rodata_slices,
+        v2_tso_cfg: v2_tso_cfg_opt.as_ref(),
+        v2_emit_opts: v2_emit_opts_opt.as_ref(),
         fast_specs: &fast_specs,
         fast_callees: &fast_callees,
         sym_to_fast_spec: &sym_to_fast_spec,
@@ -1331,6 +1357,10 @@ struct ShardCompileContext<'a> {
     v2_lifted_ir: &'a BTreeMap<u64, String>,
     v2_intrinsics: &'a BTreeSet<String>,
     v2_direct_call_edges: &'a BTreeMap<u32, Vec<u32>>,
+    v2_lift_cfg: Option<&'a aot_x86_ir::lift::LiftConfig>,
+    v2_rodata_slices: &'a [aot_x86_ir::jump_table::RodataSlice<'a>],
+    v2_tso_cfg: Option<&'a aot_x86_ir::passes::tso_relax::TsoConfig>,
+    v2_emit_opts: Option<&'a aot_llvm_v2::EmitOptions>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
     fast_callees: &'a BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>,
     sym_to_fast_spec: &'a BTreeMap<String, aot_cfg::FastAbiSpec>,
@@ -1444,6 +1474,8 @@ fn compile_shard(
 
 
     let mut shard_defined_syms: BTreeSet<String> = BTreeSet::new();
+    let mut shard_v2_intrinsics: BTreeSet<String> = BTreeSet::new();
+    let empty_v2_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
     let shard_vas: BTreeSet<u64> = chunk
         .iter()
         .map(|f| ctx.pe.image_base + f.root_rva as u64)
@@ -1513,6 +1545,53 @@ fn compile_shard(
                 param_ret_desc: emitted_shape_desc,
             });
             continue;
+        } else if ctx.sharded && ctx.use_v2_ir && !ctx.pe.has_writable_code_section {
+            if f.spans.len() == 1 {
+                if let (Some(lcfg), Some(tcfg), Some(eopts)) =
+                    (ctx.v2_lift_cfg, ctx.v2_tso_cfg, ctx.v2_emit_opts)
+                {
+                    let (beg, end) = f.spans[0];
+                    if let Some(bytes) = ctx.pe.read_bytes_rva(beg, end.saturating_sub(beg) as usize) {
+                        if let Ok(mut v2_fn) = aot_x86_ir::lift::lift_function_with_rodata(
+                            &sym,
+                            guest_va,
+                            bytes,
+                            lcfg,
+                            ctx.v2_rodata_slices,
+                        ) {
+                            aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, tcfg);
+                            if let Ok((fn_ir, intrs, needs_deopt)) =
+                                aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                                    &v2_fn,
+                                    &sym,
+                                    eopts,
+                                    true,
+                                    &empty_v2_callees,
+                                )
+                            {
+                                if !needs_deopt || ctx.v2_deopt {
+                                    ir.push_str(&fn_ir);
+                                    ir.push('\n');
+                                    shard_v2_intrinsics.extend(intrs);
+                                    flags |= AOT_FLAG_NATIVE_BODY;
+                                    native_count += 1;
+                                    emitted_entry_sym = Some(sym.clone());
+                                    shard_defined_syms.insert(sym.clone());
+                                    entries.push(MetaEntry {
+                                        guest_rva: root_rva,
+                                        guest_size,
+                                        flags,
+                                        sym: emitted_entry_sym,
+                                        shape_id: emitted_shape_id,
+                                        param_ret_desc: emitted_shape_desc,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let lifted_owned;
         let meta_owned;
@@ -1782,7 +1861,11 @@ fn compile_shard(
             if ir.contains("@llvm.aarch64.dmb") {
                 let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
             }
-            append_dedup_v2_intrinsics(&mut ir, ctx.v2_intrinsics);
+            if ctx.sharded && ctx.use_v2_ir {
+                append_dedup_v2_intrinsics(&mut ir, &shard_v2_intrinsics);
+            } else {
+                append_dedup_v2_intrinsics(&mut ir, ctx.v2_intrinsics);
+            }
             let compile_out = aot_llvm_sys::compile_ir_ex(
                 &ir,
                 ctx.target_triple,

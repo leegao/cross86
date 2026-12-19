@@ -824,6 +824,7 @@ pub fn lift_function_with_rodata(
         .map(|(pos, (id, _, _))| (*id, pos))
         .collect();
     let bb_slices: Vec<&[Instruction]> = bb_insts.iter().map(|(_, _, sl)| sl.as_slice()).collect();
+    let has_std = bb_insts.iter().any(|(_, _, sl)| sl.iter().any(|i| i.mnemonic() == Mnemonic::Std));
     let mut bb_succs: Vec<Vec<usize>> = vec![Vec::new(); bb_insts.len()];
     for (pos, (_, _, insts)) in bb_insts.iter().enumerate() {
         let mut succ = Vec::new();
@@ -910,7 +911,9 @@ pub fn lift_function_with_rodata(
         }
 
         let mut term: Option<Terminator> = None;
-        let mut df_known_zero = false;
+        // Windows x64 ABI guarantees DF=0 on function entry and across ABI calls;
+        // assume DF=0 unless the function contains an explicit `STD` instruction.
+        let mut df_known_zero = !has_std;
         let mut captured_switch_idx: BTreeMap<u64, ValueId> = BTreeMap::new();
 
         for inst in insts {
@@ -2260,6 +2263,80 @@ pub fn lift_function_with_rodata(
                         })?;
                         let val = builder.read_xmm_or_mem_v128(&inst, 1)?;
                         builder.write_xmm(dst_x, val);
+                    }
+                }
+                Mnemonic::Movq | Mnemonic::Movd => {
+                    let (w, fp_w) = if m == Mnemonic::Movq {
+                        (Width::W64, FpWidth::F64)
+                    } else {
+                        (Width::W32, FpWidth::F32)
+                    };
+                    let op0_xmm = if inst.op_kind(0) == OpKind::Register {
+                        decode_xmm(inst.op_register(0))
+                    } else {
+                        None
+                    };
+                    let op1_xmm = if inst.op_kind(1) == OpKind::Register {
+                        decode_xmm(inst.op_register(1))
+                    } else {
+                        None
+                    };
+                    if let Some(dst_x) = op0_xmm {
+                        if let Some(src_x) = op1_xmm {
+                            let sv = builder.read_xmm(src_x);
+                            let (lo, _) = builder.emit(
+                                Some(w),
+                                false,
+                                X86Op::MovXmmToGpr { width: w, src: sv },
+                                rip,
+                            );
+                            let (res, _) = builder.emit(
+                                Some(Width::W128),
+                                false,
+                                X86Op::MovGprToXmm { width: w, src: lo.unwrap() },
+                                rip,
+                            );
+                            builder.write_xmm(dst_x, res.unwrap());
+                        } else if inst.op_kind(1) == OpKind::Memory {
+                            let val = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                            builder.write_xmm(dst_x, val);
+                        } else {
+                            let gv = builder.read_operand(&inst, 1, w)?;
+                            let (res, _) = builder.emit(
+                                Some(Width::W128),
+                                false,
+                                X86Op::MovGprToXmm { width: w, src: gv },
+                                rip,
+                            );
+                            builder.write_xmm(dst_x, res.unwrap());
+                        }
+                    } else if let Some(src_x) = op1_xmm {
+                        let sv = builder.read_xmm(src_x);
+                        if inst.op_kind(0) == OpKind::Memory {
+                            let (addr, prov) = builder.build_mem_addr(&inst)?;
+                            builder.emit(
+                                None,
+                                false,
+                                X86Op::StoreScalarFp {
+                                    fp_w,
+                                    addr,
+                                    val: sv,
+                                    prov,
+                                    order: MemOrder::TsoRelease,
+                                },
+                                rip,
+                            );
+                        } else {
+                            let (gv, _) = builder.emit(
+                                Some(w),
+                                false,
+                                X86Op::MovXmmToGpr { width: w, src: sv },
+                                rip,
+                            );
+                            builder.write_operand(&inst, 0, w, gv.unwrap())?;
+                        }
+                    } else {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
                     }
                 }
                 Mnemonic::Movss | Mnemonic::Movsd => {
