@@ -1,10 +1,11 @@
-name: AOT Benchmark (aot-jit vs aot-llvm-O2)
+name: AOT Benchmark (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2)
 
-# Benchmarks a Windows test .exe when compiled and executed under both:
+# Benchmarks a Windows test .exe when compiled and executed under:
 #   - aot-jit (`--backend=aot-jit`)
 #   - aot-llvm-O2 (`--backend=llvm --opt=2`)
+#   - aot-llvmv2-O2 (`--backend=v2 --opt=2`)
 #
-# Both modes are executed sequentially on the same `ubuntu-24.04-arm` runner
+# All modes are executed sequentially on the same `ubuntu-24.04-arm` runner
 # to eliminate cross-runner variance, and a side-by-side comparison table
 # (compile time, DLL size, per-iteration & summary runtime) is written to
 # the workflow step summary.
@@ -299,7 +300,7 @@ jobs:
           retention-days: 7
 
   benchmark:
-    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (aot-jit vs aot-llvm-O2)
+    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2)
     needs: [build-aot-compiler, aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -361,6 +362,12 @@ jobs:
           name: benchmark-aot-aot-llvm-O2
           path: aot_artifacts/aot-llvm-O2
 
+      - name: Download aot-llvmv2-O2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-aot-aot-llvmv2-O2
+          path: aot_artifacts/aot-llvmv2-O2
+
       - name: Fetch and unpack DroidDeck-Proton 11-11.9
         run: |
           PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
@@ -417,7 +424,7 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run benchmarks (aot-jit vs aot-llvm-O2)
+      - name: Run benchmarks (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2)
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -478,6 +485,7 @@ jobs:
 
           run_mode "aot-jit"
           run_mode "aot-llvm-O2"
+          run_mode "aot-llvmv2-O2"
 
           kill "$XVFB_PID" 2>/dev/null || true
 
@@ -495,7 +503,7 @@ jobs:
           exe_name = os.environ["EXE_NAME"]
           exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
-          modes = ["aot-jit", "aot-llvm-O2"]
+          modes = ["aot-jit", "aot-llvm-O2", "aot-llvmv2-O2"]
           results = {}
 
           for mode in modes:
@@ -532,9 +540,13 @@ jobs:
 
           jit_med = results["aot-jit"]["median"]
           llvm_med = results["aot-llvm-O2"]["median"]
+          llvmv2_med = results["aot-llvmv2-O2"]["median"]
+          print("")
           if llvm_med > 0:
-              ratio = jit_med / llvm_med
-              print(f"\n**Median runtime ratio (`aot-jit` / `aot-llvm-O2`):** `{ratio:.3f}x`")
+              print(f"**Median runtime ratio (`aot-jit` / `aot-llvm-O2`):** `{jit_med / llvm_med:.3f}x`")
+              print(f"**Median runtime ratio (`aot-llvmv2-O2` / `aot-llvm-O2`):** `{llvmv2_med / llvm_med:.3f}x`")
+          if llvmv2_med > 0:
+              print(f"**Median runtime ratio (`aot-jit` / `aot-llvmv2-O2`):** `{jit_med / llvmv2_med:.3f}x`")
           PY
 
       - name: Upload benchmark logs and results
