@@ -180,6 +180,108 @@ const _: () = {
     assert!(core::mem::offset_of!(MiniGuestState, xmm) == 0xc0);
 };
 
+
+/// Phase 5.4: `.c86deps` v2 binary per-4KB-page dependency index entry (12 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct C86DepsPageEntry {
+    guest_page_idx: u32,
+    start_off: u32,
+    count: u32,
+}
+
+/// Zero-allocation view into a loaded `.aot.dll`'s `.c86deps` v2 section (`C86D`, version=2).
+#[derive(Clone, Copy)]
+struct C86DepsV2 {
+    pages_ptr: *const C86DepsPageEntry,
+    num_pages: usize,
+    indices_ptr: *const u32,
+    num_indices: usize,
+}
+unsafe impl Send for C86DepsV2 {}
+unsafe impl Sync for C86DepsV2 {}
+
+impl C86DepsV2 {
+    unsafe fn parse(base: *const u8, size: usize) -> Option<Self> {
+        if base.is_null() || size < 16 {
+            return None;
+        }
+        unsafe {
+            let magic = core::slice::from_raw_parts(base, 4);
+            if magic != b"C86D" {
+                return None;
+            }
+            let version = base.add(4).cast::<u32>().read_unaligned();
+            if version != 2 {
+                return None;
+            }
+            let num_pages = base.add(8).cast::<u32>().read_unaligned() as usize;
+            let num_indices = base.add(12).cast::<u32>().read_unaligned() as usize;
+            let pages_bytes = num_pages.checked_mul(12)?;
+            let indices_bytes = num_indices.checked_mul(4)?;
+            let total = 16usize.checked_add(pages_bytes)?.checked_add(indices_bytes)?;
+            if total > size {
+                return None;
+            }
+            Some(Self {
+                pages_ptr: base.add(16).cast::<C86DepsPageEntry>(),
+                num_pages,
+                indices_ptr: base.add(16 + pages_bytes).cast::<u32>(),
+                num_indices,
+            })
+        }
+    }
+
+    /// O(log P) binary search for dependent `.c86meta` entry indices on `guest_page_idx`.
+    fn indices_for_page(&self, guest_page_idx: u32) -> &[u32] {
+        let pages = unsafe { core::slice::from_raw_parts(self.pages_ptr, self.num_pages) };
+        let Ok(pos) = pages.binary_search_by_key(&guest_page_idx, |e| e.guest_page_idx) else {
+            return &[];
+        };
+        let entry = pages[pos];
+        let start = entry.start_off as usize;
+        let end = start.saturating_add(entry.count as usize);
+        if end > self.num_indices {
+            return &[];
+        }
+        unsafe { core::slice::from_raw_parts(self.indices_ptr.add(start), entry.count as usize) }
+    }
+}
+
+static AOT_SMC_PATCHED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Phase 5.4 (S3-validated): Atomically patch the first 4-byte AArch64 instruction of an
+/// invalidated AOT entry to `RET` (`0xD65F03C0`) with `dc cvau; dsb ish; ic ivau; dsb ish; isb`.
+/// Any racing thread entering the invalidated entry returns immediately with `st.next_rip == 0`
+/// and falls back cleanly to JIT with 0 happy-path SMC overhead.
+unsafe fn patch_aot_entry_ret(fn_ptr: u64) -> bool {
+    if fn_ptr == 0 || (fn_ptr & 3) != 0 {
+        return false;
+    }
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const INSN_RET: u32 = 0xD65F_03C0;
+    let page = (fn_ptr & !0xFFF) as *mut core::ffi::c_void;
+    let Ok(old_prot) = ntdll::protect(page, 4096, PAGE_EXECUTE_READWRITE) else {
+        return false;
+    };
+    let insn_ptr = fn_ptr as *const core::sync::atomic::AtomicU32;
+    unsafe {
+        (*insn_ptr).store(INSN_RET, Ordering::Release);
+        core::arch::asm!(
+            "dc cvau, {p}",
+            "dsb ish",
+            "ic ivau, {p}",
+            "dsb ish",
+            "isb",
+            p = in(reg) fn_ptr,
+            options(nostack, preserves_flags)
+        );
+    }
+    let _ = ntdll::protect(page, 4096, old_prot);
+    AOT_SMC_PATCHED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 struct AotModuleState {
     guest_base: u64,
     guest_size: u64,
@@ -194,6 +296,8 @@ struct AotModuleState {
     native_count: usize,
     /// Monotonically incremented on any SMC invalidation overlapping this module (M3.3c).
     smc_epoch: AtomicU64,
+    /// Phase 5.4: Optional `.c86deps` v2 binary per-4KB-page dependency index.
+    deps: Option<C86DepsV2>,
     /// Atomic per-entry SMC invalidation bitset (1 bit per `.c86meta` entry; 1 = invalidated).
     invalid_bits: Box<[AtomicU64]>,
     /// Lock-free 256-entry direct-mapped cache: `(rva as u64) | (((idx + 1) as u64) << 32)`.
@@ -469,7 +573,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
 
     let dll_base = hmod as u64;
     let base_ptr = dll_base as *const u8;
-    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size) = unsafe {
+    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2) = unsafe {
         let mz = base_ptr.cast::<u16>().read();
         if mz != 0x5a4d {
             if is_aot_strict() {
@@ -504,6 +608,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         let mut meta: *const C86MetaHeader = core::ptr::null();
         let mut text: u64 = 0;
         let mut llvm_st: Option<&[u8]> = None;
+        let mut deps_v2: Option<C86DepsV2> = None;
         let mut pdata_rva: u32 = 0;
         let mut pdata_size: u32 = 0;
         for i in 0..num_sec {
@@ -517,6 +622,8 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 text = dll_base + vaddr;
             } else if name == b".llvm_st" && vsize > 0 {
                 llvm_st = Some(core::slice::from_raw_parts(base_ptr.add(vaddr as usize), vsize));
+            } else if name == b".c86deps" && vsize >= 16 {
+                deps_v2 = C86DepsV2::parse(base_ptr.add(vaddr as usize), vsize);
             } else if &name[..6] == b".pdata" && vsize > 0 {
                 pdata_rva = vaddr as u32;
                 pdata_size = vsize as u32;
@@ -542,7 +649,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 b"c86_ext_call_handler_ptr",
                 cross86_aot_to_jit_bridge as *const () as u64,
             );
-        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size)
+        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
         crate::deopt_unwinder::parse_concatenated_llvm_stackmaps_to_c86deopt(raw, dll_base)
@@ -743,6 +850,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         entry_count,
         native_count: native_cnt,
         smc_epoch: AtomicU64::new(0),
+        deps: deps_v2,
         invalid_bits: inv_vec.into_boxed_slice(),
         fast_cache,
     })
@@ -833,32 +941,66 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
                 module_touched = true;
                 let rva_start = start.saturating_sub(mod_start) as u32;
                 let rva_end = end.min(mod_end).saturating_sub(mod_start) as u32;
-                for idx in 0..m.entry_count {
-                    let (e_start, e_end) = match m.table {
+                let invalidate_entry = |idx: usize, newly_invalidated: &mut u64| {
+                    if idx >= m.entry_count {
+                        return;
+                    }
+                    let (e_start, aot_fn_addr) = match m.table {
                         C86MetaTable::V1 { entries_ptr } => {
                             let e = unsafe { entries_ptr.add(idx).read() };
-                            (e.guest_rva, e.guest_rva.saturating_add(e.guest_size.max(1)))
+                            (e.guest_rva, e.aot_fn)
                         }
                         C86MetaTable::V2 { entries_ptr, .. } => {
                             let e = unsafe { entries_ptr.add(idx).read() };
-                            // V2 entries are sorted by guest_rva; bound conservatively by next entry or page
-                            let next_rva = if idx + 1 < m.entry_count {
-                                unsafe { entries_ptr.add(idx + 1).read().guest_rva }
+                            let fn_va = if e.aot_body_rva != 0 {
+                                m.dll_base.wrapping_add(e.aot_body_rva as u64)
                             } else {
-                                m.guest_size as u32
+                                0
                             };
-                            (e.guest_rva, next_rva.max(e.guest_rva.saturating_add(1)))
+                            (e.guest_rva, fn_va)
                         }
                     };
-                    if e_end > rva_start && e_start < rva_end {
-                        let word = idx >> 6;
-                        let mask = 1u64 << (idx & 63);
-                        let prev = m.invalid_bits[word].fetch_or(mask, Ordering::AcqRel);
-                        if (prev & mask) == 0 {
-                            newly_invalidated += 1;
+                    let word = idx >> 6;
+                    let mask = 1u64 << (idx & 63);
+                    let prev = m.invalid_bits[word].fetch_or(mask, Ordering::AcqRel);
+                    if (prev & mask) == 0 {
+                        *newly_invalidated += 1;
+                        if aot_fn_addr != 0 {
+                            unsafe { let _ = patch_aot_entry_ret(aot_fn_addr); }
                         }
-                        let cslot_idx = ((e_start >> 2) as usize) & (FAST_CACHE_SIZE - 1);
-                        m.fast_cache[cslot_idx].store(0, Ordering::Release);
+                    }
+                    let cslot_idx = ((e_start >> 2) as usize) & (FAST_CACHE_SIZE - 1);
+                    m.fast_cache[cslot_idx].store(0, Ordering::Release);
+                };
+                if let Some(ref deps) = m.deps {
+                    // Phase 5.4: O(log P + K) per-4KB-page dependency invalidation.
+                    let pg_start = rva_start >> 12;
+                    let pg_end = rva_end.saturating_sub(1) >> 12;
+                    for pg in pg_start..=pg_end {
+                        for &raw_idx in deps.indices_for_page(pg) {
+                            invalidate_entry(raw_idx as usize, &mut newly_invalidated);
+                        }
+                    }
+                } else {
+                    for idx in 0..m.entry_count {
+                        let (e_start, e_end) = match m.table {
+                            C86MetaTable::V1 { entries_ptr } => {
+                                let e = unsafe { entries_ptr.add(idx).read() };
+                                (e.guest_rva, e.guest_rva.saturating_add(e.guest_size.max(1)))
+                            }
+                            C86MetaTable::V2 { entries_ptr, .. } => {
+                                let e = unsafe { entries_ptr.add(idx).read() };
+                                let next_rva = if idx + 1 < m.entry_count {
+                                    unsafe { entries_ptr.add(idx + 1).read().guest_rva }
+                                } else {
+                                    m.guest_size as u32
+                                };
+                                (e.guest_rva, next_rva.max(e.guest_rva.saturating_add(1)))
+                            }
+                        };
+                        if e_end > rva_start && e_start < rva_end {
+                            invalidate_entry(idx, &mut newly_invalidated);
+                        }
                     }
                 }
             }
@@ -871,8 +1013,8 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
                 let mut msg = String::new();
                 let _ = write!(
                     &mut msg,
-                    "AOT SMC invalidate: mod_base={:#x} range={:?} newly_invalidated={} smc_epoch={} total_invalidated={}",
-                    m.guest_base, range, newly_invalidated, new_epoch, total
+                    "AOT SMC invalidate: mod_base={:#x} range={:?} newly_invalidated={} smc_epoch={} total_invalidated={} patched_entries={}",
+                    m.guest_base, range, newly_invalidated, new_epoch, total, AOT_SMC_PATCHED_ENTRIES.load(Ordering::Relaxed)
                 );
                 ntdll::debug_print(&msg);
             }

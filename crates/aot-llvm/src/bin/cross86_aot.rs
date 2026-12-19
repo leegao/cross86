@@ -201,6 +201,7 @@ fn run() -> Result<(), String> {
     let mut v2_deopt = false;
     let mut use_aot_jit = false;
     let mut use_v2_ir = false;
+    let mut use_v2_native_eh = false;
     let mut v2_max_funcs: Option<usize> = None;
     let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
@@ -260,6 +261,8 @@ fn run() -> Result<(), String> {
         } else if a == "--backend=v2" {
             use_aot_jit = false;
             use_v2_ir = true;
+        } else if a == "--v2-native-eh" {
+            use_v2_native_eh = true;
         } else if let Some(v) = a.strip_prefix("--v2-max-funcs=") {
             v2_max_funcs = Some(v.parse().map_err(|_| format!("invalid --v2-max-funcs='{v}'"))?);
         } else if let Some(v) = a.strip_prefix("--v2-exclude-rva=") {
@@ -488,6 +491,7 @@ fn run() -> Result<(), String> {
             features: target_features.to_string(),
             opt_level: opt_level.clamp(0, 3) as u8,
             flush_state_on_deopt: false,
+            eh_spec: None,
         };
         let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut v2_lifted_rvas: Vec<u32> = Vec::new();
@@ -543,11 +547,59 @@ fn run() -> Result<(), String> {
         } else {
             BTreeMap::new()
         };
+        let (eh_audit, eh_parsed_map) = aot_cfg::eh_lsda::parse_all_pe_eh(&pe);
+        let mut v2_eh_specs: BTreeMap<u32, aot_llvm_v2::EhSpec> = BTreeMap::new();
+        if use_v2_native_eh && eh_audit.eh_annotated > 0 {
+            for (beg_rva, parsed) in &eh_parsed_map {
+                let personality = match parsed.personality {
+                    aot_cfg::eh_lsda::PersonalityKind::GxxPersonalitySeh0 => aot_llvm_v2::EhPersonality::GxxSeh0,
+                    aot_cfg::eh_lsda::PersonalityKind::CSpecificHandler => aot_llvm_v2::EhPersonality::CSpecificHandler,
+                    aot_cfg::eh_lsda::PersonalityKind::CxxFrameHandler3 => aot_llvm_v2::EhPersonality::CxxFrameHandler3,
+                    aot_cfg::eh_lsda::PersonalityKind::CxxFrameHandler4 => aot_llvm_v2::EhPersonality::CxxFrameHandler4,
+                    aot_cfg::eh_lsda::PersonalityKind::Unknown(_) => continue,
+                };
+                let call_sites = parsed
+                    .call_sites
+                    .iter()
+                    .filter(|cs| cs.landing_pad_rva != 0)
+                    .map(|cs| aot_llvm_v2::EhCallSiteSpec {
+                        try_start_va: pe.image_base + cs.try_start_rva as u64,
+                        try_end_va: pe.image_base + cs.try_end_rva as u64,
+                        landing_pad_va: pe.image_base + cs.landing_pad_rva as u64,
+                        is_cleanup_only: cs.is_cleanup_only,
+                    })
+                    .collect();
+                v2_eh_specs.insert(
+                    *beg_rva,
+                    aot_llvm_v2::EhSpec {
+                        personality,
+                        call_sites,
+                    },
+                );
+            }
+        }
+        if eh_audit.eh_annotated > 0 {
+            eprintln!(
+                "[v2] EH LSDA audit: {}/{} EH funcs parsed ({} call sites; native-eh={}, attached={})",
+                eh_audit.parsed_ok,
+                eh_audit.eh_annotated,
+                eh_audit.total_call_sites,
+                use_v2_native_eh,
+                v2_eh_specs.len()
+            );
+        }
         for (root_rva, guest_va, sym, v2_fn) in active_v2_fns {
+            let fn_emit_opts = if let Some(spec) = v2_eh_specs.get(root_rva) {
+                let mut opts = v2_emit_opts.clone();
+                opts.eh_spec = Some(spec.clone());
+                opts
+            } else {
+                v2_emit_opts.clone()
+            };
             match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
                 v2_fn,
                 sym,
-                &v2_emit_opts,
+                &fn_emit_opts,
                 true,
                 &v2_fast_callees,
             ) {

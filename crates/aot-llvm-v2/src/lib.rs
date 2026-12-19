@@ -57,6 +57,58 @@ pub fn host_supports_rcpc2() -> bool {
     }
 }
 
+
+/// Phase 5.2: ARM64EC exception personality routine for zero-cost `invoke`/`landingpad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EhPersonality {
+    /// MinGW/GCC SEH Itanium-over-SEH (`@__gxx_personality_seh0`).
+    GxxSeh0,
+    /// MSVC SEH (`@__C_specific_handler`).
+    CSpecificHandler,
+    /// MSVC C++ EH v3 (`@__CxxFrameHandler3`).
+    CxxFrameHandler3,
+    /// MSVC C++ EH v4 (`@__CxxFrameHandler4`).
+    CxxFrameHandler4,
+}
+
+impl EhPersonality {
+    pub fn llvm_symbol(self) -> &'static str {
+        match self {
+            EhPersonality::GxxSeh0 => "__gxx_personality_seh0",
+            EhPersonality::CSpecificHandler => "__C_specific_handler",
+            EhPersonality::CxxFrameHandler3 => "__CxxFrameHandler3",
+            EhPersonality::CxxFrameHandler4 => "__CxxFrameHandler4",
+        }
+    }
+    pub fn uses_win_funclet(self) -> bool {
+        !matches!(self, EhPersonality::GxxSeh0)
+    }
+}
+
+/// Phase 5.2: Single `try` interval -> `landing_pad` extracted from x64 LSDA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EhCallSiteSpec {
+    pub try_start_va: u64,
+    pub try_end_va: u64,
+    pub landing_pad_va: u64,
+    pub is_cleanup_only: bool,
+}
+
+/// Phase 5.2: Per-function EH specification attached to `EmitOptions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EhSpec {
+    pub personality: EhPersonality,
+    pub call_sites: Vec<EhCallSiteSpec>,
+}
+
+impl EhSpec {
+    pub fn find_site(&self, guest_rip: u64) -> Option<&EhCallSiteSpec> {
+        self.call_sites
+            .iter()
+            .find(|cs| guest_rip >= cs.try_start_va && guest_rip < cs.try_end_va)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub triple: String,
@@ -66,6 +118,8 @@ pub struct EmitOptions {
     /// When `true` (used by `aot_crosscheck` harness without stackmap unwinder),
     /// cold `#DE` deopt trap blocks flush `deopt.live_gprs` to `%state` before `@__c86_deopt_exit`.
     pub flush_state_on_deopt: bool,
+    /// Phase 5.2: Optional x64 LSDA exception-handling spec for zero-cost `invoke`/`landingpad`.
+    pub eh_spec: Option<EhSpec>,
 }
 
 impl Default for EmitOptions {
@@ -76,6 +130,7 @@ impl Default for EmitOptions {
             features: "+lse".to_string(),
             opt_level: 2,
             flush_state_on_deopt: false,
+            eh_spec: None,
         }
     }
 }
@@ -676,7 +731,15 @@ fn emit_ir_impl(
             if !omit_header {
                 let _ = writeln!(em.ir, "target triple = \"{}\"\n", opts.triple);
             }
-            let _ = writeln!(em.ir, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable {{");
+            let pers_clause = match &opts.eh_spec {
+                Some(eh) => {
+                    let sym = eh.personality.llvm_symbol();
+                    em.needed_intrinsics.insert(format!("declare i32 @{sym}(...)"));
+                    format!(" personality ptr @{sym}")
+                }
+                None => String::new(),
+            };
+            let _ = writeln!(em.ir, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable{pers_clause} {{");
         }
         EmitMode::V2FastInner { sig } => {
             let mut params: Vec<String> = Vec::new();
@@ -715,7 +778,20 @@ fn emit_ir_impl(
             let n_splits: usize = b
                 .insts
                 .iter()
-                .map(|i| block_split_count(&i.op))
+                .map(|i| {
+                    let base = block_split_count(&i.op);
+                    let eh_split = if let Some(eh) = &opts.eh_spec {
+                        let is_ext_call = matches!(
+                            &i.op,
+                            X86Op::CallExternal { .. }
+                            | X86Op::CallDirect { .. }
+                        );
+                        if is_ext_call && eh.find_site(i.guest_rip).is_some() { 1 } else { 0 }
+                    } else {
+                        0
+                    };
+                    base + eh_split
+                })
                 .sum();
             let lbl = if n_splits == 0 {
                 bb_name(b.id)
@@ -2392,7 +2468,46 @@ fn emit_ir_impl(
                         }
                         let tgt = em.next_tmp();
                         let _ = writeln!(em.ir, "  {tgt} = add i64 %image_slide, {}", *target_va as i64);
-                        let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
+                        if let Some(eh) = &opts.eh_spec {
+                            if let Some(site) = eh.find_site(inst.guest_rip) {
+                                local_split_idx += 1;
+                                let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                                let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  invoke void @__c86_ext_call(i64 {tgt}, ptr %state) to label %{cont_lbl} unwind label %{lpad_lbl}"
+                                );
+                                let _ = writeln!(em.ir, "{cont_lbl}:");
+                                let mut lp = String::new();
+                                let _ = writeln!(lp, "{lpad_lbl}:");
+                                if eh.personality.uses_win_funclet() {
+                                    let _ = writeln!(lp, "  %eh_pad_{local_split_idx} = cleanuppad within none []");
+                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{local_split_idx} unwind to caller");
+                                } else {
+                                    let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
+                                    let _ = writeln!(lp, "  %eh_v_{local_split_idx} = landingpad {{ ptr, i32 }} {clause}");
+                                    if site.landing_pad_va != 0 {
+                                        em.needs_deopt_decl = true;
+                                        let _ = writeln!(lp, "  %eh_exc_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 0");
+                                        let _ = writeln!(lp, "  %eh_sel_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 1");
+                                        let _ = writeln!(lp, "  %eh_exc64_{local_split_idx} = ptrtoint ptr %eh_exc_{local_split_idx} to i64");
+                                        let _ = writeln!(lp, "  %eh_sel64_{local_split_idx} = zext i32 %eh_sel_{local_split_idx} to i64");
+                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{local_split_idx}, ptr %state, align 8");
+                                        let _ = writeln!(lp, "  %eh_prdx_{local_split_idx} = getelementptr inbounds i64, ptr %state, i64 2");
+                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{local_split_idx}, ptr %eh_prdx_{local_split_idx}, align 8");
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                        let _ = writeln!(lp, "  unreachable");
+                                    } else {
+                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{local_split_idx}");
+                                    }
+                                }
+                                cold_deopt_blocks.push(lp);
+                            } else {
+                                let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
+                            }
+                        } else {
+                            let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
+                        }
                         let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
                         em.call_sources.insert(tok, CallResultSource::FromState);
                     } else {
@@ -2435,7 +2550,47 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
                         let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
                     }
-                    let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {}, ptr %state)", val_name(*target));
+                    let tgt_ext = val_name(*target);
+                        if let Some(eh) = &opts.eh_spec {
+                            if let Some(site) = eh.find_site(inst.guest_rip) {
+                                local_split_idx += 1;
+                                let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                                let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  invoke void @__c86_ext_call(i64 {tgt_ext}, ptr %state) to label %{cont_lbl} unwind label %{lpad_lbl}"
+                                );
+                                let _ = writeln!(em.ir, "{cont_lbl}:");
+                                let mut lp = String::new();
+                                let _ = writeln!(lp, "{lpad_lbl}:");
+                                if eh.personality.uses_win_funclet() {
+                                    let _ = writeln!(lp, "  %eh_pad_{local_split_idx} = cleanuppad within none []");
+                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{local_split_idx} unwind to caller");
+                                } else {
+                                    let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
+                                    let _ = writeln!(lp, "  %eh_v_{local_split_idx} = landingpad {{ ptr, i32 }} {clause}");
+                                    if site.landing_pad_va != 0 {
+                                        em.needs_deopt_decl = true;
+                                        let _ = writeln!(lp, "  %eh_exc_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 0");
+                                        let _ = writeln!(lp, "  %eh_sel_{local_split_idx} = extractvalue {{ ptr, i32 }} %eh_v_{local_split_idx}, 1");
+                                        let _ = writeln!(lp, "  %eh_exc64_{local_split_idx} = ptrtoint ptr %eh_exc_{local_split_idx} to i64");
+                                        let _ = writeln!(lp, "  %eh_sel64_{local_split_idx} = zext i32 %eh_sel_{local_split_idx} to i64");
+                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{local_split_idx}, ptr %state, align 8");
+                                        let _ = writeln!(lp, "  %eh_prdx_{local_split_idx} = getelementptr inbounds i64, ptr %state, i64 2");
+                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{local_split_idx}, ptr %eh_prdx_{local_split_idx}, align 8");
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                        let _ = writeln!(lp, "  unreachable");
+                                    } else {
+                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{local_split_idx}");
+                                    }
+                                }
+                                cold_deopt_blocks.push(lp);
+                            } else {
+                                let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt_ext}, ptr %state)");
+                            }
+                        } else {
+                            let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt_ext}, ptr %state)");
+                        }
                     let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
                     em.call_sources.insert(tok, CallResultSource::FromState);
                 }
@@ -2715,6 +2870,22 @@ fn emit_ir_impl(
 }
 
 /// Compiles a verified `X86Function` through LLVM 21 `-O2` to an ARM64EC COFF object.
+
+pub fn compile_ir_to_arm64ec_obj(ir: &str, opts: &EmitOptions) -> Result<Vec<u8>, EmitError> {
+    aot_llvm_sys::init_aarch64();
+    let compiled = aot_llvm_sys::compile_ir_ex(
+        ir,
+        &opts.triple,
+        &opts.cpu,
+        &opts.features,
+        opts.opt_level as i32,
+        false,
+        true,
+    )
+    .map_err(EmitError::LlvmCompileFailed)?;
+    Ok(compiled.object_bytes)
+}
+
 pub fn compile_function_arm64ec(
     func: &X86Function,
     opts: &EmitOptions,
@@ -3059,5 +3230,90 @@ mod tests {
 {disasm}");
         assert!(disasm.contains("fneg"), "expected native AArch64 fneg:
 {disasm}");
+    }
+
+    /// Phase 5.2 end-to-end: Zero-cost native C++ EH (`invoke` / `landingpad` via x64 LSDA).
+    /// Verifies that attaching `__gxx_personality_seh0` + `try`/`landingpad` emits LLVM
+    /// `invoke ... unwind label %eh_lpad_*`, compiles cleanly at `-O2` ARM64EC with
+    /// 0 forbidden EC registers, and adds **0 happy-path instructions** before `ret`.
+    #[test]
+    fn phase5_2_zero_cost_invoke_landingpad_has_zero_happy_path_bloat() {
+        // sub rsp, 0x28; call rel32 (+0x1000); add rsp, 0x28; ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0x00, 0x10, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let mut func =
+            lift_function("eh_try_fn", 0x14000a000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+
+        // 1. Baseline (no EH)
+        let opts_no_eh = EmitOptions::default();
+        let (ir_no_eh, _, _) =
+            emit_guest_context_function_ir(&func, "eh_try_no_eh", &opts_no_eh, false)
+                .expect("emit no_eh");
+        let obj_no_eh = compile_ir_to_arm64ec_obj(&ir_no_eh, &opts_no_eh).expect("compile no_eh");
+        let dis_no_eh = disassemble_coff(&obj_no_eh, "eh_try_no_eh");
+        assert_zero_forbidden_ec_regs(&dis_no_eh);
+
+        // 2. With Phase 5.2 zero-cost EH (`__gxx_personality_seh0`)
+        let opts_eh = EmitOptions {
+            eh_spec: Some(EhSpec {
+                personality: EhPersonality::GxxSeh0,
+                call_sites: vec![EhCallSiteSpec {
+                    try_start_va: 0x14000a004,
+                    try_end_va: 0x14000a009,
+                    landing_pad_va: 0x14000a020,
+                    is_cleanup_only: true,
+                }],
+            }),
+            ..Default::default()
+        };
+        let (ir_eh, _, _) =
+            emit_guest_context_function_ir(&func, "eh_try_with_eh", &opts_eh, false)
+                .expect("emit with_eh");
+        assert!(ir_eh.contains("personality ptr @__gxx_personality_seh0"), "missing personality:
+{ir_eh}");
+        assert!(ir_eh.contains("invoke void @__c86_ext_call"), "missing invoke:
+{ir_eh}");
+        assert!(ir_eh.contains("landingpad { ptr, i32 } cleanup"), "missing landingpad:
+{ir_eh}");
+
+        let obj_eh = compile_ir_to_arm64ec_obj(&ir_eh, &opts_eh).expect("compile with_eh");
+        let dis_eh = disassemble_coff(&obj_eh, "eh_try_with_eh");
+        assert_zero_forbidden_ec_regs(&dis_eh);
+
+        // Count happy-path instructions up to and including the first `ret` instruction!
+        let happy_insns = |dis: &str| -> usize {
+            let mut in_text = false;
+            let mut n = 0;
+            for l in dis.lines() {
+                if l.starts_with("Disassembly of section ") {
+                    in_text = l.contains(".text:");
+                    continue;
+                }
+                if !in_text {
+                    continue;
+                }
+                let p: Vec<&str> = l.trim().split_whitespace().collect();
+                if p.len() >= 3 && p[0].ends_with(':') {
+                    n += 1;
+                    if p[2] == "ret" {
+                        break;
+                    }
+                }
+            }
+            n
+        };
+        let h_no_eh = happy_insns(&dis_no_eh);
+        let h_eh = happy_insns(&dis_eh);
+        eprintln!("[aot-llvm-v2] Phase 5.2 EH happy-path insns: no_eh={h_no_eh}, with_eh={h_eh}");
+        assert_eq!(h_no_eh, h_eh, "EH must add 0 happy-path instructions!
+NO_EH:
+{dis_no_eh}
+WITH_EH:
+{dis_eh}");
     }
 }

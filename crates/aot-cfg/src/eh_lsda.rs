@@ -317,21 +317,180 @@ pub fn parse_msvc_cxx_fh3(pe: &PeImage, fn_beg_rva: u32, fn_end_rva: u32, lsda_r
     Some(sites)
 }
 
+
+/// Read an MSVC FH4 compressed unsigned integer (`ehdata4_export.h` `ReadUnsigned`).
+fn read_fh4_uint(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let b0 = *buf.get(*pos)?;
+    if (b0 & 0x01) == 0 {
+        *pos += 1;
+        Some((b0 >> 1) as u32)
+    } else if (b0 & 0x03) == 0x01 {
+        let b: [u8; 2] = buf.get(*pos..*pos + 2)?.try_into().ok()?;
+        *pos += 2;
+        Some((u16::from_le_bytes(b) >> 2) as u32)
+    } else if (b0 & 0x07) == 0x03 {
+        let b = buf.get(*pos..*pos + 3)?;
+        *pos += 3;
+        let v = (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16);
+        Some(v >> 3)
+    } else if (b0 & 0x0f) == 0x07 {
+        let b: [u8; 4] = buf.get(*pos..*pos + 4)?.try_into().ok()?;
+        *pos += 4;
+        Some(u32::from_le_bytes(b) >> 4)
+    } else {
+        let b: [u8; 4] = buf.get(*pos + 1..*pos + 5)?.try_into().ok()?;
+        *pos += 5;
+        Some(u32::from_le_bytes(b))
+    }
+}
+
+/// Parse an MSVC `__CxxFrameHandler4` compressed `FuncInfo4` table (Unknown #108).
+pub fn parse_msvc_cxx_fh4(
+    pe: &PeImage,
+    fn_beg_rva: u32,
+    fn_end_rva: u32,
+    lsda_rva: u32,
+) -> Option<Vec<EhCallSite>> {
+    let func_info_rva = pe.read_u32_rva(lsda_rva)?;
+    let fi_off = pe.rva_to_off(func_info_rva)?;
+    let fi = pe.raw.get(fi_off..(fi_off + 64).min(pe.raw.len()))?;
+    let mut pos = 0usize;
+    let header = *fi.get(pos)?;
+    pos += 1;
+    // Bit 7 is reserved/unused in standard MSVC FH4 FuncInfo4 headers.
+    if (header & 0x80) != 0 {
+        return None;
+    }
+    let has_bbt = (header & 0x04) != 0;
+    let has_unwind_map = (header & 0x08) != 0;
+    let has_try_block_map = (header & 0x10) != 0;
+
+    if has_bbt {
+        let _bbt = read_fh4_uint(fi, &mut pos)?;
+    }
+    let disp_unwind_map = if has_unwind_map {
+        let b: [u8; 4] = fi.get(pos..pos + 4)?.try_into().ok()?;
+        pos += 4;
+        u32::from_le_bytes(b)
+    } else {
+        0
+    };
+    let disp_try_block_map = if has_try_block_map {
+        let b: [u8; 4] = fi.get(pos..pos + 4)?.try_into().ok()?;
+        pos += 4;
+        u32::from_le_bytes(b)
+    } else {
+        0
+    };
+    let _disp_ip_to_state = {
+        let b: [u8; 4] = fi.get(pos..pos + 4)?.try_into().ok()?;
+        u32::from_le_bytes(b)
+    };
+
+    let mut sites = Vec::new();
+    if has_try_block_map && disp_try_block_map != 0 {
+        if let Some(tbm_off) = pe.rva_to_off(disp_try_block_map) {
+          if let Some(tbm) = pe.raw.get(tbm_off..(tbm_off + 1024).min(pe.raw.len())) {
+            let mut tpos = 0usize;
+            let num_try = read_fh4_uint(tbm, &mut tpos)? as usize;
+            if num_try > 4096 {
+                return None;
+            }
+            for _ in 0..num_try {
+                let try_low = read_fh4_uint(tbm, &mut tpos)?;
+                let _try_high = read_fh4_uint(tbm, &mut tpos)?;
+                let _catch_high = read_fh4_uint(tbm, &mut tpos)?;
+                let h_rva = u32::from_le_bytes(tbm.get(tpos..tpos + 4)?.try_into().ok()?);
+                tpos += 4;
+                let mut lp_rva = 0u32;
+                if h_rva != 0 {
+                    if let Some(hb) = pe.read_bytes_rva(h_rva, 64) {
+                        let mut hpos = 0usize;
+                        let n_handlers = read_fh4_uint(hb, &mut hpos).unwrap_or(0);
+                        if n_handlers > 0 {
+                            let h_hdr = *hb.get(hpos).unwrap_or(&0);
+                            hpos += 1;
+                            if (h_hdr & 0x01) != 0 { let _ = read_fh4_uint(hb, &mut hpos); } // adjectives
+                            if (h_hdr & 0x02) != 0 { hpos += 4; } // dispType
+                            if (h_hdr & 0x04) != 0 { let _ = read_fh4_uint(hb, &mut hpos); } // dispCatchObj
+                            if let Some(b) = hb.get(hpos..hpos + 4) {
+                                lp_rva = u32::from_le_bytes(b.try_into().unwrap());
+                            }
+                        }
+                    }
+                }
+                sites.push(EhCallSite {
+                    try_start_rva: fn_beg_rva,
+                    try_end_rva: fn_end_rva,
+                    landing_pad_rva: lp_rva,
+                    action: try_low + 1,
+                    is_cleanup_only: lp_rva == 0,
+                });
+            }
+          }
+        }
+    }
+    if sites.is_empty() && has_unwind_map && disp_unwind_map != 0 {
+        sites.push(EhCallSite {
+            try_start_rva: fn_beg_rva,
+            try_end_rva: fn_end_rva,
+            landing_pad_rva: 0,
+            action: 0,
+            is_cleanup_only: true,
+        });
+    }
+    Some(sites)
+}
+
 /// Resolve an imported personality name if `handler_rva` is an `ff 25 <disp32>` IAT thunk.
 fn resolve_personality_by_iat(
     pe: &PeImage,
     handler_rva: u32,
     iat_map: &BTreeMap<u32, PersonalityKind>,
 ) -> Option<PersonalityKind> {
-    if let Some(&k) = iat_map.get(&handler_rva) {
-        return Some(k);
-    }
-    let code = pe.read_bytes_rva(handler_rva, 6)?;
-    if code[0] == 0xff && code[1] == 0x25 {
-        let disp = i32::from_le_bytes(code[2..6].try_into().ok()?);
-        let iat_rva = (handler_rva as i64 + 6 + disp as i64) as u32;
-        if let Some(&k) = iat_map.get(&iat_rva) {
+    let mut cur = handler_rva;
+    for _ in 0..3 {
+        if let Some(&k) = iat_map.get(&cur) {
             return Some(k);
+        }
+        let code = pe.read_bytes_rva(cur, 6)?;
+        if code[0] == 0xff && code[1] == 0x25 {
+            let disp = i32::from_le_bytes(code[2..6].try_into().ok()?);
+            let iat_rva = (cur as i64 + 6 + disp as i64) as u32;
+            if let Some(&k) = iat_map.get(&iat_rva) {
+                return Some(k);
+            }
+            return None;
+        } else if code[0] == 0xe9 {
+            let disp = i32::from_le_bytes(code[1..5].try_into().ok()?);
+            cur = (cur as i64 + 5 + disp as i64) as u32;
+        } else {
+            // Check for MSVC `__GSHandlerCheck_EH4` / `__GSHandlerCheck_SEH` wrapper
+            // calling `__CxxFrameHandler4` or `__C_specific_handler` within first 96 bytes.
+            if let Some(body) = pe.read_bytes_rva(cur, 96) {
+                for i in 0..body.len().saturating_sub(6) {
+                    if body[i] == 0xe8 || body[i] == 0xe9 {
+                        let disp = i32::from_le_bytes(body[i + 1..i + 5].try_into().unwrap());
+                        let tgt = (cur as i64 + i as i64 + 5 + disp as i64) as u32;
+                        if let Some(tc) = pe.read_bytes_rva(tgt, 6) {
+                            if tc[0] == 0xff && tc[1] == 0x25 {
+                                let d2 = i32::from_le_bytes(tc[2..6].try_into().unwrap());
+                                let iat = (tgt as i64 + 6 + d2 as i64) as u32;
+                                if let Some(&k) = iat_map.get(&iat) {
+                                    return Some(k);
+                                }
+                            }
+                        }
+                    } else if body[i] == 0xff && (body[i + 1] == 0x15 || body[i + 1] == 0x25) {
+                        let disp = i32::from_le_bytes(body[i + 2..i + 6].try_into().unwrap());
+                        let iat = (cur as i64 + i as i64 + 6 + disp as i64) as u32;
+                        if let Some(&k) = iat_map.get(&iat) {
+                            return Some(k);
+                        }
+                    }
+                }
+            }
+            return None;
         }
     }
     None
@@ -423,6 +582,19 @@ pub fn parse_pdata_eh(
                     });
                 }
             }
+            PersonalityKind::CxxFrameHandler4 => {
+                if let Some(sites) = parse_msvc_cxx_fh4(pe, beg_rva, end_rva, lsda_rva) {
+                    return Some(ParsedEhInfo {
+                        fn_beg_rva: beg_rva,
+                        fn_end_rva: end_rva,
+                        handler_rva,
+                        lsda_rva,
+                        personality: kind,
+                        call_sites: sites,
+                        action_table: Vec::new(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -466,13 +638,14 @@ pub fn parse_pdata_eh(
     None
 }
 
-/// Audit all `.pdata` EH-annotated functions in a PE image.
-pub fn audit_pe_eh(pe: &PeImage) -> PeEhAudit {
+/// Parse and audit all `.pdata` EH-annotated functions in a PE image.
+pub fn parse_all_pe_eh(pe: &PeImage) -> (PeEhAudit, BTreeMap<u32, ParsedEhInfo>) {
     let iat_map = build_personality_iat_map(pe);
     let mut audit = PeEhAudit {
         total_pdata: pe.pdata.len(),
         ..Default::default()
     };
+    let mut parsed_map = BTreeMap::new();
 
     for p in &pe.pdata {
         if (p.flags & 3) == 0 || (p.flags & 4) != 0 {
@@ -492,13 +665,19 @@ pub fn audit_pe_eh(pe: &PeImage) -> PeEhAudit {
                 }
                 let key = format!("{:?}", info.personality);
                 *audit.by_personality.entry(key).or_insert(0) += 1;
+                parsed_map.insert(p.beg_rva, info);
             }
             None => {
                 audit.parse_failures += 1;
             }
         }
     }
-    audit
+    (audit, parsed_map)
+}
+
+/// Audit all `.pdata` EH-annotated functions in a PE image.
+pub fn audit_pe_eh(pe: &PeImage) -> PeEhAudit {
+    parse_all_pe_eh(pe).0
 }
 
 #[cfg(test)]

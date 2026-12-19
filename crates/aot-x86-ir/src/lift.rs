@@ -260,10 +260,12 @@ struct SsaBuilder<'a> {
     block_out_gpr: BTreeMap<BlockId, BTreeMap<Gpr, ValueId>>,
     block_out_xmm: BTreeMap<BlockId, BTreeMap<Xmm, ValueId>>,
     block_out_flags: BTreeMap<BlockId, FlagTokenId>,
+    block_out_x87: BTreeMap<BlockId, Vec<ValueId>>,
     /// Per-block entry placeholder phis (pruned if trivial/unused).
     block_in_gpr: BTreeMap<BlockId, BTreeMap<Gpr, ValueId>>,
     block_in_xmm: BTreeMap<BlockId, BTreeMap<Xmm, ValueId>>,
     block_in_flags: BTreeMap<BlockId, FlagTokenId>,
+    block_in_x87: BTreeMap<BlockId, Vec<ValueId>>,
     /// Current block state during lifting.
     cur_gpr: BTreeMap<Gpr, ValueId>,
     cur_xmm: BTreeMap<Xmm, ValueId>,
@@ -786,9 +788,11 @@ pub fn lift_function_with_rodata(
         block_out_gpr: BTreeMap::new(),
         block_out_xmm: BTreeMap::new(),
         block_out_flags: BTreeMap::new(),
+        block_out_x87: BTreeMap::new(),
         block_in_gpr: BTreeMap::new(),
         block_in_xmm: BTreeMap::new(),
         block_in_flags: BTreeMap::new(),
+        block_in_x87: BTreeMap::new(),
         cur_gpr: BTreeMap::new(),
         cur_xmm: BTreeMap::new(),
         cur_flags: FlagTokenId(0),
@@ -813,13 +817,66 @@ pub fn lift_function_with_rodata(
         builder.block_in_flags.insert(*bb_id, in_fl);
     }
 
+    // 3b. Phase 5.3: Forward static-depth x87 analysis for cross-BB x87 SSA PHIs.
+    let bb_id_to_pos: BTreeMap<BlockId, usize> = bb_insts
+        .iter()
+        .enumerate()
+        .map(|(pos, (id, _, _))| (*id, pos))
+        .collect();
+    let bb_slices: Vec<&[Instruction]> = bb_insts.iter().map(|(_, _, sl)| sl.as_slice()).collect();
+    let mut bb_succs: Vec<Vec<usize>> = vec![Vec::new(); bb_insts.len()];
+    for (pos, (_, _, insts)) in bb_insts.iter().enumerate() {
+        let mut succ = Vec::new();
+        if let Some(last) = insts.last() {
+            let m = last.mnemonic();
+            if m == Mnemonic::Jmp {
+                if matches!(last.op_kind(0), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16) {
+                    if let Some(&tid) = rip_to_bb.get(&last.near_branch_target()) {
+                        if let Some(&tpos) = bb_id_to_pos.get(&tid) { succ.push(tpos); }
+                    }
+                } else if let Some(sw) = switches.get(&last.ip()) {
+                    for &t in &sw.targets {
+                        if let Some(&tid) = rip_to_bb.get(&t) {
+                            if let Some(&tpos) = bb_id_to_pos.get(&tid) { succ.push(tpos); }
+                        }
+                    }
+                    if let Some(&did) = rip_to_bb.get(&sw.default_rip) {
+                        if let Some(&dpos) = bb_id_to_pos.get(&did) { succ.push(dpos); }
+                    }
+                }
+            } else if jcc_to_cond(m).is_some() {
+                if let Some(&tid) = rip_to_bb.get(&last.near_branch_target()) {
+                    if let Some(&tpos) = bb_id_to_pos.get(&tid) { succ.push(tpos); }
+                }
+                if pos + 1 < bb_insts.len() { succ.push(pos + 1); }
+            } else if !matches!(m, Mnemonic::Ret | Mnemonic::Ud2 | Mnemonic::Int3) {
+                if pos + 1 < bb_insts.len() { succ.push(pos + 1); }
+            }
+        } else if pos + 1 < bb_insts.len() {
+            succ.push(pos + 1);
+        }
+        bb_succs[pos] = succ;
+    }
+    let x87_analysis = crate::x87::analyze_x87_stack_depth(&bb_slices, &bb_succs);
+    if x87_analysis.uses_x87 && !x87_analysis.is_ssa_eligible() {
+        return Err(LiftError::UnsupportedMnemonic { rip: entry_rip, mnemonic: Mnemonic::Fld });
+    }
+    for (pos, (bb_id, _, _)) in bb_insts.iter().enumerate() {
+        let d = x87_analysis.bb_entry_depth.get(pos).and_then(|x| *x).unwrap_or(0).max(0) as usize;
+        let mut in_x87 = Vec::with_capacity(d);
+        for _ in 0..d {
+            in_x87.push(builder.func.alloc_value());
+        }
+        builder.block_in_x87.insert(*bb_id, in_x87);
+    }
+
     // 4. Lift each basic block.
     for (bb_pos, (bb_id, bb_rip, insts)) in bb_insts.iter().enumerate() {
         builder.cur_insts.clear();
         builder.cur_gpr = builder.block_in_gpr[bb_id].clone();
         builder.cur_xmm = builder.block_in_xmm[bb_id].clone();
         builder.cur_flags = builder.block_in_flags[bb_id];
-        builder.cur_x87.clear();
+        builder.cur_x87 = builder.block_in_x87[bb_id].clone();
 
         // Entry block defines architectural entry GPRs, XMMs & EntryFlags.
         if *bb_id == BlockId(0) {
@@ -2672,6 +2729,7 @@ pub fn lift_function_with_rodata(
         builder.block_out_gpr.insert(*bb_id, builder.cur_gpr.clone());
         builder.block_out_xmm.insert(*bb_id, builder.cur_xmm.clone());
         builder.block_out_flags.insert(*bb_id, builder.cur_flags);
+        builder.block_out_x87.insert(*bb_id, builder.cur_x87.clone());
 
         builder.func.blocks.push(BasicBlock {
             id: *bb_id,
@@ -2724,6 +2782,21 @@ pub fn lift_function_with_rodata(
                 width: Width::W128,
                 incoming,
             });
+        }
+        if let Some(in_x87) = builder.block_in_x87.get(&b.id) {
+            for (slot, &dst) in in_x87.iter().enumerate() {
+                if r_preds.iter().all(|p| builder.block_out_x87.get(p).map(|v| v.len() > slot).unwrap_or(false)) {
+                    let incoming: Vec<(BlockId, ValueId)> = r_preds
+                        .iter()
+                        .map(|&p| (p, builder.block_out_x87[&p][slot]))
+                        .collect();
+                    b.phis.push(PhiNode {
+                        dst,
+                        width: Width::W64,
+                        incoming,
+                    });
+                }
+            }
         }
         let fdst = builder.block_in_flags[&b.id];
         let fincoming: Vec<(BlockId, FlagTokenId)> = r_preds
@@ -3268,5 +3341,21 @@ mod tests {
         assert!(insts.iter().any(|i| matches!(i.op, X86Op::PackedFp { op: FpBinOp::Add, fp_w: FpWidth::F32, .. })));
         assert!(insts.iter().any(|i| matches!(i.op, X86Op::StoreScalarFp { fp_w: FpWidth::F32, .. })));
         assert!(insts.iter().any(|i| matches!(i.op, X86Op::FpCmp { fp_w: FpWidth::F32, .. })));
+    }
+
+    #[test]
+    fn phase5_3_x87_cross_bb_phi_lifts_and_verifies() {
+        // fld qword ptr [rcx] (dd 01)
+        // test edx, edx       (85 d2)
+        // jz +2               (74 02)
+        // fchs                (d9 e0)
+        // fstp qword ptr [rcx](dd 19)
+        // ret                 (c3)
+        let code: &[u8] = &[0xdd, 0x01, 0x85, 0xd2, 0x74, 0x02, 0xd9, 0xe0, 0xdd, 0x19, 0xc3];
+        let mut func = lift_function("x87_diamond", 0x14000b000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        verify_function(&func).expect("verify x87 diamond");
+        let has_merge_phi = func.blocks.iter().any(|b| !b.phis.is_empty());
+        assert!(has_merge_phi, "expected cross-BB x87 SSA phi at merge block");
     }
 }
