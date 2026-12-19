@@ -11,11 +11,19 @@
 //!   `!invariant.load !{}` on `ImmutableRdata`) vs `load atomic ... acquire` /
 //!   `store atomic ... release` / `seq_cst`.
 
+mod fast_abi;
+mod flags;
+mod string_helpers;
+
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, V2FastCallee};
+use flags::{emit_eval_cond_i1, FlagOrigin};
+use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use aot_x86_ir::{
-    AddrExpr, AluKind, BitOpKind, BlockId, CondCode, DeoptState, FenceKind, FlagTokenId,
+    AddrExpr, AluKind, BitOpKind, BlockId, DeoptState, FenceKind, FlagTokenId,
     FpBinOp, FpWidth, Gpr, MemOrder, MemProvenance, MemType, Terminator, ValueId, VecBitOp,
     VerifyError, Width, X86Function, X86Op, Xmm, verify_function,
 };
@@ -76,28 +84,6 @@ fn bb_name(b: BlockId) -> String {
     format!("bb{}", b.0)
 }
 
-#[derive(Debug, Clone)]
-enum FlagOrigin {
-    Cmp { width: Width, lhs: ValueId, rhs: ValueId },
-    Test { width: Width, lhs: ValueId, rhs: ValueId },
-    ResultZero { width: Width, res: ValueId },
-    FpCmp { fp_w: FpWidth, lhs: ValueId, rhs: ValueId },
-}
-
-fn cond_to_fcmp(cc: CondCode) -> Option<&'static str> {
-    Some(match cc {
-        CondCode::E => "oeq",
-        CondCode::Ne => "une",
-        CondCode::B => "ult",
-        CondCode::Ae => "oge",
-        CondCode::Be => "ule",
-        CondCode::A => "ogt",
-        CondCode::P => "uno",
-        CondCode::Np => "ord",
-        _ => return None,
-    })
-}
-
 fn fp_binop_llvm(op: FpBinOp) -> &'static str {
     match op {
         FpBinOp::Add => "fadd",
@@ -107,170 +93,15 @@ fn fp_binop_llvm(op: FpBinOp) -> &'static str {
     }
 }
 
-fn cond_to_icmp(cc: CondCode) -> Option<&'static str> {
-    Some(match cc {
-        CondCode::E => "eq",
-        CondCode::Ne => "ne",
-        CondCode::B => "ult",
-        CondCode::Ae => "uge",
-        CondCode::Be => "ule",
-        CondCode::A => "ugt",
-        CondCode::L => "slt",
-        CondCode::Ge => "sge",
-        CondCode::Le => "sle",
-        CondCode::G => "sgt",
-        _ => return None,
-    })
-}
-
-/// Signature descriptor for an intra-module `aot-llvm-v2` fast-ABI (`fastcc`) callee.
-#[derive(Debug, Clone)]
-pub struct V2FastCallee {
-    pub sym: String,
-    pub needs_state: bool,
-    pub entry_gprs: Vec<Gpr>,
-    pub entry_xmms: Vec<Xmm>,
-    pub out_gprs: Vec<Gpr>,
-    pub out_xmms: Vec<Xmm>,
-}
-
-impl V2FastCallee {
-    pub fn ret_ty(&self) -> String {
-        let mut fields: Vec<&'static str> = Vec::new();
-        for _ in &self.out_gprs {
-            fields.push("i64");
+fn splits_block(op: &X86Op) -> bool {
+    match op {
+        X86Op::Div { .. } => true,
+        X86Op::AtomicCmpxchg { width, .. } | X86Op::AtomicXadd { width, .. } => {
+            *width != Width::W8
         }
-        for _ in &self.out_xmms {
-            fields.push("<2 x i64>");
-        }
-        if fields.is_empty() {
-            "void".to_string()
-        } else if fields.len() == 1 {
-            fields[0].to_string()
-        } else {
-            format!("{{ {} }}", fields.join(", "))
-        }
+        _ => false,
     }
 }
-
-/// Computes whether `func` qualifies for an intra-module `fastcc` v2->v2 inner body.
-pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCallee> {
-    let mut entry_gprs_set: BTreeSet<Gpr> = BTreeSet::new();
-    let mut entry_xmms_set: BTreeSet<Xmm> = BTreeSet::new();
-    let mut out_gprs_set: BTreeSet<Gpr> = BTreeSet::new();
-    let mut out_xmms_set: BTreeSet<Xmm> = BTreeSet::new();
-    let mut needs_state = false;
-    let mut has_ret = false;
-
-    for b in &func.blocks {
-        for inst in &b.insts {
-            match &inst.op {
-                X86Op::EntryGpr(g) => { entry_gprs_set.insert(*g); }
-                X86Op::EntryXmm(x) => { entry_xmms_set.insert(*x); }
-                X86Op::CallExternal { .. } => { needs_state = true; }
-                X86Op::Lea(addr)
-                | X86Op::Load { addr, .. }
-                | X86Op::Store { addr, .. }
-                | X86Op::LoadScalarFp { addr, .. }
-                | X86Op::StoreScalarFp { addr, .. }
-                | X86Op::AtomicCmpxchg { addr, .. }
-                | X86Op::AtomicXadd { addr, .. } => {
-                    if addr.seg_gs || addr.rip_rel {
-                        needs_state = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Terminator::Ret { out_gprs, out_xmms, .. } = &b.term {
-            has_ret = true;
-            for &(g, _) in out_gprs {
-                out_gprs_set.insert(g);
-            }
-            for &(x, _) in out_xmms {
-                out_xmms_set.insert(x);
-            }
-        }
-    }
-    if !has_ret {
-        return None;
-    }
-    let max_in_gprs = if needs_state { 7 } else { 8 };
-    if entry_gprs_set.len() > max_in_gprs
-        || entry_xmms_set.len() > 8
-        || out_gprs_set.len() > 8
-        || out_xmms_set.len() > 8
-    {
-        return None;
-    }
-    Some(V2FastCallee {
-        sym: sym.to_string(),
-        needs_state,
-        entry_gprs: entry_gprs_set.into_iter().collect(),
-        entry_xmms: entry_xmms_set.into_iter().collect(),
-        out_gprs: out_gprs_set.into_iter().collect(),
-        out_xmms: out_xmms_set.into_iter().collect(),
-    })
-}
-
-const REP_MOVSB_HELPER_IR: &str = r#"define internal fastcc void @__c86_v2_rep_movsb(i64 %dst, i64 %src, i64 %cnt) nounwind uwtable {
-entry:
-  %z = icmp eq i64 %cnt, 0
-  br i1 %z, label %done, label %chk
-chk:
-  %d1 = sub i64 %dst, %src
-  %d2 = sub i64 %src, %dst
-  %ok1 = icmp uge i64 %d1, %cnt
-  %ok2 = icmp uge i64 %d2, %cnt
-  %no_ov = and i1 %ok1, %ok2
-  br i1 %no_ov, label %fast, label %slow
-fast:
-  %dp = inttoptr i64 %dst to ptr
-  %sp = inttoptr i64 %src to ptr
-  call void @llvm.memcpy.p0.p0.i64(ptr %dp, ptr %sp, i64 %cnt, i1 false)
-  ret void
-slow:
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %slow ], [ %inext, %loop ]
-  %sa = add i64 %src, %i
-  %da = add i64 %dst, %i
-  %sp2 = inttoptr i64 %sa to ptr
-  %dp2 = inttoptr i64 %da to ptr
-  %b = load i8, ptr %sp2, align 1
-  store i8 %b, ptr %dp2, align 1
-  %inext = add nuw i64 %i, 1
-  %cont = icmp ult i64 %inext, %cnt
-  br i1 %cont, label %loop, label %done
-done:
-  ret void
-}"#;
-
-const REP_SCASB_HELPER_IR: &str = r#"define internal fastcc i64 @__c86_v2_rep_scasb(i64 %dst, i8 %val, i64 %cnt, i1 %rep_ne) nounwind uwtable {
-entry:
-  %z = icmp eq i64 %cnt, 0
-  br i1 %z, label %done0, label %loop
-done0:
-  ret i64 0
-loop:
-  %rem = phi i64 [ %cnt, %entry ], [ %rem1, %next ]
-  %ptr = phi i64 [ %dst, %entry ], [ %ptr1, %next ]
-  %p = inttoptr i64 %ptr to ptr
-  %b = load i8, ptr %p, align 1
-  %eq = icmp eq i8 %b, %val
-  %stop = select i1 %rep_ne, i1 %eq, i1 false
-  %neq = xor i1 %eq, true
-  %stop2 = select i1 %rep_ne, i1 %stop, i1 %neq
-  %rem1 = sub i64 %rem, 1
-  %ptr1 = add i64 %ptr, 1
-  %done_cnt = icmp eq i64 %rem1, 0
-  %exit = or i1 %stop2, %done_cnt
-  br i1 %exit, label %retblk, label %next
-next:
-  br label %loop
-retblk:
-  ret i64 %rem1
-}"#;
 
 #[derive(Debug, Clone)]
 enum CallResultSource {
@@ -570,7 +401,7 @@ fn emit_ir_impl(
                     X86Op::Cmp { width, lhs, rhs } => {
                         em.flag_origins.insert(
                             fdef,
-                            FlagOrigin::Cmp {
+                            FlagOrigin::Sub {
                                 width: *width,
                                 lhs: *lhs,
                                 rhs: *rhs,
@@ -587,11 +418,87 @@ fn emit_ir_impl(
                             },
                         );
                     }
-                    X86Op::Alu { width, .. }
-                    | X86Op::Shift { width, .. }
-                    | X86Op::BitOp { width, .. }
-                    | X86Op::AtomicCmpxchg { width, .. }
-                    | X86Op::AtomicXadd { width, .. } => {
+                    X86Op::AtomicCmpxchg { width, expected, .. } => {
+                        if let Some(res) = inst.dst {
+                            em.flag_origins.insert(
+                                fdef,
+                                FlagOrigin::Sub {
+                                    width: *width,
+                                    lhs: *expected,
+                                    rhs: res,
+                                },
+                            );
+                        }
+                    }
+                    X86Op::AtomicXadd { width, delta, .. } => {
+                        if let Some(old) = inst.dst {
+                            em.flag_origins.insert(
+                                fdef,
+                                FlagOrigin::Xadd {
+                                    width: *width,
+                                    old,
+                                    delta: *delta,
+                                },
+                            );
+                        }
+                    }
+                    X86Op::Alu { kind, width, lhs, rhs, .. } => {
+                        if let Some(res) = inst.dst {
+                            let origin = match kind {
+                                AluKind::Add => FlagOrigin::Add {
+                                    width: *width,
+                                    lhs: *lhs,
+                                    rhs: rhs.unwrap_or(*lhs),
+                                    res,
+                                },
+                                AluKind::Sub => FlagOrigin::Sub {
+                                    width: *width,
+                                    lhs: *lhs,
+                                    rhs: rhs.unwrap_or(*lhs),
+                                },
+                                AluKind::Neg => FlagOrigin::Neg {
+                                    width: *width,
+                                    src: *lhs,
+                                    res,
+                                },
+                                AluKind::And | AluKind::Or | AluKind::Xor => FlagOrigin::Logic {
+                                    width: *width,
+                                    res,
+                                },
+                                AluKind::Inc => FlagOrigin::IncDec {
+                                    width: *width,
+                                    is_inc: true,
+                                    res,
+                                },
+                                AluKind::Dec => FlagOrigin::IncDec {
+                                    width: *width,
+                                    is_inc: false,
+                                    res,
+                                },
+                                _ => FlagOrigin::ResultZero {
+                                    width: *width,
+                                    res,
+                                },
+                            };
+                            em.flag_origins.insert(fdef, origin);
+                        }
+                    }
+                    X86Op::BitOp { kind, width, src } => {
+                        if let Some(res) = inst.dst {
+                            let origin = match kind {
+                                BitOpKind::Bsf | BitOpKind::Bsr => FlagOrigin::BitScan {
+                                    width: *width,
+                                    src: *src,
+                                },
+                                _ => FlagOrigin::ResultZero {
+                                    width: *width,
+                                    res,
+                                },
+                            };
+                            em.flag_origins.insert(fdef, origin);
+                        }
+                    }
+                    X86Op::Shift { width, .. } => {
                         if let Some(res) = inst.dst {
                             em.flag_origins.insert(
                                 fdef,
@@ -710,7 +617,52 @@ fn emit_ir_impl(
         EmitMode::StandaloneSsa => false,
     };
 
+    // Precompute each block's LLVM exit label so PHI nodes match predecessors even
+    // when inline `X86Op::Div` or unaligned-safe atomics split a block (Unknown #88/#92).
+    let block_exit_labels: BTreeMap<BlockId, String> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            let n_splits = b
+                .insts
+                .iter()
+                .filter(|i| splits_block(&i.op))
+                .count();
+            let lbl = if n_splits == 0 {
+                bb_name(b.id)
+            } else {
+                format!("{}_s_{}", bb_name(b.id), n_splits)
+            };
+            (b.id, lbl)
+        })
+        .collect();
+
+    // Count emitted CFG edge multiplicity `(pred, succ)` so LLVM PHIs match
+    // duplicate switch-case or cond-branch edges (Unknown #97).
+    let mut edge_multiplicity: BTreeMap<(BlockId, BlockId), usize> = BTreeMap::new();
     for b in &func.blocks {
+        match &b.term {
+            Terminator::Jump(t) => {
+                *edge_multiplicity.entry((b.id, *t)).or_insert(0) += 1;
+            }
+            Terminator::CondBranch { then_bb, else_bb, .. } => {
+                *edge_multiplicity.entry((b.id, *then_bb)).or_insert(0) += 1;
+                *edge_multiplicity.entry((b.id, *else_bb)).or_insert(0) += 1;
+            }
+            Terminator::Switch { targets, default, .. } => {
+                *edge_multiplicity.entry((b.id, *default)).or_insert(0) += 1;
+                for &t in targets {
+                    if t != *default {
+                        *edge_multiplicity.entry((b.id, t)).or_insert(0) += 1;
+                    }
+                }
+            }
+            Terminator::Ret { .. } | Terminator::Deopt { .. } => {}
+        }
+    }
+
+    for b in &func.blocks {
+        let mut local_split_idx = 0usize;
         let _ = writeln!(em.ir, "{}:", bb_name(b.id));
         if b.id == BlockId(0) && has_state_ptr {
             if uses_gs {
@@ -725,11 +677,17 @@ fn emit_ir_impl(
 
         for phi in &b.phis {
             let ty = llvm_int_ty(phi.width);
-            let incoming: Vec<String> = phi
-                .incoming
-                .iter()
-                .map(|(pred, v)| format!("[ {}, %{} ]", val_name(*v), bb_name(*pred)))
-                .collect();
+            let mut incoming: Vec<String> = Vec::new();
+            for (pred, v) in &phi.incoming {
+                let plbl = block_exit_labels
+                    .get(pred)
+                    .map(|s| s.as_str())
+                    .unwrap_or("bb0");
+                let mult = edge_multiplicity.get(&(*pred, b.id)).copied().unwrap_or(1);
+                for _ in 0..mult {
+                    incoming.push(format!("[ {}, %{} ]", val_name(*v), plbl));
+                }
+            }
             let _ = writeln!(
                 em.ir,
                 "  {} = phi {} {}",
@@ -744,13 +702,25 @@ fn emit_ir_impl(
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
                         match mode {
-                            EmitMode::StandaloneSsa | EmitMode::V2FastInner { .. } => {
+                            EmitMode::StandaloneSsa => {
                                 let _ = writeln!(
                                     em.ir,
                                     "  {} = add i64 {}, 0",
                                     val_name(dst),
                                     Emitter::gpr_arg_name(*g)
                                 );
+                            }
+                            EmitMode::V2FastInner { sig } => {
+                                if sig.entry_gprs.contains(g) {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = add i64 {}, 0",
+                                        val_name(dst),
+                                        Emitter::gpr_arg_name(*g)
+                                    );
+                                } else {
+                                    let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(dst));
+                                }
                             }
                             EmitMode::GuestContext { .. } => {
                                 let slot = *g as u8;
@@ -893,6 +863,26 @@ fn emit_ir_impl(
                                 let r = val_name(rhs.unwrap_or(*lhs));
                                 let _ = writeln!(em.ir, "  {d} = mul {ty} {l}, {r}");
                             }
+                            AluKind::UMulHi | AluKind::SMulHi => {
+                                let r = val_name(rhs.unwrap_or(*lhs));
+                                let (wty, sh) = match *width {
+                                    Width::W8 => ("i16", 8),
+                                    Width::W16 => ("i32", 16),
+                                    Width::W32 => ("i64", 32),
+                                    Width::W64 => ("i128", 64),
+                                    _ => return Err(EmitError::UnsupportedOp("MulHi width".to_string())),
+                                };
+                                let ext = if matches!(kind, AluKind::UMulHi) { "zext" } else { "sext" };
+                                let le = em.next_tmp();
+                                let re = em.next_tmp();
+                                let pr = em.next_tmp();
+                                let hi = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {le} = {ext} {ty} {l} to {wty}");
+                                let _ = writeln!(em.ir, "  {re} = {ext} {ty} {r} to {wty}");
+                                let _ = writeln!(em.ir, "  {pr} = mul {wty} {le}, {re}");
+                                let _ = writeln!(em.ir, "  {hi} = lshr {wty} {pr}, {sh}");
+                                let _ = writeln!(em.ir, "  {d} = trunc {wty} {hi} to {ty}");
+                            }
                             AluKind::Neg => {
                                 let _ = writeln!(em.ir, "  {d} = sub {ty} 0, {l}");
                             }
@@ -940,12 +930,25 @@ fn emit_ir_impl(
                                     AluKind::Sar => "ashr",
                                     _ => unreachable!(),
                                 };
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {} = {op_s} {ty} {}, {cnt_m}",
-                                    val_name(dst),
-                                    val_name(*val)
-                                );
+                                if matches!(width, Width::W8 | Width::W16) {
+                                    // x86 masks 8/16-bit shift counts by 0x1F (0..31); widen to i32
+                                    // so counts >= 8/16 are well-defined instead of LLVM poison (#96).
+                                    let ext = if *kind == AluKind::Sar { "sext" } else { "zext" };
+                                    let vw = em.next_tmp();
+                                    let cw = em.next_tmp();
+                                    let sw = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {vw} = {ext} {ty} {} to i32", val_name(*val));
+                                    let _ = writeln!(em.ir, "  {cw} = zext {ty} {cnt_m} to i32");
+                                    let _ = writeln!(em.ir, "  {sw} = {op_s} i32 {vw}, {cw}");
+                                    let _ = writeln!(em.ir, "  {} = trunc i32 {sw} to {ty}", val_name(dst));
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = {op_s} {ty} {}, {cnt_m}",
+                                        val_name(dst),
+                                        val_name(*val)
+                                    );
+                                }
                             }
                             AluKind::Rol | AluKind::Ror => {
                                 let intr = if *kind == AluKind::Rol {
@@ -975,67 +978,19 @@ fn emit_ir_impl(
                 }
                 X86Op::EvalCond { cc, flags } => {
                     if let Some(dst) = inst.dst {
-                        let origin = em.flag_origins.get(flags).cloned();
-                        let cmp_i1 = em.next_tmp();
-                        match origin {
-                            Some(FlagOrigin::Cmp { width, lhs, rhs }) => {
-                                let ty = llvm_int_ty(width);
-                                let pred = cond_to_icmp(*cc).ok_or_else(|| {
-                                    EmitError::UnsupportedOp(format!("CondCode::{cc:?} on Cmp"))
-                                })?;
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {cmp_i1} = icmp {pred} {ty} {}, {}",
-                                    val_name(lhs),
-                                    val_name(rhs)
-                                );
-                            }
-                            Some(FlagOrigin::Test { width, lhs, rhs }) => {
-                                let ty = llvm_int_ty(width);
-                                let and_t = em.next_tmp();
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {and_t} = and {ty} {}, {}",
-                                    val_name(lhs),
-                                    val_name(rhs)
-                                );
-                                let pred = cond_to_icmp(*cc).unwrap_or("ne");
-                                let _ = writeln!(em.ir, "  {cmp_i1} = icmp {pred} {ty} {and_t}, 0");
-                            }
-                            Some(FlagOrigin::ResultZero { width, res }) => {
-                                let ty = llvm_int_ty(width);
-                                let pred = cond_to_icmp(*cc).unwrap_or("ne");
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {cmp_i1} = icmp {pred} {ty} {}, 0",
-                                    val_name(res)
-                                );
-                            }
-                            Some(FlagOrigin::FpCmp { fp_w, lhs, rhs }) => {
-                                let (vty, sty) = match fp_w {
-                                    FpWidth::F32 => ("<4 x float>", "float"),
-                                    FpWidth::F64 => ("<2 x double>", "double"),
-                                };
-                                let pred = cond_to_fcmp(*cc).ok_or_else(|| {
-                                    EmitError::UnsupportedOp(format!("CondCode::{cc:?} on FpCmp"))
-                                })?;
-                                let lv = em.next_tmp();
-                                let rv = em.next_tmp();
-                                let ls = em.next_tmp();
-                                let rs = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(lhs));
-                                let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(rhs));
-                                let _ = writeln!(em.ir, "  {ls} = extractelement {vty} {lv}, i32 0");
-                                let _ = writeln!(em.ir, "  {rs} = extractelement {vty} {rv}, i32 0");
-                                let _ = writeln!(em.ir, "  {cmp_i1} = fcmp {pred} {sty} {ls}, {rs}");
-                            }
-                            None => {
-                                return Err(EmitError::UnsupportedOp(format!(
-                                    "unresolved FlagTokenId({}) in EvalCond",
-                                    flags.0
-                                )));
-                            }
-                        }
+                        let origin = em.flag_origins.get(flags).cloned().ok_or_else(|| {
+                            EmitError::UnsupportedOp(format!(
+                                "unresolved FlagTokenId({}) in EvalCond",
+                                flags.0
+                            ))
+                        })?;
+                        let cmp_i1 = emit_eval_cond_i1(
+                            &mut em.ir,
+                            &mut em.tmp_idx,
+                            &mut em.needed_intrinsics,
+                            *cc,
+                            &origin,
+                        )?;
                         let _ = writeln!(em.ir, "  {} = zext i1 {cmp_i1} to i8", val_name(dst));
                     }
                 }
@@ -1167,12 +1122,27 @@ fn emit_ir_impl(
                                 let _ =
                                     writeln!(em.ir, "  {d} = call {ty} @{intr}({ty} {s}, i1 false)");
                             }
-                            BitOpKind::Lzcnt | BitOpKind::Bsr => {
+                            BitOpKind::Lzcnt => {
                                 let intr = format!("llvm.ctlz.{ty}");
                                 em.needed_intrinsics
                                     .insert(format!("declare {ty} @{intr}({ty}, i1 immarg)"));
                                 let _ =
                                     writeln!(em.ir, "  {d} = call {ty} @{intr}({ty} {s}, i1 false)");
+                            }
+                            BitOpKind::Bsr => {
+                                let intr = format!("llvm.ctlz.{ty}");
+                                em.needed_intrinsics
+                                    .insert(format!("declare {ty} @{intr}({ty}, i1 immarg)"));
+                                let lz = em.next_tmp();
+                                let max_bit = match width {
+                                    Width::W8 => 7u32,
+                                    Width::W16 => 15,
+                                    Width::W32 => 31,
+                                    Width::W64 | Width::W128 => 63,
+                                };
+                                let _ =
+                                    writeln!(em.ir, "  {lz} = call {ty} @{intr}({ty} {s}, i1 false)");
+                                let _ = writeln!(em.ir, "  {d} = sub {ty} {max_bit}, {lz}");
                             }
                         }
                     }
@@ -1180,16 +1150,17 @@ fn emit_ir_impl(
                 X86Op::Div {
                     signed,
                     width,
+                    hi,
                     lo,
                     divisor,
                     deopt,
-                    ..
                 } => {
                     if let Some(dst) = inst.dst {
                         let ty = llvm_int_ty(*width);
                         let is_zero = em.next_tmp();
                         let trap_bb = format!("deopt_div_{}", em.tmp_idx);
-                        let ok_bb = format!("div_ok_{}", em.tmp_idx);
+                        local_split_idx += 1;
+                        let ok_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
                         em.tmp_idx += 1;
                         let _ = writeln!(
                             em.ir,
@@ -1202,13 +1173,52 @@ fn emit_ir_impl(
                         );
                         let _ = writeln!(em.ir, "{ok_bb}:");
                         let div_op = if *signed { "sdiv" } else { "udiv" };
-                        let _ = writeln!(
-                            em.ir,
-                            "  {} = {div_op} {ty} {}, {}",
-                            val_name(dst),
-                            val_name(*lo),
-                            val_name(*divisor)
-                        );
+                        match width {
+                            Width::W8 | Width::W16 | Width::W32 => {
+                                let (wty, sh) = match width {
+                                    Width::W8 => ("i16", 8),
+                                    Width::W16 => ("i32", 16),
+                                    Width::W32 => ("i64", 32),
+                                    _ => unreachable!(),
+                                };
+                                let ext = if *signed { "sext" } else { "zext" };
+                                let hi_w = em.next_tmp();
+                                let hi_s = em.next_tmp();
+                                let lo_w = em.next_tmp();
+                                let num = em.next_tmp();
+                                let den = em.next_tmp();
+                                let q_w = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {hi_w} = zext {ty} {} to {wty}", val_name(*hi));
+                                let _ = writeln!(em.ir, "  {hi_s} = shl {wty} {hi_w}, {sh}");
+                                let _ = writeln!(em.ir, "  {lo_w} = zext {ty} {} to {wty}", val_name(*lo));
+                                let _ = writeln!(em.ir, "  {num} = or {wty} {hi_s}, {lo_w}");
+                                let _ = writeln!(em.ir, "  {den} = {ext} {ty} {} to {wty}", val_name(*divisor));
+                                let _ = writeln!(em.ir, "  {q_w} = {div_op} {wty} {num}, {den}");
+                                let _ = writeln!(em.ir, "  {} = trunc {wty} {q_w} to {ty}", val_name(dst));
+                            }
+                            Width::W64 | Width::W128 => {
+                                em.needed_intrinsics.insert(UDIV128_HELPER_IR.to_string());
+                                let helper = if *signed {
+                                    em.needed_intrinsics.insert(SDIV128_HELPER_IR.to_string());
+                                    "\"#__c86_v2_sdiv128\""
+                                } else {
+                                    "\"#__c86_v2_udiv128\""
+                                };
+                                let pair = em.next_tmp();
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {pair} = call {{ i64, i64 }} @{helper}(i64 {}, i64 {}, i64 {})",
+                                    val_name(*hi),
+                                    val_name(*lo),
+                                    val_name(*divisor)
+                                );
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {} = extractvalue {{ i64, i64 }} {pair}, 0",
+                                    val_name(dst)
+                                );
+                            }
+                        }
 
                         // Stage cold #DE trap block at end of function.
                         em.needs_deopt_decl = true;
@@ -1229,6 +1239,64 @@ fn emit_ir_impl(
                         ));
                     }
                 }
+                X86Op::Rem {
+                    signed,
+                    width,
+                    hi,
+                    lo,
+                    divisor,
+                } => {
+                    if let Some(dst) = inst.dst {
+                        let ty = llvm_int_ty(*width);
+                        let rem_op = if *signed { "srem" } else { "urem" };
+                        match width {
+                            Width::W8 | Width::W16 | Width::W32 => {
+                                let (wty, sh) = match width {
+                                    Width::W8 => ("i16", 8),
+                                    Width::W16 => ("i32", 16),
+                                    Width::W32 => ("i64", 32),
+                                    _ => unreachable!(),
+                                };
+                                let ext = if *signed { "sext" } else { "zext" };
+                                let hi_w = em.next_tmp();
+                                let hi_s = em.next_tmp();
+                                let lo_w = em.next_tmp();
+                                let num = em.next_tmp();
+                                let den = em.next_tmp();
+                                let r_w = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {hi_w} = zext {ty} {} to {wty}", val_name(*hi));
+                                let _ = writeln!(em.ir, "  {hi_s} = shl {wty} {hi_w}, {sh}");
+                                let _ = writeln!(em.ir, "  {lo_w} = zext {ty} {} to {wty}", val_name(*lo));
+                                let _ = writeln!(em.ir, "  {num} = or {wty} {hi_s}, {lo_w}");
+                                let _ = writeln!(em.ir, "  {den} = {ext} {ty} {} to {wty}", val_name(*divisor));
+                                let _ = writeln!(em.ir, "  {r_w} = {rem_op} {wty} {num}, {den}");
+                                let _ = writeln!(em.ir, "  {} = trunc {wty} {r_w} to {ty}", val_name(dst));
+                            }
+                            Width::W64 | Width::W128 => {
+                                em.needed_intrinsics.insert(UDIV128_HELPER_IR.to_string());
+                                let helper = if *signed {
+                                    em.needed_intrinsics.insert(SDIV128_HELPER_IR.to_string());
+                                    "\"#__c86_v2_sdiv128\""
+                                } else {
+                                    "\"#__c86_v2_udiv128\""
+                                };
+                                let pair = em.next_tmp();
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {pair} = call {{ i64, i64 }} @{helper}(i64 {}, i64 {}, i64 {})",
+                                    val_name(*hi),
+                                    val_name(*lo),
+                                    val_name(*divisor)
+                                );
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {} = extractvalue {{ i64, i64 }} {pair}, 1",
+                                    val_name(dst)
+                                );
+                            }
+                        }
+                    }
+                }
                 X86Op::Fence(fk) => {
                     let ord = match fk {
                         FenceKind::Mfence => "seq_cst",
@@ -1243,45 +1311,155 @@ fn emit_ir_impl(
                     expected,
                     desired,
                 } => {
-                    if let Some(dst) = inst.dst {
-                        let ptr = em.emit_addr(addr);
-                        let ty = llvm_int_ty(*width);
+                    let ptr = em.emit_addr(addr);
+                    let ty = llvm_int_ty(*width);
+                    let bytes = match width {
+                        Width::W8 => 1u32,
+                        Width::W16 => 2,
+                        Width::W32 => 4,
+                        Width::W64 | Width::W128 => 8,
+                    };
+                    if bytes == 1 {
                         let pair = em.next_tmp();
                         let _ = writeln!(
                             em.ir,
-                            "  {pair} = cmpxchg ptr {ptr}, {ty} {}, {ty} {} seq_cst monotonic",
+                            "  {pair} = cmpxchg ptr {ptr}, {ty} {}, {ty} {} seq_cst monotonic, align 1",
                             val_name(*expected),
                             val_name(*desired)
                         );
+                        if let Some(dst) = inst.dst {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {} = extractvalue {{ {ty}, i1 }} {pair}, 0",
+                                val_name(dst)
+                            );
+                        }
+                    } else {
+                        local_split_idx += 1;
+                        let done_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
+                        let fast_bb = format!("{done_bb}_fast");
+                        let slow_bb = format!("{done_bb}_slow");
+                        let st_bb = format!("{done_bb}_st");
+                        let ai = em.next_tmp();
+                        let rem = em.next_tmp();
+                        let is_al = em.next_tmp();
+                        let pair = em.next_tmp();
+                        let p_fast = em.next_tmp();
+                        let p_slow = em.next_tmp();
+                        let eq = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {ai} = ptrtoint ptr {ptr} to i64");
+                        let _ = writeln!(em.ir, "  {rem} = and i64 {ai}, {}", bytes - 1);
+                        let _ = writeln!(em.ir, "  {is_al} = icmp eq i64 {rem}, 0");
+                        let _ = writeln!(em.ir, "  br i1 {is_al}, label %{fast_bb}, label %{slow_bb}");
+                        let _ = writeln!(em.ir, "{fast_bb}:");
                         let _ = writeln!(
                             em.ir,
-                            "  {} = extractvalue {{ {ty}, i1 }} {pair}, 0",
-                            val_name(dst)
+                            "  {pair} = cmpxchg ptr {ptr}, {ty} {}, {ty} {} seq_cst monotonic, align {bytes}",
+                            val_name(*expected),
+                            val_name(*desired)
                         );
+                        let _ = writeln!(em.ir, "  {p_fast} = extractvalue {{ {ty}, i1 }} {pair}, 0");
+                        let _ = writeln!(em.ir, "  br label %{done_bb}");
+                        let _ = writeln!(em.ir, "{slow_bb}:");
+                        let _ = writeln!(em.ir, "  fence seq_cst");
+                        let _ = writeln!(em.ir, "  {p_slow} = load {ty}, ptr {ptr}, align 1");
+                        let _ = writeln!(em.ir, "  {eq} = icmp eq {ty} {p_slow}, {}", val_name(*expected));
+                        let _ = writeln!(em.ir, "  br i1 {eq}, label %{st_bb}, label %{done_bb}");
+                        let _ = writeln!(em.ir, "{st_bb}:");
+                        let _ = writeln!(em.ir, "  store {ty} {}, ptr {ptr}, align 1", val_name(*desired));
+                        let _ = writeln!(em.ir, "  fence seq_cst");
+                        let _ = writeln!(em.ir, "  br label %{done_bb}");
+                        let _ = writeln!(em.ir, "{done_bb}:");
+                        if let Some(dst) = inst.dst {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {} = phi {ty} [ {p_fast}, %{fast_bb} ], [ {p_slow}, %{slow_bb} ], [ {p_slow}, %{st_bb} ]",
+                                val_name(dst)
+                            );
+                        }
                     }
                 }
                 X86Op::AtomicXadd { width, addr, delta } => {
-                    if let Some(dst) = inst.dst {
-                        let ptr = em.emit_addr(addr);
-                        let ty = llvm_int_ty(*width);
+                    let ptr = em.emit_addr(addr);
+                    let ty = llvm_int_ty(*width);
+                    let bytes = match width {
+                        Width::W8 => 1u32,
+                        Width::W16 => 2,
+                        Width::W32 => 4,
+                        Width::W64 | Width::W128 => 8,
+                    };
+                    if bytes == 1 {
+                        let out = inst.dst.map(val_name).unwrap_or_else(|| em.next_tmp());
                         let _ = writeln!(
                             em.ir,
-                            "  {} = atomicrmw add ptr {ptr}, {ty} {} seq_cst",
-                            val_name(dst),
+                            "  {out} = atomicrmw add ptr {ptr}, {ty} {} seq_cst, align 1",
                             val_name(*delta)
                         );
+                    } else {
+                        local_split_idx += 1;
+                        let done_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
+                        let fast_bb = format!("{done_bb}_fast");
+                        let slow_bb = format!("{done_bb}_slow");
+                        let ai = em.next_tmp();
+                        let rem = em.next_tmp();
+                        let is_al = em.next_tmp();
+                        let r_fast = em.next_tmp();
+                        let r_slow = em.next_tmp();
+                        let nv = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {ai} = ptrtoint ptr {ptr} to i64");
+                        let _ = writeln!(em.ir, "  {rem} = and i64 {ai}, {}", bytes - 1);
+                        let _ = writeln!(em.ir, "  {is_al} = icmp eq i64 {rem}, 0");
+                        let _ = writeln!(em.ir, "  br i1 {is_al}, label %{fast_bb}, label %{slow_bb}");
+                        let _ = writeln!(em.ir, "{fast_bb}:");
+                        let _ = writeln!(
+                            em.ir,
+                            "  {r_fast} = atomicrmw add ptr {ptr}, {ty} {} seq_cst, align {bytes}",
+                            val_name(*delta)
+                        );
+                        let _ = writeln!(em.ir, "  br label %{done_bb}");
+                        let _ = writeln!(em.ir, "{slow_bb}:");
+                        let _ = writeln!(em.ir, "  fence seq_cst");
+                        let _ = writeln!(em.ir, "  {r_slow} = load {ty}, ptr {ptr}, align 1");
+                        let _ = writeln!(em.ir, "  {nv} = add {ty} {r_slow}, {}", val_name(*delta));
+                        let _ = writeln!(em.ir, "  store {ty} {nv}, ptr {ptr}, align 1");
+                        let _ = writeln!(em.ir, "  fence seq_cst");
+                        let _ = writeln!(em.ir, "  br label %{done_bb}");
+                        let _ = writeln!(em.ir, "{done_bb}:");
+                        if let Some(dst) = inst.dst {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {} = phi {ty} [ {r_fast}, %{fast_bb} ], [ {r_slow}, %{slow_bb} ]",
+                                val_name(dst)
+                            );
+                        }
                     }
                 }
                 X86Op::EntryXmm(x) => {
                     if let Some(dst) = inst.dst {
                         match mode {
-                            EmitMode::StandaloneSsa | EmitMode::V2FastInner { .. } => {
+                            EmitMode::StandaloneSsa => {
                                 let _ = writeln!(
                                     em.ir,
                                     "  {} = bitcast <2 x i64> %arg_xmm{} to <2 x i64>",
                                     val_name(dst),
                                     x.0
                                 );
+                            }
+                            EmitMode::V2FastInner { sig } => {
+                                if sig.entry_xmms.contains(x) {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = bitcast <2 x i64> %arg_xmm{} to <2 x i64>",
+                                        val_name(dst),
+                                        x.0
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = bitcast <2 x i64> zeroinitializer to <2 x i64>",
+                                        val_name(dst)
+                                    );
+                                }
                             }
                             EmitMode::GuestContext { .. } => {
                                 let slot = 12 + (x.0 as usize);
@@ -1533,22 +1711,16 @@ fn emit_ir_impl(
                     }
                 }
                 X86Op::RepStos { elem_w: Width::W8, dst, val, count, df_zero: true } => {
-                    em.needed_intrinsics.insert(
-                        "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg)".to_string(),
-                    );
-                    let dp = em.next_tmp();
-                    let _ = writeln!(em.ir, "  {dp} = inttoptr i64 {} to ptr", val_name(*dst));
+                    em.needed_intrinsics.insert(REP_STOSB_HELPER_IR.to_string());
                     let _ = writeln!(
                         em.ir,
-                        "  call void @llvm.memset.p0.i64(ptr {dp}, i8 {}, i64 {}, i1 false)",
+                        "  call fastcc void @__c86_v2_rep_stosb(i64 {}, i8 {}, i64 {})",
+                        val_name(*dst),
                         val_name(*val),
                         val_name(*count)
                     );
                 }
                 X86Op::RepMovs { elem_w: Width::W8, dst, src, count, df_zero: true } => {
-                    em.needed_intrinsics.insert(
-                        "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)".to_string(),
-                    );
                     em.needed_intrinsics.insert(REP_MOVSB_HELPER_IR.to_string());
                     let _ = writeln!(
                         em.ir,
@@ -1817,7 +1989,9 @@ fn emit_ir_impl(
                     bb_name(*default)
                 );
                 for (i, t) in targets.iter().enumerate() {
-                    let _ = writeln!(em.ir, "    {idx_ty} {i}, label %{}", bb_name(*t));
+                    if *t != *default {
+                        let _ = writeln!(em.ir, "    {idx_ty} {i}, label %{}", bb_name(*t));
+                    }
                 }
                 let _ = writeln!(em.ir, "  ]");
             }

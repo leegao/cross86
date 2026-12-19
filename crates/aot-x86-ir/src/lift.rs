@@ -675,6 +675,16 @@ pub fn lift_function(
     bytes: &[u8],
     cfg: &LiftConfig,
 ) -> Result<X86Function, LiftError> {
+    lift_function_with_rodata(name, entry_rip, bytes, cfg, &[])
+}
+
+pub fn lift_function_with_rodata(
+    name: impl Into<String>,
+    entry_rip: u64,
+    bytes: &[u8],
+    cfg: &LiftConfig,
+    rodata: &[crate::jump_table::RodataSlice<'_>],
+) -> Result<X86Function, LiftError> {
     if bytes.is_empty() {
         return Err(LiftError::EmptyCode);
     }
@@ -694,9 +704,23 @@ pub fn lift_function(
     }
     let end_rip = entry_rip + bytes.len() as u64;
 
+    // 1b. Recover bounds-verified jump-table switches from `.rdata`.
+    let switches = crate::jump_table::recover_jump_tables(&decoded, entry_rip, end_rip, rodata);
+    let mut load_rip_to_switch_idx: BTreeMap<u64, (u64, Gpr)> = BTreeMap::new();
+    let mut switch_elided_rips: BTreeSet<u64> = BTreeSet::new();
+
     // 2. Discover basic-block leaders.
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
     leaders.insert(entry_rip);
+    for sw in switches.values() {
+        load_rip_to_switch_idx.insert(sw.load_rip, (sw.jmp_rip, sw.idx_gpr));
+        switch_elided_rips.insert(sw.load_rip);
+        switch_elided_rips.insert(sw.add_rip);
+        for &t in &sw.targets {
+            leaders.insert(t);
+        }
+        leaders.insert(sw.default_rip);
+    }
     for inst in &decoded {
         let m = inst.mnemonic();
         if jcc_to_cond(m).is_some() || m == Mnemonic::Jmp {
@@ -815,9 +839,17 @@ pub fn lift_function(
 
         let mut term: Option<Terminator> = None;
         let mut df_known_zero = false;
+        let mut captured_switch_idx: BTreeMap<u64, ValueId> = BTreeMap::new();
 
         for inst in insts {
             let rip = inst.ip();
+            if let Some(&(jmp_rip, idx_gpr)) = load_rip_to_switch_idx.get(&rip) {
+                let idx_v = builder.read_gpr_full(idx_gpr);
+                captured_switch_idx.insert(jmp_rip, idx_v);
+            }
+            if switch_elided_rips.contains(&rip) {
+                continue;
+            }
             let m = inst.mnemonic();
 
             if let Some(cc) = jcc_to_cond(m) {
@@ -1019,6 +1051,157 @@ pub fn lift_function(
                     );
                     builder.write_operand(inst, 0, w, res.unwrap_or(val))?;
                 }
+                Mnemonic::Mul => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let rhs = builder.read_operand(inst, 0, w)?;
+                    let (lo_reg, hi_reg_opt) = match w {
+                        Width::W8 => (Register::AL, None),
+                        Width::W16 => (Register::AX, Some(Register::DX)),
+                        Width::W32 => (Register::EAX, Some(Register::EDX)),
+                        Width::W64 => (Register::RAX, Some(Register::RDX)),
+                        _ => return Err(LiftError::UnsupportedOperand { rip, detail: format!("unsupported MUL width {w:?}") }),
+                    };
+                    let (lhs, _) = builder.read_reg(lo_reg, rip)?;
+                    let (lo, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Mul,
+                            width: w,
+                            lhs,
+                            rhs: Some(rhs),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (hi, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Alu {
+                            kind: AluKind::UMulHi,
+                            width: w,
+                            lhs,
+                            rhs: Some(rhs),
+                            carry_in: None,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                    let lo_v = lo.unwrap_or(lhs);
+                    let hi_v = hi.unwrap_or(lhs);
+                    if let Some(hi_reg) = hi_reg_opt {
+                        builder.write_reg(lo_reg, lo_v, rip)?;
+                        builder.write_reg(hi_reg, hi_v, rip)?;
+                    } else {
+                        // 8-bit MUL writes 16-bit product into AX (AH:AL).
+                        let (lo16, _) = builder.emit(Some(Width::W16), false, X86Op::Zext(Width::W16, lo_v), rip);
+                        let (hi16, _) = builder.emit(Some(Width::W16), false, X86Op::Zext(Width::W16, hi_v), rip);
+                        let c8 = builder.emit_const(Width::W8, 8, rip);
+                        let (hi_sh, _) = builder.emit(
+                            Some(Width::W16),
+                            false,
+                            X86Op::Shift {
+                                kind: AluKind::Shl,
+                                width: Width::W16,
+                                val: hi16.unwrap(),
+                                count: c8,
+                                prev_flags: None,
+                                flag_needed: false,
+                            },
+                            rip,
+                        );
+                        let (ax_v, _) = builder.emit(
+                            Some(Width::W16),
+                            false,
+                            X86Op::Alu {
+                                kind: AluKind::Or,
+                                width: Width::W16,
+                                lhs: lo16.unwrap(),
+                                rhs: Some(hi_sh.unwrap()),
+                                carry_in: None,
+                                flag_needed: false,
+                            },
+                            rip,
+                        );
+                        builder.write_reg(Register::AX, ax_v.unwrap(), rip)?;
+                    }
+                }
+                Mnemonic::Imul if inst.op_count() == 1 => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let rhs = builder.read_operand(inst, 0, w)?;
+                    let (lo_reg, hi_reg_opt) = match w {
+                        Width::W8 => (Register::AL, None),
+                        Width::W16 => (Register::AX, Some(Register::DX)),
+                        Width::W32 => (Register::EAX, Some(Register::EDX)),
+                        Width::W64 => (Register::RAX, Some(Register::RDX)),
+                        _ => return Err(LiftError::UnsupportedOperand { rip, detail: format!("unsupported MUL width {w:?}") }),
+                    };
+                    let (lhs, _) = builder.read_reg(lo_reg, rip)?;
+                    let (lo, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Imul,
+                            width: w,
+                            lhs,
+                            rhs: Some(rhs),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (hi, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Alu {
+                            kind: AluKind::SMulHi,
+                            width: w,
+                            lhs,
+                            rhs: Some(rhs),
+                            carry_in: None,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                    let lo_v = lo.unwrap_or(lhs);
+                    let hi_v = hi.unwrap_or(lhs);
+                    if let Some(hi_reg) = hi_reg_opt {
+                        builder.write_reg(lo_reg, lo_v, rip)?;
+                        builder.write_reg(hi_reg, hi_v, rip)?;
+                    } else {
+                        let (lo16, _) = builder.emit(Some(Width::W16), false, X86Op::Zext(Width::W16, lo_v), rip);
+                        let (hi16, _) = builder.emit(Some(Width::W16), false, X86Op::Zext(Width::W16, hi_v), rip);
+                        let c8 = builder.emit_const(Width::W8, 8, rip);
+                        let (hi_sh, _) = builder.emit(
+                            Some(Width::W16),
+                            false,
+                            X86Op::Shift {
+                                kind: AluKind::Shl,
+                                width: Width::W16,
+                                val: hi16.unwrap(),
+                                count: c8,
+                                prev_flags: None,
+                                flag_needed: false,
+                            },
+                            rip,
+                        );
+                        let (ax_v, _) = builder.emit(
+                            Some(Width::W16),
+                            false,
+                            X86Op::Alu {
+                                kind: AluKind::Or,
+                                width: Width::W16,
+                                lhs: lo16.unwrap(),
+                                rhs: Some(hi_sh.unwrap()),
+                                carry_in: None,
+                                flag_needed: false,
+                            },
+                            rip,
+                        );
+                        builder.write_reg(Register::AX, ax_v.unwrap(), rip)?;
+                    }
+                }
                 Mnemonic::Imul if inst.op_count() == 2 => {
                     let w = builder.operand_width(inst, 0)?;
                     let lhs = builder.read_operand(inst, 0, w)?;
@@ -1124,7 +1307,20 @@ pub fn lift_function(
                         },
                         rip,
                     );
+                    let (r, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Rem {
+                            signed: m == Mnemonic::Idiv,
+                            width: w,
+                            hi,
+                            lo,
+                            divisor,
+                        },
+                        rip,
+                    );
                     builder.write_reg(lo_reg, q.unwrap_or(lo), rip)?;
+                    builder.write_reg(hi_reg, r.unwrap_or(hi), rip)?;
                 }
                 Mnemonic::Bsf | Mnemonic::Bsr | Mnemonic::Tzcnt | Mnemonic::Lzcnt | Mnemonic::Popcnt => {
                     let w = builder.operand_width(inst, 0)?;
@@ -1150,6 +1346,12 @@ pub fn lift_function(
                     builder.emit(None, false, X86Op::Fence(fk), rip);
                 }
                 Mnemonic::Cmpxchg => {
+                    if inst.op_kind(0) != OpKind::Memory {
+                        return Err(LiftError::UnsupportedOperand {
+                            rip,
+                            detail: "register-destination cmpxchg".into(),
+                        });
+                    }
                     let w = builder.operand_width(inst, 0)?;
                     let (addr, _) = builder.build_mem_addr(inst)?;
                     let exp_reg = match w {
@@ -1161,7 +1363,12 @@ pub fn lift_function(
                     };
                     let (expected, _) = builder.read_reg(exp_reg, rip)?;
                     let desired = builder.read_operand(inst, 1, w)?;
-                    let (old, _) = builder.emit(
+                    let rax_before = if w == Width::W32 {
+                        Some(builder.read_gpr_full(Gpr::Rax))
+                    } else {
+                        None
+                    };
+                    let (old, fdef) = builder.emit(
                         Some(w),
                         true,
                         X86Op::AtomicCmpxchg {
@@ -1172,9 +1379,48 @@ pub fn lift_function(
                         },
                         rip,
                     );
-                    builder.write_reg(exp_reg, old.unwrap_or(expected), rip)?;
+                    let old_v = old.unwrap_or(expected);
+                    if let Some(rax_pre) = rax_before {
+                        // Intel SDM: 32-bit CMPXCHG preserves RAX[63:32] on success (ZF=1)
+                        // and zero-extends EAX into RAX on failure (ZF=0) (Unknown #89).
+                        let (old_zext, _) = builder.emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::Zext(Width::W64, old_v),
+                            rip,
+                        );
+                        let (eq, _) = builder.emit(
+                            Some(Width::W8),
+                            false,
+                            X86Op::EvalCond {
+                                flags: fdef.unwrap(),
+                                cc: CondCode::E,
+                            },
+                            rip,
+                        );
+                        let (sel, _) = builder.emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::Select {
+                                width: Width::W64,
+                                cond: eq.unwrap(),
+                                true_val: rax_pre,
+                                false_val: old_zext.unwrap(),
+                            },
+                            rip,
+                        );
+                        builder.write_reg(Register::RAX, sel.unwrap(), rip)?;
+                    } else {
+                        builder.write_reg(exp_reg, old_v, rip)?;
+                    }
                 }
                 Mnemonic::Xadd => {
+                    if inst.op_kind(0) != OpKind::Memory {
+                        return Err(LiftError::UnsupportedOperand {
+                            rip,
+                            detail: "register-destination xadd".into(),
+                        });
+                    }
                     let w = builder.operand_width(inst, 0)?;
                     let (addr, _) = builder.build_mem_addr(inst)?;
                     let delta = builder.read_operand(inst, 1, w)?;
@@ -1276,6 +1522,34 @@ pub fn lift_function(
                                 deopt,
                             });
                         }
+                    } else if let Some(sw) = switches.get(&rip) {
+                        let Some(&idx) = captured_switch_idx.get(&rip) else {
+                            return Err(LiftError::UnsupportedMnemonic {
+                                rip,
+                                mnemonic: Mnemonic::Jmp,
+                            });
+                        };
+                        let mut targets = Vec::with_capacity(sw.targets.len());
+                        for &t in &sw.targets {
+                            let Some(&tbb) = rip_to_bb.get(&t) else {
+                                return Err(LiftError::UnsupportedMnemonic {
+                                    rip,
+                                    mnemonic: Mnemonic::Jmp,
+                                });
+                            };
+                            targets.push(tbb);
+                        }
+                        let Some(&default) = rip_to_bb.get(&sw.default_rip) else {
+                            return Err(LiftError::UnsupportedMnemonic {
+                                rip,
+                                mnemonic: Mnemonic::Jmp,
+                            });
+                        };
+                        term = Some(Terminator::Switch {
+                            idx,
+                            targets,
+                            default,
+                        });
                     } else {
                         return Err(LiftError::UnsupportedMnemonic {
                             rip,

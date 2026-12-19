@@ -380,6 +380,15 @@ fn run() -> Result<(), String> {
             rdata_ranges: imm_ranges.clone(),
             known_callees: all_pe_vas,
         };
+        let v2_rodata_slices: Vec<aot_x86_ir::jump_table::RodataSlice<'_>> = imm_ranges
+            .iter()
+            .filter_map(|&(va_lo, va_hi)| {
+                let rva = va_lo.checked_sub(pe.image_base)? as u32;
+                let len = va_hi.saturating_sub(va_lo) as usize;
+                let bytes = pe.read_bytes_rva(rva, len)?;
+                Some(aot_x86_ir::jump_table::RodataSlice { va: va_lo, bytes })
+            })
+            .collect();
         let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
             has_volatile_metadata: pe.has_volatile_metadata,
             hardware_tso: false,
@@ -416,7 +425,7 @@ fn run() -> Result<(), String> {
             };
             let guest_va = pe.image_base + root_rva as u64;
             let sym = format!("c86_aot_fn_{root_rva:08x}");
-            match aot_x86_ir::lift::lift_function(&sym, guest_va, bytes, &v2_lift_cfg) {
+            match aot_x86_ir::lift::lift_function_with_rodata(&sym, guest_va, bytes, &v2_lift_cfg, &v2_rodata_slices) {
                 Ok(mut v2_fn) => {
                     aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);
                     v2_lifted_fns.push((root_rva, guest_va, sym, v2_fn));
@@ -428,50 +437,16 @@ fn run() -> Result<(), String> {
             }
         }
         // Pass 2: Build intra-module v2->v2 fastcc callee table (for single-shard modules)
-        // with monotone `needs_state` propagation.
-        let mut v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
-        if !sharded {
-            for (_, guest_va, sym, v2_fn) in &v2_lifted_fns {
-                if let Some(sig) = aot_llvm_v2::analyze_v2_fast_callee(v2_fn, sym) {
-                    v2_fast_callees.insert(*guest_va, sig);
-                }
-            }
-            let mut changed = true;
-            while changed {
-                changed = false;
-                let mut to_remove: Vec<u64> = Vec::new();
-                for (_, guest_va, _, v2_fn) in &v2_lifted_fns {
-                    let Some(cur_needs_state) = v2_fast_callees.get(guest_va).map(|s| s.needs_state) else {
-                        continue;
-                    };
-                    let mut need_s = cur_needs_state;
-                    for b in &v2_fn.blocks {
-                        for inst in &b.insts {
-                            if let aot_x86_ir::X86Op::CallDirect { target_va, .. } = &inst.op {
-                                match v2_fast_callees.get(target_va) {
-                                    Some(csig) if csig.needs_state => need_s = true,
-                                    None => need_s = true,
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    if need_s && !cur_needs_state {
-                        if let Some(sig) = v2_fast_callees.get_mut(guest_va) {
-                            sig.needs_state = true;
-                            if sig.entry_gprs.len() > 7 {
-                                to_remove.push(*guest_va);
-                            }
-                            changed = true;
-                        }
-                    }
-                }
-                for va in to_remove {
-                    v2_fast_callees.remove(&va);
-                    changed = true;
-                }
-            }
-        }
+        // via interprocedural modified/needed register & `needs_state` fixpoint (Unknown #87).
+        let v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = if !sharded {
+            let fn_refs: Vec<(u64, &str, &aot_x86_ir::X86Function)> = v2_lifted_fns
+                .iter()
+                .map(|(_, va, sym, f)| (*va, sym.as_str(), f))
+                .collect();
+            aot_llvm_v2::build_v2_fast_callees(&fn_refs)
+        } else {
+            BTreeMap::new()
+        };
         for (root_rva, guest_va, sym, v2_fn) in &v2_lifted_fns {
             match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
                 v2_fn,
@@ -1148,6 +1123,32 @@ struct ShardOutput {
     obj_bytes_len: usize,
 }
 
+fn append_dedup_v2_intrinsics(ir: &mut String, v2_intrinsics: &BTreeSet<String>) {
+    for decl in v2_intrinsics {
+        if decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit") {
+            continue;
+        }
+        // Deduplicate against all declarations already emitted by aotv1's footer (Unknown #85).
+        let key = decl
+            .split('@')
+            .nth(1)
+            .and_then(|s| s.split('(').next())
+            .map(|n| format!("@{n}("));
+        let already = key
+            .as_deref()
+            .map(|k| {
+                ir.lines().any(|l| {
+                    (l.starts_with("declare ") || l.starts_with("define ")) && l.contains(k)
+                })
+            })
+            .unwrap_or(false);
+        if !already {
+            ir.push_str(decl);
+            ir.push('\n');
+        }
+    }
+}
+
 fn compile_shard(
     ctx: &ShardCompileContext<'_>,
     shard_idx: usize,
@@ -1177,20 +1178,7 @@ fn compile_shard(
     };
     let aot_jit_pool = aarch64_codegen::BufferPool::default();
 
-    for decl in ctx.v2_intrinsics {
-        if decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit") { continue; }
-        // Avoid duplicate declarations already emitted in shard header (e.g. `@__c86_ext_call`, `@llvm.memset`)
-        let key = decl
-            .split('@')
-            .nth(1)
-            .and_then(|s| s.split('(').next())
-            .map(|n| format!("@{n}("));
-        let already = key.as_deref().map(|k| ir.contains(k)).unwrap_or(false);
-        if !already {
-            ir.push_str(decl);
-            ir.push('\n');
-        }
-    }
+
     let mut shard_defined_syms: BTreeSet<String> = BTreeSet::new();
     let shard_vas: BTreeSet<u64> = chunk
         .iter()
@@ -1530,6 +1518,7 @@ fn compile_shard(
             if ir.contains("@llvm.aarch64.dmb") {
                 let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
             }
+            append_dedup_v2_intrinsics(&mut ir, ctx.v2_intrinsics);
             let compile_out = aot_llvm_sys::compile_ir_ex(
                 &ir,
                 ctx.target_triple,
@@ -1570,6 +1559,7 @@ fn compile_shard(
         if ir.contains("@llvm.aarch64.dmb") {
             let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
         }
+        append_dedup_v2_intrinsics(&mut ir, ctx.v2_intrinsics);
         eprintln!(
             "Generated LLVM IR: {} bytes ({} native bodies, {} continuations, {} fallback stubs, {} bisect_excluded, {} meta entries, {} direct fastcc calls, rcpc2={})",
             ir.len(),

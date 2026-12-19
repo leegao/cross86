@@ -267,6 +267,7 @@ fn main() {
     let mut hangover_override: Option<String> = None;
     let mut skip_manifest_path = PathBuf::from("crates/aot-llvm/crosscheck_expected_skips.txt");
     let mut update_skip_manifest = false;
+    let mut use_v2 = false;
     for a in args.iter().skip(1) {
         if let Some(v) = a.strip_prefix("--llvm-mingw=") {
             llvm_mingw_override = Some(v.to_string());
@@ -276,6 +277,10 @@ fn main() {
             skip_manifest_path = PathBuf::from(v);
         } else if a == "--update-skip-manifest" {
             update_skip_manifest = true;
+        } else if a == "--backend=v2" {
+            use_v2 = true;
+        } else if a == "--backend=v1" {
+            use_v2 = false;
         } else {
             eprintln!("Unknown flag: {a}");
             std::process::exit(1);
@@ -458,6 +463,8 @@ fn main() {
     let mut ready: Vec<ReadyCase> = Vec::new();
     let mut skipped_asm = 0usize;
     let mut skipped_lift = 0usize;
+    let mut v2_intrinsics: BTreeSet<String> = BTreeSet::new();
+    let mut v2_skip_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut skipped_tr: BTreeMap<String, usize> = BTreeMap::new();
     let mut actual_skips: BTreeSet<String> = BTreeSet::new();
     let mut module_ir = String::new();
@@ -494,6 +501,71 @@ fn main() {
             actual_skips.insert(format!("empty_code:{}", c.name));
             continue;
         }
+        let fn_name = format!("c86_cc_{}_{}", idx, sanitize_ident(&c.name));
+        if use_v2 {
+            if c.expect_fault_rip.is_some() {
+                skipped_lift += 1;
+                *v2_skip_reasons
+                    .entry("v2_harness:FaultExpectingDeoptCase".to_string())
+                    .or_insert(0) += 1;
+                continue;
+            }
+            let mut v2_bytes = code.clone();
+            if v2_bytes.last() != Some(&0xC3) {
+                v2_bytes.push(0xC3);
+            }
+            let v2_cfg = aot_x86_ir::lift::LiftConfig::default();
+            let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
+                has_volatile_metadata: c.has_vol_meta,
+                hardware_tso: false,
+                max_layer: 4,
+            };
+            match aot_x86_ir::lift::lift_function(&fn_name, 0x2000_0000, &v2_bytes, &v2_cfg) {
+                Ok(mut v2_fn) => {
+                    let has_call = v2_fn.blocks.iter().any(|b| {
+                        b.insts.iter().any(|i| {
+                            matches!(
+                                i.op,
+                                aot_x86_ir::X86Op::CallDirect { .. }
+                                    | aot_x86_ir::X86Op::CallExternal { .. }
+                            )
+                        })
+                    });
+                    if has_call {
+                        skipped_lift += 1;
+                        *v2_skip_reasons
+                            .entry("v2_harness:CallUnsupportedInSingleFnHarness".to_string())
+                            .or_insert(0) += 1;
+                        continue;
+                    }
+                    aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);
+                    let v2_opts = aot_llvm_v2::EmitOptions::default();
+                    match aot_llvm_v2::emit_guest_context_function_ir(&v2_fn, &fn_name, &v2_opts, true) {
+                        Ok((ir, intrs, _needs_deopt)) => {
+                            module_ir.push_str(&ir);
+                            module_ir.push('\n');
+                            v2_intrinsics.extend(intrs);
+                            ready.push(ReadyCase {
+                                case: c,
+                                fn_name,
+                                code,
+                            });
+                        }
+                        Err(e) => {
+                            let key = format!("v2_emit:{e:?}").chars().take(64).collect::<String>();
+                            *v2_skip_reasons.entry(key.clone()).or_default() += 1;
+                            *skipped_tr.entry(key).or_default() += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    skipped_lift += 1;
+                    let key = format!("v2_lift:{e:?}").chars().take(64).collect::<String>();
+                    *v2_skip_reasons.entry(key).or_default() += 1;
+                }
+            }
+            continue;
+        }
         let sb = match lift_x86_snippet(lift_slice, 0x2000_0000, c.has_vol_meta) {
             Ok(sb) => sb,
             Err(e) => {
@@ -503,7 +575,6 @@ fn main() {
                 continue;
             }
         };
-        let fn_name = format!("c86_cc_{}_{}", idx, sanitize_ident(&c.name));
         match translate_superblock_to_llvm_ir(
             &fn_name,
             &sb,
@@ -532,7 +603,19 @@ fn main() {
         }
     }
 
-    if update_skip_manifest {
+    if use_v2 {
+        eprintln!(
+            "=== aot_crosscheck --backend=v2: lifted {} cases (skipped_lift={}, skipped_emit={}) ===",
+            ready.len(),
+            skipped_lift,
+            skipped_tr.values().sum::<usize>()
+        );
+        let mut reasons: Vec<(&String, &usize)> = v2_skip_reasons.iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(a.1));
+        for (k, v) in reasons.iter().take(15) {
+            eprintln!("  v2 skip ({v}x): {k}");
+        }
+    } else if update_skip_manifest {
         let mut content = String::from("# Version-controlled expected skips for aot_crosscheck (Phase 0.2)
 ");
         for entry in &actual_skips {
@@ -592,6 +675,33 @@ fn main() {
         module_ir.push('\n');
     }
     emit_llvm_declarations(&mut module_ir);
+    if use_v2 {
+        if module_ir.contains("!invariant.load !99") {
+            writeln!(module_ir, "!99 = !{{}}").unwrap();
+        }
+        if module_ir.contains("@llvm.aarch64.dmb") {
+            writeln!(module_ir, "declare void @llvm.aarch64.dmb(i32)").unwrap();
+        }
+        for decl in &v2_intrinsics {
+            let key = decl
+                .split('@')
+                .nth(1)
+                .and_then(|x| x.split('(').next())
+                .map(|n| format!("@{n}("));
+            let already = key
+                .as_deref()
+                .map(|k| {
+                    module_ir.lines().any(|l| {
+                        (l.starts_with("declare ") || l.starts_with("define ")) && l.contains(k)
+                    })
+                })
+                .unwrap_or(false);
+            if !already {
+                module_ir.push_str(decl);
+                module_ir.push('\n');
+            }
+        }
+    }
 
     eprintln!(
         "=== 3-Way Crosscheck Discovery: {} ready cases (skipped_asm={}, skipped_lift={}, skipped_tr_kinds={}) ===",
@@ -655,6 +765,10 @@ typedef struct __attribute__((aligned(16))) {{
         writeln!(aot_c, "extern void {}(MiniGuestState* s);", r.fn_name).unwrap();
     }
     writeln!(aot_c, "extern void c86_cc_aslr_slide_probe(MiniGuestState* s);").unwrap();
+    if use_v2 {
+        writeln!(aot_c, "void __c86_deopt_exit(uint64_t rip, MiniGuestState* s) {{ s->next_rip = rip; }}").unwrap();
+        writeln!(aot_c, "void __c86_ext_call(uint64_t rip, MiniGuestState* s) {{ s->next_rip = rip; }}").unwrap();
+    }
     writeln!(aot_c, "int main(void) {{").unwrap();
     writeln!(aot_c, "  SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX); setvbuf(stdout, NULL, _IONBF, 0);").unwrap();
     writeln!(aot_c, "  uint8_t* rip_buf = (uint8_t*)VirtualAlloc((void*)0x20000000ULL, 65536, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);").unwrap();
@@ -709,6 +823,9 @@ typedef struct __attribute__((aligned(16))) {{
         for b in &r.code { write!(aot_c, "0x{b:02x},").unwrap(); }
         writeln!(aot_c, "}}; if (rip_buf) memcpy(rip_buf, rc, sizeof(rc)); }}").unwrap();
         writeln!(aot_c, "    {}(&st);", r.fn_name).unwrap();
+        if use_v2 && r.case.expect_fault_rip.is_none() {
+            writeln!(aot_c, "    st.gpr[4] -= 8;").unwrap();
+        }
         writeln!(aot_c, "    int ok = 1;").unwrap();
         for (reg, exp) in &r.case.expect_reg {
             if let Some(ri) = reg_index(reg) {

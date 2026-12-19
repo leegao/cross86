@@ -153,6 +153,8 @@ pub enum AluKind {
     Dec,
     Mul,
     Imul,
+    UMulHi,
+    SMulHi,
 }
 
 impl AluKind {
@@ -414,7 +416,7 @@ pub enum X86Op {
         width: Width,
         src: ValueId,
     },
-    /// Signed/unsigned integer division (`DIV`/`IDIV`) with cold `#DE` deopt guard.
+    /// Signed/unsigned integer division (`DIV`/`IDIV`) quotient with cold `#DE` deopt guard.
     Div {
         signed: bool,
         width: Width,
@@ -422,6 +424,14 @@ pub enum X86Op {
         lo: ValueId,
         divisor: ValueId,
         deopt: DeoptState,
+    },
+    /// Signed/unsigned integer division (`DIV`/`IDIV`) remainder paired with `Div`.
+    Rem {
+        signed: bool,
+        width: Width,
+        hi: ValueId,
+        lo: ValueId,
+        divisor: ValueId,
     },
     /// Memory fence (`MFENCE`/`LFENCE`/`SFENCE`).
     Fence(FenceKind),
@@ -657,6 +667,16 @@ impl X86Inst {
                 out.push(*lo);
                 out.push(*divisor);
                 out.extend(deopt.live_gprs.iter().map(|(_, v)| *v));
+            }
+            X86Op::Rem {
+                hi,
+                lo,
+                divisor,
+                ..
+            } => {
+                out.push(*hi);
+                out.push(*lo);
+                out.push(*divisor);
             }
             X86Op::Fence(_) => {}
             X86Op::AtomicCmpxchg {

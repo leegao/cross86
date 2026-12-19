@@ -11,6 +11,7 @@
 //! - Zero LLVM or `aarch64-ir` dependencies.
 
 pub mod ir;
+pub mod jump_table;
 pub mod lift;
 pub mod passes;
 pub mod verify;
