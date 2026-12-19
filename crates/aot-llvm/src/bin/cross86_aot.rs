@@ -523,6 +523,9 @@ fn run() -> Result<(), String> {
         let v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
         let mut summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
         let mut allowed_rvas: BTreeSet<u32> = BTreeSet::new();
+        let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
+        let mut v2_sharded_rai_cnt: usize = 0;
+        let mut v2_sharded_bare_ret_cnt: usize = 0;
         let max_v2 = v2_max_funcs.unwrap_or(usize::MAX);
         for f in &funcs {
             if allowed_rvas.len() >= max_v2 {
@@ -547,15 +550,25 @@ fn run() -> Result<(), String> {
             };
             let guest_va = pe.image_base + root_rva as u64;
             let sym = format!("c86_aot_fn_{root_rva:08x}");
-            if let Ok(mut v2_fn) = aot_x86_ir::lift::lift_function_with_rodata(
+            match aot_x86_ir::lift::lift_function_with_rodata(
                 &sym,
                 guest_va,
                 bytes,
                 v2_lift_cfg,
                 &v2_rodata_slices,
             ) {
+              Ok(mut v2_fn) => {
                 aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, v2_tso_cfg);
                 allowed_rvas.insert(root_rva);
+                let has_normal_ret = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Ret { .. }));
+                let has_ind_jmp = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Deopt { .. }));
+                let has_call = v2_fn.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, aot_x86_ir::X86Op::CallDirect { .. } | aot_x86_ir::X86Op::CallExternal { .. })));
+                if has_normal_ret && !has_ind_jmp {
+                    v2_sharded_rai_cnt += 1;
+                    if !has_call {
+                        v2_sharded_bare_ret_cnt += 1;
+                    }
+                }
                 // Record direct call edges for .c86deps transitive caller closure.
                 let mut edges: Vec<u32> = Vec::new();
                 for bb in &v2_fn.blocks {
@@ -577,10 +590,32 @@ fn run() -> Result<(), String> {
                     summaries.insert(guest_va, summary);
                 }
                 // Drop `v2_fn` immediately — zero IR text or AST retained across shards.
+              }
+              Err(err) => {
+                let key = format!("{err:?}");
+                let short = if key.len() > 96 { &key[..96] } else { &key };
+                *v2_fallback_reasons.entry(short.to_string()).or_insert(0) += 1;
+              }
             }
         }
         let summary_cnt = summaries.len();
         v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries(summaries);
+        let mut v2_shape_direct = 0usize;
+        let mut v2_shape_generic = 0usize;
+        for c in v2_fast_callees.values() {
+            let mut spec = aot_cfg::FastAbiSpec::default();
+            spec.has_normal_return = true;
+            spec.param_gprs = c.entry_gprs.iter().map(|g| *g as u8).collect();
+            spec.param_xmms = c.entry_xmms.iter().map(|x| x.0).collect();
+            spec.ret_gprs = c.out_gprs.iter().map(|g| *g as u8).collect();
+            spec.ret_xmms = c.out_xmms.iter().map(|x| x.0).collect();
+            let shape = aot_cfg::abi_shape::classify_abi_shape(&spec);
+            if shape.shape_id < aot_cfg::abi_shape::SHAPE_ID_GENERIC {
+                v2_shape_direct += 1;
+            } else {
+                v2_shape_generic += 1;
+            }
+        }
         v2_fast_callees.retain(|_, c| c.is_cross_shard_eligible());
         eprintln!(
             "[v2] sharded streaming metadata pre-pass (Unknown #118/#119): {} v2-eligible, {} summaries -> {} cross-shard _v2fast callees, {} call-edge roots in {:.2}s (0 IR text retained)",
@@ -590,6 +625,21 @@ fn run() -> Result<(), String> {
             v2_direct_call_edges.len(),
             pre_t0.elapsed().as_secs_f64(),
         );
+        eprintln!(
+            "Phase 3.5 v2_rai_bare_ret (v2 sharded): {v2_sharded_rai_cnt}/{} rai_safe, {v2_sharded_bare_ret_cnt}/{} bare_ret_safe",
+            allowed_rvas.len(),
+            allowed_rvas.len(),
+        );
+        eprintln!(
+            "Phase 3.3 Shapes 0..30 activation (v2 sharded): {v2_shape_direct} direct-shape bodies, {v2_shape_generic} Shape-31 generic"
+        );
+        if !v2_fallback_reasons.is_empty() {
+            let mut reasons_sorted: Vec<(String, usize)> = v2_fallback_reasons.into_iter().collect();
+            reasons_sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (reason, cnt) in reasons_sorted.into_iter().take(10) {
+                eprintln!("[v2] sharded fallback ({cnt}x): {reason}");
+            }
+        }
         v2_sharded_allowed_rvas = Some(allowed_rvas);
     }
     if use_v2_ir && !pe.has_writable_code_section && !sharded {
@@ -1007,6 +1057,17 @@ fn run() -> Result<(), String> {
         outs
     };
 
+    if num_shards > 1 {
+        let mut by_time: Vec<(usize, f64, usize, usize, u32, u32)> = shard_outputs
+            .iter()
+            .map(|o| (o.shard_idx, o.elapsed_secs, o.native_count, o.obj_bytes_len, o.first_rva, o.last_rva))
+            .collect();
+        by_time.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        eprintln!("[shard-profile] top slowest shards (of {num_shards}):");
+        for (idx, secs, nat, bytes, lo, hi) in by_time.into_iter().take(5) {
+            eprintln!("  shard #{idx:03} ({lo:#x}..{hi:#x}): {secs:.2}s, {nat} native, {bytes} obj bytes");
+        }
+    }
     for out in shard_outputs {
         native_count += out.native_count;
         stub_count += out.stub_count;
@@ -1479,6 +1540,10 @@ struct ShardOutput {
     fallback_rvas: Vec<(u32, String)>,
     obj_path: Option<PathBuf>,
     obj_bytes_len: usize,
+    shard_idx: usize,
+    elapsed_secs: f64,
+    first_rva: u32,
+    last_rva: u32,
 }
 
 fn extract_ir_decl_symbol(line: &str) -> Option<&str> {
@@ -1532,6 +1597,9 @@ fn compile_shard(
     shard_idx: usize,
     chunk: &[aot_cfg::FunctionSpanSet],
 ) -> Result<ShardOutput, String> {
+    let shard_t0 = Instant::now();
+    let first_rva = chunk.first().map_or(0, |f| f.root_rva);
+    let last_rva = chunk.last().map_or(0, |f| f.root_rva);
     let mut ir = String::new();
     writeln!(
         ir,
@@ -2029,5 +2097,9 @@ fn compile_shard(
         fallback_rvas,
         obj_path,
         obj_bytes_len,
+        shard_idx,
+        elapsed_secs: shard_t0.elapsed().as_secs_f64(),
+        first_rva,
+        last_rva,
     })
 }

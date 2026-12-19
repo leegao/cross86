@@ -76,6 +76,7 @@ impl FrontendThread for Arm64EcThread {
             classify_code_target(guest_context.rip),
             CodeTarget::X64(address) if address == guest_context.rip
         ) && !crate::aot_loader::has_aot_entry(guest_context.rip)
+            && !crate::aot_loader::is_active_ext_call_return_rip(guest_context.rip)
     }
 
     fn resolve_entry_target(&mut self, guest_rip: u64) -> u64 {

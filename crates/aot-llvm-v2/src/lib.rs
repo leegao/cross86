@@ -1526,29 +1526,44 @@ fn emit_ir_impl(
                                 );
                             }
                             MemOrder::TsoAcquire => {
-                                if *ty == MemType::V128 {
-                                    // ARM64EC LLVM 21: 128-bit atomic loads require i128 + bitcast (or volatile/relaxed).
-                                    // Unknown #106: use align 1 for unaligned x86-64 SIMD loads (movdqu/movups/movupd).
-                                    let _ = writeln!(
-                                        em.ir,
-                                        "  {} = load <2 x i64>, ptr {ptr}, align 1",
-                                        val_name(dst)
-                                    );
-                                    let _ = writeln!(em.ir, "  fence acquire");
-                                } else {
+                                let allow_atomic = *ty == MemType::I8
+                                    || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                                if allow_atomic {
                                     let _ = writeln!(
                                         em.ir,
                                         "  {} = load atomic {lty}, ptr {ptr} acquire, align {align}",
                                         val_name(dst)
                                     );
+                                } else {
+                                    // Unknown #106 / #123: ARM64 ldar faults (SIGBUS) on unaligned multi-byte
+                                    // addresses, and Wine NtContinueNative clobbers volatile q0 on fixup.
+                                    // Plain align-1 load + fence acquire lowers to ldr + dmb ishld (unaligned-safe).
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = load {lty}, ptr {ptr}, align 1",
+                                        val_name(dst)
+                                    );
+                                    let _ = writeln!(em.ir, "  fence acquire");
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {} = load atomic {lty}, ptr {ptr} seq_cst, align {align}",
-                                    val_name(dst)
-                                );
+                                let allow_atomic = *ty == MemType::I8
+                                    || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                                if allow_atomic {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = load atomic {lty}, ptr {ptr} seq_cst, align {align}",
+                                        val_name(dst)
+                                    );
+                                } else {
+                                    let _ = writeln!(em.ir, "  fence seq_cst");
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = load {lty}, ptr {ptr}, align 1",
+                                        val_name(dst)
+                                    );
+                                    let _ = writeln!(em.ir, "  fence seq_cst");
+                                }
                             }
                         }
                     }
@@ -1569,22 +1584,33 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            if *ty == MemType::V128 {
-                                let _ = writeln!(em.ir, "  fence release");
-                                // Unknown #106: use align 1 for unaligned x86-64 SIMD stores (movdqu/movups/movupd).
-                                let _ = writeln!(em.ir, "  store <2 x i64> {v}, ptr {ptr}, align 1");
-                            } else {
+                            let allow_atomic = *ty == MemType::I8
+                                || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                            if allow_atomic {
                                 let _ = writeln!(
                                     em.ir,
                                     "  store atomic {lty} {v}, ptr {ptr} release, align {align}"
                                 );
+                            } else {
+                                // Unknown #106 / #123: ARM64 stlr faults (SIGBUS) on unaligned multi-byte
+                                // addresses. fence release + align-1 store lowers to dmb ish + str (unaligned-safe).
+                                let _ = writeln!(em.ir, "  fence release");
+                                let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            let _ = writeln!(
-                                em.ir,
-                                "  store atomic {lty} {v}, ptr {ptr} seq_cst, align {align}"
-                            );
+                            let allow_atomic = *ty == MemType::I8
+                                || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                            if allow_atomic {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  store atomic {lty} {v}, ptr {ptr} seq_cst, align {align}"
+                                );
+                            } else {
+                                let _ = writeln!(em.ir, "  fence seq_cst");
+                                let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
+                                let _ = writeln!(em.ir, "  fence seq_cst");
+                            }
                         }
                     }
                 }
@@ -2127,17 +2153,28 @@ fn emit_ir_impl(
                         let sc = em.next_tmp();
                         match order {
                             MemOrder::Relaxed => {
-                                let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align {align}{inv}");
+                                let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1{inv}");
                             }
                             MemOrder::TsoAcquire => {
-                                let raw = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
-                                let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
+                                if opts.features.contains("+rcpc-immo") {
+                                    let raw = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
+                                    let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
+                                } else {
+                                    let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
+                                    let _ = writeln!(em.ir, "  fence acquire");
+                                }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
-                                let raw = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} seq_cst, align {align}");
-                                let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
+                                if opts.features.contains("+rcpc-immo") {
+                                    let raw = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} seq_cst, align {align}");
+                                    let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
+                                } else {
+                                    let _ = writeln!(em.ir, "  fence seq_cst");
+                                    let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
+                                    let _ = writeln!(em.ir, "  fence seq_cst");
+                                }
                             }
                         }
                         let ins = em.next_tmp();
@@ -2163,17 +2200,28 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  {sc} = extractelement {vty} {vv}, i32 0");
                     match order {
                         MemOrder::Relaxed => {
-                            let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align {align}");
+                            let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            let raw = em.next_tmp();
-                            let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
-                            let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
+                            if opts.features.contains("+rcpc-immo") {
+                                let raw = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
+                                let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
+                            } else {
+                                let _ = writeln!(em.ir, "  fence release");
+                                let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                            }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            let raw = em.next_tmp();
-                            let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
-                            let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} seq_cst, align {align}");
+                            if opts.features.contains("+rcpc-immo") {
+                                let raw = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
+                                let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} seq_cst, align {align}");
+                            } else {
+                                let _ = writeln!(em.ir, "  fence seq_cst");
+                                let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                                let _ = writeln!(em.ir, "  fence seq_cst");
+                            }
                         }
                     }
                 }
@@ -3199,13 +3247,62 @@ mod tests {
         let (ir, obj) =
             compile_function_arm64ec(&func, &EmitOptions::default()).expect("compile -O2");
         assert!(ir.contains("!invariant.load !99"), "expected !invariant.load on .rdata:\n{ir}");
-        assert!(ir.contains("load atomic i64"), "expected atomic acquire on heap load:\n{ir}");
+        assert!(ir.contains("fence acquire"), "expected unaligned-safe fence acquire on heap load:\n{ir}");
         assert!(ir.contains("store i64"), "expected relaxed store on non-escaping stack:\n{ir}");
 
         let disasm = disassemble_coff(&obj, "tso_5layer");
         assert_zero_forbidden_ec_regs(&disasm);
-        assert!(disasm.contains("ldar"), "expected ldar for heap TsoAcquire:\n{disasm}");
+        assert!(disasm.contains("dmb\tishld") || disasm.contains("dmb ishld"), "expected dmb ishld for unaligned-safe heap TsoAcquire:\n{disasm}");
+        assert!(!disasm.contains("ldar\t") && !disasm.contains("ldar "), "multi-byte heap TsoAcquire without +rcpc-immo must not emit faulting ldar:\n{disasm}");
         assert!(!disasm.contains("stlr"), "stack store should be plain str, not stlr:\n{disasm}");
+    }
+
+    /// Unknown #123/#124 regression: multi-byte TSO loads/stores without `+rcpc-immo` must emit
+    /// unaligned-safe `align 1` + `fence` (`ldr`+`dmb ishld` / `dmb ish`+`str`) so 4-byte-aligned
+    /// 8-byte accesses never raise ARM64 `ldar`/`stlr` alignment faults, while 1-byte `I8` accesses
+    /// still use `ldarb`/`stlrb`.
+    #[test]
+    fn unknown123_unaligned_tso_load_store_avoids_faulting_ldar_stlr() {
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x41, 0x04, // mov rax, [rcx+4] (unaligned 8-byte TsoAcquire)
+            0x48, 0x89, 0x42, 0x04, // mov [rdx+4], rax (unaligned 8-byte TsoRelease)
+            0x0f, 0xb6, 0x49, 0x01, // movzx ecx, byte ptr [rcx+1] (1-byte TsoAcquire -> ldarb)
+            0x88, 0x4a, 0x01,       // mov [rdx+1], cl (1-byte TsoRelease -> stlrb)
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("unk123_tso", 0x140005000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+
+        let (ir, obj) = compile_function_arm64ec(&func, &EmitOptions::default()).expect("compile -O2");
+        assert!(ir.contains("load i64, ptr") && ir.contains("align 1"), "expected align 1 i64 load:
+{ir}");
+        assert!(ir.contains("store i64") && ir.contains("align 1"), "expected align 1 i64 store:
+{ir}");
+        assert!(ir.contains("fence acquire"), "expected fence acquire:
+{ir}");
+        assert!(ir.contains("fence release"), "expected fence release:
+{ir}");
+        assert!(ir.contains("load atomic i8"), "1-byte TsoAcquire should still emit load atomic i8:
+{ir}");
+        assert!(ir.contains("store atomic i8"), "1-byte TsoRelease should still emit store atomic i8:
+{ir}");
+
+        let disasm = disassemble_coff(&obj, "unk123_tso");
+        assert_zero_forbidden_ec_regs(&disasm);
+        assert!(!disasm.contains("ldar	") && !disasm.contains("ldar "), "must not emit multi-byte ldar:
+{disasm}");
+        assert!(!disasm.contains("stlr	") && !disasm.contains("stlr "), "must not emit multi-byte stlr:
+{disasm}");
+        assert!(disasm.contains("ldarb"), "1-byte load should emit ldarb:
+{disasm}");
+        assert!(disasm.contains("stlrb"), "1-byte store should emit stlrb:
+{disasm}");
+        assert!(disasm.contains("dmb	ishld") || disasm.contains("dmb ishld"), "expected dmb ishld:
+{disasm}");
+        assert!(disasm.contains("dmb	ish
+") || disasm.contains("dmb ish
+"), "expected dmb ish:
+{disasm}");
     }
 
     /// Stage C end-to-end: IMUL, CDQ, IDIV (cold #DE deopt), POPCNT, TZCNT, LOCK CMPXCHG, MFENCE.

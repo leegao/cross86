@@ -32,6 +32,28 @@ const C86_GLOBAL_FLAG_REQUIRES_RCPC2: u32 = 1 << 1;
 const STATUS_AOT_STRICT_FAILURE: i32 = 0xC000_0001u32 as i32; // STATUS_UNSUCCESSFUL
 
 static AOT_STRICT_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
+static AOT_DEBUG_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
+
+/// Returns true when `CROSS86_AOT_DEBUG=1` (or `true`/`yes`) is set in the process environment.
+/// Gates verbose per-hit diagnostic prints off the hot execution path.
+fn is_aot_debug() -> bool {
+    let cached = AOT_DEBUG_CACHE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let enabled = match windows_aarch64::config::environment_variable_ascii(b"CROSS86_AOT_DEBUG") {
+        Some(val) => {
+            let decoded = String::from_utf16_lossy(&val);
+            let trimmed = decoded.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    };
+    AOT_DEBUG_CACHE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    enabled
+}
 
 /// Returns true when `CROSS86_AOT_STRICT=1` (or `true`/`yes`) is set in the process environment.
 /// In strict mode, missing `.aot.dll` for a guest EXE, header/ABI/feature mismatches, or
@@ -377,6 +399,9 @@ pub(crate) struct AotDeoptAnchor {
     pub(crate) state_ptr: *mut MiniGuestState,
     pub(crate) thunk_sp: u64,
     pub(crate) thread_state: *mut crate::thread::ThreadState,
+    /// Active `@__c86_ext_call` guest return RIP while this AOT frame is suspended in
+    /// `run_jit_call_until`. Prevents JIT block-chaining from skipping past the return boundary.
+    pub(crate) ext_call_return_rip: u64,
 }
 
 impl AotDeoptAnchor {
@@ -385,6 +410,7 @@ impl AotDeoptAnchor {
         state_ptr: core::ptr::null_mut(),
         thunk_sp: 0,
         thread_state: core::ptr::null_mut(),
+        ext_call_return_rip: 0,
     };
 }
 
@@ -417,6 +443,7 @@ impl DeoptAnchorGuard {
             state_ptr,
             thunk_sp: 0,
             thread_state,
+            ext_call_return_rip: 0,
         };
         ts.aot_deopt_depth = idx + 1;
         let thunk_sp_ptr = unsafe { &mut (*thread_state).aot_deopt_anchors[idx].thunk_sp as *mut u64 };
@@ -438,6 +465,55 @@ impl Drop for DeoptAnchorGuard {
             && ts.aot_deopt_anchors[self.prev_depth].frame_sp == self.frame_sp
         {
             ts.aot_deopt_depth = self.prev_depth;
+        }
+    }
+}
+
+/// Returns true if `rip` is the pending return address of an active `@__c86_ext_call`
+/// on the current thread. Used by `can_link_transfer` so JIT never chains past the
+/// return boundary back into the middle of an AOT caller.
+pub(crate) fn is_active_ext_call_return_rip(rip: u64) -> bool {
+    if rip == 0 {
+        return false;
+    }
+    let cpu_area = crate::abi::current_cpu_area();
+    let Some(ts) = (unsafe { crate::thread::from_cpu_area(cpu_area) }) else {
+        return false;
+    };
+    let depth = ts.aot_deopt_depth.min(AOT_DEOPT_ANCHOR_CAP);
+    ts.aot_deopt_anchors[..depth]
+        .iter()
+        .any(|a| a.ext_call_return_rip == rip)
+}
+
+struct ExtCallReturnGuard {
+    thread_state: *mut crate::thread::ThreadState,
+    anchor_idx: usize,
+    prev_rip: u64,
+}
+
+impl ExtCallReturnGuard {
+    unsafe fn enter(thread_state: *mut crate::thread::ThreadState, return_rip: u64) -> Option<Self> {
+        let ts = unsafe { &mut *thread_state };
+        if ts.aot_deopt_depth == 0 {
+            return None;
+        }
+        let anchor_idx = ts.aot_deopt_depth - 1;
+        let prev_rip = ts.aot_deopt_anchors[anchor_idx].ext_call_return_rip;
+        ts.aot_deopt_anchors[anchor_idx].ext_call_return_rip = return_rip;
+        Some(Self {
+            thread_state,
+            anchor_idx,
+            prev_rip,
+        })
+    }
+}
+
+impl Drop for ExtCallReturnGuard {
+    fn drop(&mut self) {
+        let ts = unsafe { &mut *self.thread_state };
+        if self.anchor_idx < ts.aot_deopt_depth {
+            ts.aot_deopt_anchors[self.anchor_idx].ext_call_return_rip = self.prev_rip;
         }
     }
 }
@@ -1322,7 +1398,7 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     }
     let context = unsafe { &mut (*thread_ptr).context };
     sync_mini_to_guest(&st, context, st.next_rip);
-    if hits <= 5 || hits == 10 || hits == 50 || hits == 100 || (hits % 250 == 0) {
+    if hits == 1 || (is_aot_debug() && (hits <= 5 || hits == 10 || hits == 50 || hits == 100 || (hits % 250 == 0))) {
         let mut msg = String::new();
         let _ = write!(
             &mut msg,
@@ -1941,6 +2017,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     let expected_rsp = call_rsp.wrapping_add(8);
     let ts = unsafe { &mut *thread_ptr };
     sync_mini_to_guest(st, &mut ts.context, target_rip);
+    let _ret_guard = unsafe { ExtCallReturnGuard::enter(thread_ptr, return_rip) };
     match ts.run_jit_call_until(return_rip, expected_rsp) {
         Ok(()) => {
             sync_guest_to_mini(&ts.context, st, st.image_slide, st.smc_epoch_ptr, None);
