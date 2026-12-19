@@ -16,7 +16,7 @@ mod flags;
 mod state_sync;
 mod string_helpers;
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, V2FastCallee};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, summarize_v2_fast_callee, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -120,6 +120,8 @@ pub struct EmitOptions {
     pub flush_state_on_deopt: bool,
     /// Phase 5.2: Optional x64 LSDA exception-handling spec for zero-cost `invoke`/`landingpad`.
     pub eh_spec: Option<EhSpec>,
+    /// Emit `dso_local fastcc` for `_v2` inner bodies and `declare fastcc` for cross-shard calls.
+    pub external_v2_fast_abi: bool,
 }
 
 impl Default for EmitOptions {
@@ -131,6 +133,7 @@ impl Default for EmitOptions {
             opt_level: 2,
             flush_state_on_deopt: false,
             eh_spec: None,
+            external_v2_fast_abi: false,
         }
     }
 }
@@ -395,9 +398,9 @@ pub fn emit_guest_context_function_ir_with_callees(
         let ret_ty = self_sig.ret_ty();
         let total_outs = self_sig.out_gprs.len() + self_sig.out_xmms.len();
         if total_outs == 0 {
-            let _ = writeln!(full, "  call fastcc void @\"#{}_v2\"({})", self_sig.sym, call_args.join(", "));
+            let _ = writeln!(full, "  call fastcc void @\"{}\"({})", self_sig.ir_sym(opts.external_v2_fast_abi), call_args.join(", "));
         } else {
-            let _ = writeln!(full, "  %res = call fastcc {ret_ty} @\"#{}_v2\"({})", self_sig.sym, call_args.join(", "));
+            let _ = writeln!(full, "  %res = call fastcc {ret_ty} @\"{}\"({})", self_sig.ir_sym(opts.external_v2_fast_abi), call_args.join(", "));
         }
         let mut rsp_out_var: Option<String> = None;
         for (i, &g) in self_sig.out_gprs.iter().enumerate() {
@@ -754,10 +757,12 @@ fn emit_ir_impl(
                 params.push(format!("<2 x i64> %arg_xmm{}", x.0));
             }
             let ret_ty = sig.ret_ty();
+            let is_ext = opts.external_v2_fast_abi && sig.is_cross_shard_eligible();
+            let linkage_kw = if is_ext { "dso_local" } else { "internal" };
+            let inner_sym = sig.ir_sym(opts.external_v2_fast_abi);
             let _ = writeln!(
                 em.ir,
-                "define internal fastcc {ret_ty} @\"#{}_v2\"({}) uwtable {{",
-                sig.sym,
+                "define {linkage_kw} fastcc {ret_ty} @\"{inner_sym}\"({}) uwtable {{",
                 params.join(", ")
             );
         }
@@ -2489,6 +2494,10 @@ fn emit_ir_impl(
                     let rsp_call = em.next_tmp();
                     let _ = writeln!(em.ir, "  {rsp_call} = sub i64 {}, 8", val_name(rsp_pre));
                     if let Some(callee) = v2_fast_callees.get(target_va) {
+                        if opts.external_v2_fast_abi && callee.is_cross_shard_eligible() {
+                            em.needed_intrinsics.insert(callee.declare_fast_ir());
+                        }
+                        let callee_ir_sym = callee.ir_sym(opts.external_v2_fast_abi);
                         let mut cargs: Vec<String> = Vec::new();
                         if callee.needs_state {
                             cargs.push("ptr %state".to_string());
@@ -2518,15 +2527,13 @@ fn emit_ir_impl(
                                 if rty == "void" {
                                     let _ = writeln!(
                                         em.ir,
-                                        "  invoke fastcc void @\"#{}_v2\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
-                                        callee.sym,
+                                        "  invoke fastcc void @\"{callee_ir_sym}\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
                                         cargs.join(", ")
                                     );
                                 } else {
                                     let _ = writeln!(
                                         em.ir,
-                                        "  {res_var} = invoke fastcc {rty} @\"#{}_v2\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
-                                        callee.sym,
+                                        "  {res_var} = invoke fastcc {rty} @\"{callee_ir_sym}\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
                                         cargs.join(", ")
                                     );
                                 }
@@ -2558,30 +2565,26 @@ fn emit_ir_impl(
                             } else if rty == "void" {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  call fastcc void @\"#{}_v2\"({})",
-                                    callee.sym,
+                                    "  call fastcc void @\"{callee_ir_sym}\"({})",
                                     cargs.join(", ")
                                 );
                             } else {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {res_var} = call fastcc {rty} @\"#{}_v2\"({})",
-                                    callee.sym,
+                                    "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({})",
                                     cargs.join(", ")
                                 );
                             }
                         } else if rty == "void" {
                             let _ = writeln!(
                                 em.ir,
-                                "  call fastcc void @\"#{}_v2\"({})",
-                                callee.sym,
+                                "  call fastcc void @\"{callee_ir_sym}\"({})",
                                 cargs.join(", ")
                             );
                         } else {
                             let _ = writeln!(
                                 em.ir,
-                                "  {res_var} = call fastcc {rty} @\"#{}_v2\"({})",
-                                callee.sym,
+                                "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({})",
                                 cargs.join(", ")
                             );
                         }
@@ -2605,7 +2608,7 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                         let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                         for &(g, v) in in_gprs {
-                            if g != Gpr::Rsp && cur_sync.gprs.get(&g) == Some(&v) {
+                            if g != Gpr::Rsp && cur_sync.get_gpr(g) == Some(v) {
                                 continue;
                             }
                             let slot = g as u8;
@@ -2618,7 +2621,7 @@ fn emit_ir_impl(
                             }
                         }
                         for &(x, v) in in_xmms {
-                            if cur_sync.xmms.get(&x) == Some(&v) {
+                            if cur_sync.get_xmm(x) == Some(v) {
                                 continue;
                             }
                             let slot = 12 + (x.0 as usize);
@@ -2690,7 +2693,7 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                     let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                     for &(g, v) in &deopt.live_gprs {
-                        if g != Gpr::Rsp && cur_sync.gprs.get(&g) == Some(&v) {
+                        if g != Gpr::Rsp && cur_sync.get_gpr(g) == Some(v) {
                             continue;
                         }
                         let slot = g as u8;
@@ -2703,7 +2706,7 @@ fn emit_ir_impl(
                         }
                     }
                     for &(x, v) in in_xmms {
-                        if cur_sync.xmms.get(&x) == Some(&v) {
+                        if cur_sync.get_xmm(x) == Some(v) {
                             continue;
                         }
                         let slot = 12 + (x.0 as usize);
@@ -2937,7 +2940,7 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  {ra_ptr} = inttoptr i64 {ra_addr} to ptr");
                     let _ = writeln!(em.ir, "  {ra_val} = load i64, ptr {ra_ptr}, align 8");
                     for &(g, v) in out_gprs {
-                        if cur_sync.gprs.get(&g) == Some(&v) {
+                        if cur_sync.get_gpr(g) == Some(v) {
                             continue;
                         }
                         let slot = g as u8;
@@ -2946,7 +2949,7 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
                     }
                     for &(x, v) in out_xmms {
-                        if cur_sync.xmms.get(&x) == Some(&v) {
+                        if cur_sync.get_xmm(x) == Some(v) {
                             continue;
                         }
                         let slot = 12 + (x.0 as usize);

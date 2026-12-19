@@ -497,7 +497,7 @@ jobs:
           ITERATIONS: ${{ inputs.iterations || '3' }}
         run: |
           python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
-          import os, statistics, json
+          import os, re, glob, statistics, json
 
           preset = os.environ["PRESET"]
           exe_name = os.environ["EXE_NAME"]
@@ -547,6 +547,33 @@ jobs:
               print(f"**Median runtime ratio (`aot-llvmv2-O2` / `aot-llvm-O2`):** `{llvmv2_med / llvm_med:.3f}x`")
           if llvmv2_med > 0:
               print(f"**Median runtime ratio (`aot-jit` / `aot-llvmv2-O2`):** `{jit_med / llvmv2_med:.3f}x`")
+
+          # Unknown #120 fix: for time-bounded benchmarks like `zstd -b3 -i2` (which always
+          # run for fixed wall-clock seconds per phase), parse internal throughput metrics
+          # directly from stdout logs so Wine startup and fixed-duration loops do not mask
+          # real AOT speedups.
+          if preset == "zstd":
+              zstd_re = re.compile(r"([0-9]+\.[0-9]+)\s*MB/s,\s*([0-9]+\.[0-9]+)\s*MB/s")
+              z_rows = {}
+              for mode in modes:
+                  comp_vals, decomp_vals = [], []
+                  for lp in sorted(glob.glob(f"bench_logs/{mode}_iter*.log")):
+                      with open(lp, errors="replace") as lf:
+                          matches = zstd_re.findall(lf.read())
+                      if matches:
+                          c, d = matches[-1]
+                          comp_vals.append(float(c))
+                          decomp_vals.append(float(d))
+                  if comp_vals and decomp_vals:
+                      z_rows[mode] = (statistics.median(comp_vals), statistics.median(decomp_vals))
+              if len(z_rows) == len(modes):
+                  print("\n### Internal Throughput (`zstd -b3 -i2` stdout — excludes Wine startup & fixed `-i2` wall timer)\n")
+                  print("| Mode | Compress Median (MB/s) | Decompress Median (MB/s) | Compress vs JIT | Decompress vs JIT |")
+                  print("|------|-----------------------:|-------------------------:|----------------:|------------------:|")
+                  jc, jd = z_rows["aot-jit"]
+                  for mode in modes:
+                      c, d = z_rows[mode]
+                      print(f"| `{mode}` | {c:.1f} | {d:.1f} | {c / jc:.3f}x | {d / jd:.3f}x |")
           PY
 
       - name: Upload benchmark logs and results

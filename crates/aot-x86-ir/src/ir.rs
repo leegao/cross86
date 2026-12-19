@@ -284,6 +284,15 @@ impl AddrExpr {
             .into_iter()
             .chain(self.index.map(|(v, _)| v))
     }
+
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        if let Some(b) = &mut self.base {
+            f(b);
+        }
+        if let Some((i, _)) = &mut self.index {
+            f(i);
+        }
+    }
 }
 
 /// Memory provenance tag carried through x86-SSA for sound 5-layer TSO relaxation & LLVM AA.
@@ -848,6 +857,169 @@ impl X86Inst {
         out
     }
 
+    /// Visits every `ValueId` read by this instruction in-place (for SSA rewriting passes).
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        match &mut self.op {
+            X86Op::Const(_, _)
+            | X86Op::EntryGpr(_)
+            | X86Op::EntryFlags
+            | X86Op::EntryXmm(_)
+            | X86Op::ZeroXmm
+            | X86Op::ConstFlag { .. }
+            | X86Op::MaterializeRflags { .. }
+            | X86Op::EvalCond { .. }
+            | X86Op::EvalFlag { .. }
+            | X86Op::Fence(_) => {}
+            X86Op::BitTest { val, bit_idx, .. } => {
+                f(val);
+                f(bit_idx);
+            }
+            X86Op::DoubleShift { dst_in, src, count, .. } => {
+                f(dst_in);
+                f(src);
+                f(count);
+            }
+            X86Op::ScalarFp { dst_vec, src_vec, .. }
+            | X86Op::MergeScalarFp { dst_vec, src_vec, .. } => {
+                f(dst_vec);
+                f(src_vec);
+            }
+            X86Op::PackedFp { lhs, rhs, .. }
+            | X86Op::VecBitwise { lhs, rhs, .. }
+            | X86Op::FpCmp { lhs, rhs, .. }
+            | X86Op::VecShuffle { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            X86Op::CvtPs2Pd { src }
+            | X86Op::CvtTsd2Si { src, .. }
+            | X86Op::MovGprToXmm { src, .. }
+            | X86Op::MovXmmToGpr { src, .. }
+            | X86Op::X87UnaryF64 { src, .. }
+            | X86Op::X87F32ToF64(src)
+            | X86Op::X87F64ToF32(src)
+            | X86Op::X87SiToF64 { src, .. }
+            | X86Op::X87F64ToSi { src, .. } => {
+                f(src);
+            }
+            X86Op::X87BinF64 { lhs, rhs, .. } | X86Op::X87CmpF64 { lhs, rhs } => {
+                f(lhs);
+                f(rhs);
+            }
+            X86Op::CvtSs2Sd { dst_vec, src }
+            | X86Op::CvtSd2Ss { dst_vec, src }
+            | X86Op::CvtSi2Fp { dst_vec, src, .. } => {
+                f(dst_vec);
+                f(src);
+            }
+            X86Op::LoadScalarFp { addr, .. } => {
+                addr.visit_values_mut(&mut f);
+            }
+            X86Op::StoreScalarFp { addr, val, .. } => {
+                addr.visit_values_mut(&mut f);
+                f(val);
+            }
+            X86Op::Copy(_, v)
+            | X86Op::Zext(_, v)
+            | X86Op::Sext(_, v)
+            | X86Op::Trunc(_, v) => f(v),
+            X86Op::InsertSubReg { dst_full, src, .. } => {
+                f(dst_full);
+                f(src);
+            }
+            X86Op::Alu { lhs, rhs, .. } => {
+                f(lhs);
+                if let Some(r) = rhs {
+                    f(r);
+                }
+            }
+            X86Op::Shift { val, count, .. } => {
+                f(val);
+                f(count);
+            }
+            X86Op::Cmp { lhs, rhs, .. } | X86Op::Test { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            X86Op::Select { cond, true_val, false_val, .. } => {
+                f(cond);
+                f(true_val);
+                f(false_val);
+            }
+            X86Op::Lea(addr) | X86Op::Load { addr, .. } => {
+                addr.visit_values_mut(&mut f);
+            }
+            X86Op::Store { addr, val, .. } => {
+                addr.visit_values_mut(&mut f);
+                f(val);
+            }
+            X86Op::BitOp { src, .. } => f(src),
+            X86Op::Div { hi, lo, divisor, deopt, .. } => {
+                f(hi);
+                f(lo);
+                f(divisor);
+                for (_, v) in &mut deopt.live_gprs {
+                    f(v);
+                }
+            }
+            X86Op::Rem { hi, lo, divisor, .. } => {
+                f(hi);
+                f(lo);
+                f(divisor);
+            }
+            X86Op::AtomicCmpxchg { addr, expected, desired, .. } => {
+                addr.visit_values_mut(&mut f);
+                f(expected);
+                f(desired);
+            }
+            X86Op::AtomicXadd { addr, delta, .. } => {
+                addr.visit_values_mut(&mut f);
+                f(delta);
+            }
+            X86Op::RepStos { dst, val, count, .. } => {
+                f(dst);
+                f(val);
+                f(count);
+            }
+            X86Op::RepMovs { dst, src, count, .. } => {
+                f(dst);
+                f(src);
+                f(count);
+            }
+            X86Op::RepScas { dst, val, count, .. } => {
+                f(dst);
+                f(val);
+                f(count);
+            }
+            X86Op::CallDirect { in_gprs, in_xmms, .. } => {
+                for (_, v) in in_gprs {
+                    f(v);
+                }
+                for (_, v) in in_xmms {
+                    f(v);
+                }
+            }
+            X86Op::CallExternal { target, deopt, in_xmms, .. } => {
+                f(target);
+                for (_, v) in &mut deopt.live_gprs {
+                    f(v);
+                }
+                for (_, v) in in_xmms {
+                    f(v);
+                }
+            }
+            X86Op::CallResultGpr { call_id, .. } | X86Op::CallResultXmm { call_id, .. } => {
+                f(call_id);
+            }
+            X86Op::DeoptExit { target_rip, deopt } => {
+                f(target_rip);
+                for (_, v) in &mut deopt.live_gprs {
+                    f(v);
+                }
+            }
+        }
+    }
+
     /// Collects all `FlagTokenId`s read by this instruction.
     pub fn used_flags(&self) -> Vec<FlagTokenId> {
         let mut out = Vec::new();
@@ -938,6 +1110,32 @@ impl Terminator {
                 let mut v = vec![*target_rip];
                 v.extend(deopt.live_gprs.iter().map(|(_, val)| *val));
                 v
+            }
+        }
+    }
+
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        match self {
+            Terminator::Jump(_) => {}
+            Terminator::CondBranch { cond, .. } => f(cond),
+            Terminator::Switch { idx, .. } => f(idx),
+            Terminator::Ret { ret_val, rsp_out, out_gprs, out_xmms } => {
+                f(rsp_out);
+                if let Some(rv) = ret_val {
+                    f(rv);
+                }
+                for (_, val) in out_gprs {
+                    f(val);
+                }
+                for (_, val) in out_xmms {
+                    f(val);
+                }
+            }
+            Terminator::Deopt { target_rip, deopt } => {
+                f(target_rip);
+                for (_, val) in &mut deopt.live_gprs {
+                    f(val);
+                }
             }
         }
     }

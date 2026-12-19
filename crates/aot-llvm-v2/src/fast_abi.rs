@@ -24,6 +24,42 @@ pub struct V2FastCallee {
 }
 
 impl V2FastCallee {
+    /// Unknown #122 (mirrors Unknown #47): ARM64EC `AArch64Arm64ECCallLowering`
+    /// corrupts COFF EC symbols on `dso_local fastcc @"#..."` and fails exit-thunk
+    /// lowering when returning >8 GPRs or >8 XMMs. Cross-shard `_v2` bodies therefore
+    /// use unprefixed `dso_local` IR names when eligible.
+    pub fn is_cross_shard_eligible(&self) -> bool {
+        self.out_gprs.len() <= 8 && self.out_xmms.len() <= 8
+    }
+
+    pub fn ir_sym(&self, external_v2_fast_abi: bool) -> String {
+        if external_v2_fast_abi && self.is_cross_shard_eligible() {
+            format!("{}_v2", self.sym)
+        } else {
+            format!("#{}_v2", self.sym)
+        }
+    }
+
+    /// Returns an LLVM `declare fastcc ...` line for cross-shard callers (unprefixed).
+    pub fn declare_fast_ir(&self) -> String {
+        let mut params: Vec<&'static str> = Vec::new();
+        if self.needs_state {
+            params.push("ptr");
+        }
+        for _ in &self.entry_gprs {
+            params.push("i64");
+        }
+        for _ in &self.entry_xmms {
+            params.push("<2 x i64>");
+        }
+        format!(
+            "declare fastcc {} @\"{}_v2\"({})",
+            self.ret_ty(),
+            self.sym,
+            params.join(", ")
+        )
+    }
+
     pub fn ret_ty(&self) -> String {
         let mut fields: Vec<&'static str> = Vec::new();
         for _ in &self.out_gprs {
@@ -49,8 +85,9 @@ pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCal
 }
 
 /// Per-function precomputed summary for the interprocedural fixpoint.
-struct FnSummary<'a> {
-    sym: &'a str,
+/// Per-function compact metadata summary for streaming cross-shard fixpoint (Unknown #119).
+pub struct FnSummary {
+    pub sym: String,
     local_needs_state: bool,
     local_mod_gprs: BTreeSet<Gpr>,
     local_mod_xmms: BTreeSet<Xmm>,
@@ -154,7 +191,9 @@ fn trace_entry_xmms(
     out.into_iter().collect()
 }
 
-fn summarize_fn<'a>(func: &'a X86Function, sym: &'a str) -> Option<FnSummary<'a>> {
+/// Extracts compact `FnSummary` metadata from a lifted `X86Function` so the full IR can be dropped immediately.
+pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String>) -> Option<FnSummary> {
+    let sym = sym.into();
     let mut has_ret = false;
     let mut local_needs_state = false;
     let mut defs: HashMap<ValueId, DefKind<'a>> = HashMap::new();
@@ -412,12 +451,20 @@ fn summarize_fn<'a>(func: &'a X86Function, sym: &'a str) -> Option<FnSummary<'a>
 /// Builds the intra-module `V2FastCallee` table via monotone interprocedural
 /// fixpoint over all v2-lifted functions in the module.
 pub fn build_v2_fast_callees(fns: &[(u64, &str, &X86Function)]) -> BTreeMap<u64, V2FastCallee> {
-    let mut summaries: BTreeMap<u64, FnSummary<'_>> = BTreeMap::new();
+    let mut summaries: BTreeMap<u64, FnSummary> = BTreeMap::new();
     for &(va, sym, func) in fns {
-        if let Some(s) = summarize_fn(func, sym) {
+        if let Some(s) = summarize_v2_fast_callee(func, sym) {
             summaries.insert(va, s);
         }
     }
+    build_v2_fast_callees_from_summaries(summaries)
+}
+
+/// Builds the intra-module or cross-shard `V2FastCallee` table from pre-extracted
+/// `FnSummary` records (used in streaming sharded mode with zero IR retention, Unknown #119).
+pub fn build_v2_fast_callees_from_summaries(
+    summaries: BTreeMap<u64, FnSummary>,
+) -> BTreeMap<u64, V2FastCallee> {
 
     let mut active: BTreeSet<u64> = summaries.keys().copied().collect();
 
@@ -550,7 +597,7 @@ pub fn build_v2_fast_callees(fns: &[(u64, &str, &X86Function)]) -> BTreeMap<u64,
                 result.insert(
                     va,
                     V2FastCallee {
-                        sym: s.sym.to_string(),
+                        sym: s.sym.clone(),
                         needs_state: needs_state[&va],
                         entry_gprs: need_gprs[&va].iter().copied().collect(),
                         entry_xmms: need_xmms[&va].iter().copied().collect(),

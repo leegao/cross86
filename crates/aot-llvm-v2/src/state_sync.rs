@@ -1,5 +1,6 @@
 //! Forward dataflow analysis tracking which guest GPR/XMM slots in `%state`
-//! already hold an exact, unmodified SSA `ValueId` (`state_sync.rs`, Unknown #98).
+//! already hold an exact, unmodified SSA `ValueId` (`state_sync.rs`, Unknown #98
+//! & PHI-aware join propagation, Unknown #121).
 //!
 //! Because guest memory accesses use `inttoptr`, LLVM's alias analysis conservatively
 //! assumes guest stores may alias `%state` and therefore cannot eliminate redundant
@@ -12,37 +13,49 @@
 //! resident in each `%state` slot lets `aot-llvm-v2` skip redundant `%state` stores
 //! (which in turn allows LLVM DCE to delete the corresponding dead `%state` loads).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use aot_x86_ir::{BlockId, Gpr, Terminator, ValueId, X86Function, X86Op, Xmm};
+use aot_x86_ir::{BlockId, Gpr, Terminator, ValueId, Width, X86Function, X86Op, Xmm};
 
 use crate::V2FastCallee;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StateSync {
-    pub gprs: BTreeMap<Gpr, ValueId>,
-    pub xmms: BTreeMap<Xmm, ValueId>,
+    pub gprs: [Option<ValueId>; 16],
+    pub xmms: [Option<ValueId>; 16],
 }
 
 impl StateSync {
-    fn intersect(a: &Self, b: &Self) -> Self {
-        let mut gprs = BTreeMap::new();
-        for (&g, &v) in &a.gprs {
-            if b.gprs.get(&g) == Some(&v) {
-                gprs.insert(g, v);
-            }
-        }
-        let mut xmms = BTreeMap::new();
-        for (&x, &v) in &a.xmms {
-            if b.xmms.get(&x) == Some(&v) {
-                xmms.insert(x, v);
-            }
-        }
-        Self { gprs, xmms }
+    #[inline]
+    pub(crate) fn get_gpr(&self, g: Gpr) -> Option<ValueId> {
+        self.gprs[g as usize]
     }
 
-    /// Advances `self` across a single `X86Op`, returning whether `call_id` (if a call)
-    /// produces results from `%state`.
+    #[inline]
+    pub(crate) fn get_xmm(&self, x: Xmm) -> Option<ValueId> {
+        self.xmms[x.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.gprs = [None; 16];
+        self.xmms = [None; 16];
+    }
+
+    fn intersect(a: &Self, b: &Self) -> Self {
+        let mut out = Self::default();
+        for i in 0..16 {
+            if a.gprs[i].is_some() && a.gprs[i] == b.gprs[i] {
+                out.gprs[i] = a.gprs[i];
+            }
+            if a.xmms[i].is_some() && a.xmms[i] == b.xmms[i] {
+                out.xmms[i] = a.xmms[i];
+            }
+        }
+        out
+    }
+
+    /// Advances `self` across a single `X86Op`, updating synced `%state` slots.
     pub(crate) fn step_inst(
         &mut self,
         op: &X86Op,
@@ -54,46 +67,43 @@ impl StateSync {
         match op {
             X86Op::EntryGpr(g) if is_guest_context => {
                 if let Some(d) = dst {
-                    self.gprs.insert(*g, d);
+                    self.gprs[*g as usize] = Some(d);
                 }
             }
             X86Op::EntryXmm(x) if is_guest_context => {
                 if let Some(d) = dst {
-                    self.xmms.insert(*x, d);
+                    self.xmms[x.0 as usize] = Some(d);
                 }
             }
             X86Op::CallDirect { target_va, .. } => {
                 if let Some(callee) = v2_fast_callees.get(target_va) {
                     if callee.needs_state {
-                        self.gprs.clear();
-                        self.xmms.clear();
+                        self.clear();
                     }
                 } else {
                     if let Some(tok) = dst {
                         from_state_calls.insert(tok);
                     }
-                    self.gprs.clear();
-                    self.xmms.clear();
+                    self.clear();
                 }
             }
             X86Op::CallExternal { .. } => {
                 if let Some(tok) = dst {
                     from_state_calls.insert(tok);
                 }
-                self.gprs.clear();
-                self.xmms.clear();
+                self.clear();
             }
             X86Op::CallResultGpr { call_id, gpr } => {
                 if from_state_calls.contains(call_id) {
                     if let Some(d) = dst {
-                        self.gprs.insert(*gpr, d);
+                        self.gprs[*gpr as usize] = Some(d);
                     }
                 }
             }
             X86Op::CallResultXmm { call_id, xmm } => {
                 if from_state_calls.contains(call_id) {
                     if let Some(d) = dst {
-                        self.xmms.insert(*xmm, d);
+                        self.xmms[xmm.0 as usize] = Some(d);
                     }
                 }
             }
@@ -108,6 +118,17 @@ pub(crate) fn compute_block_entry_sync(
     is_guest_context: bool,
     v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
 ) -> BTreeMap<BlockId, StateSync> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return BTreeMap::new();
+    }
+
+    // Map BlockId -> dense index in `func.blocks`.
+    let mut id_to_idx: BTreeMap<BlockId, usize> = BTreeMap::new();
+    for (idx, b) in func.blocks.iter().enumerate() {
+        id_to_idx.insert(b.id, idx);
+    }
+
     // Identify all calls that lower via `%state` (`FromState`).
     let mut from_state_calls: BTreeSet<ValueId> = BTreeSet::new();
     for b in &func.blocks {
@@ -130,11 +151,11 @@ pub(crate) fn compute_block_entry_sync(
         }
     }
 
-    // Build predecessor lists.
-    let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
-    for b in &func.blocks {
-        preds.entry(b.id).or_default();
-        let succs: Vec<BlockId> = match &b.term {
+    // Build dense predecessor and successor adjacency lists.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, b) in func.blocks.iter().enumerate() {
+        let raw_succs: Vec<BlockId> = match &b.term {
             Terminator::Jump(t) => vec![*t],
             Terminator::CondBranch { then_bb, else_bb, .. } => vec![*then_bb, *else_bb],
             Terminator::Switch { targets, default, .. } => {
@@ -144,153 +165,397 @@ pub(crate) fn compute_block_entry_sync(
             }
             Terminator::Ret { .. } | Terminator::Deopt { .. } => vec![],
         };
-        for s in succs {
-            preds.entry(s).or_default().push(b.id);
-        }
-    }
-
-    let mut in_map: BTreeMap<BlockId, StateSync> = BTreeMap::new();
-    let mut out_map: BTreeMap<BlockId, StateSync> = BTreeMap::new();
-    let mut visited: BTreeSet<BlockId> = BTreeSet::new();
-
-    // Standard iterative forward dataflow fixpoint (intersection at joins).
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in &func.blocks {
-            let new_in = if b.id == BlockId(0) {
-                StateSync::default()
-            } else {
-                let ps = &preds[&b.id];
-                let ready: Vec<&StateSync> = ps
-                    .iter()
-                    .filter(|p| visited.contains(p))
-                    .filter_map(|p| out_map.get(p))
-                    .collect();
-                if ready.is_empty() {
-                    StateSync::default()
-                } else {
-                    let mut acc = ready[0].clone();
-                    for other in &ready[1..] {
-                        acc = StateSync::intersect(&acc, other);
-                    }
-                    acc
+        for s_id in raw_succs {
+            if let Some(&s_idx) = id_to_idx.get(&s_id) {
+                if !succs[i].contains(&s_idx) {
+                    succs[i].push(s_idx);
+                    preds[s_idx].push(i);
                 }
-            };
-
-            let mut cur = new_in.clone();
-            for inst in &b.insts {
-                cur.step_inst(
-                    &inst.op,
-                    inst.dst,
-                    is_guest_context,
-                    v2_fast_callees,
-                    &mut from_state_calls,
-                );
-            }
-
-            let newly_visited = visited.insert(b.id);
-            if newly_visited || in_map.get(&b.id) != Some(&new_in) || out_map.get(&b.id) != Some(&cur) {
-                in_map.insert(b.id, new_in);
-                out_map.insert(b.id, cur);
-                changed = true;
             }
         }
     }
 
-    in_map
+    // Pre-resolve PHI incoming predecessor indices once.
+    let phi_in_idx: Vec<Vec<(ValueId, Width, Vec<(usize, ValueId)>)>> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            b.phis
+                .iter()
+                .map(|phi| {
+                    let inc = phi
+                        .incoming
+                        .iter()
+                        .filter_map(|&(p_id, v)| id_to_idx.get(&p_id).map(|&pi| (pi, v)))
+                        .collect();
+                    (phi.dst, phi.width, inc)
+                })
+                .collect()
+        })
+        .collect();
+
+    let mut in_map: Vec<StateSync> = vec![StateSync::default(); n];
+    let mut out_map: Vec<StateSync> = vec![StateSync::default(); n];
+    let mut visited: Vec<bool> = vec![false; n];
+    let mut in_queue: Vec<bool> = vec![false; n];
+    let mut worklist: VecDeque<usize> = VecDeque::with_capacity(n);
+
+    // Seed with entry block (index 0) and any other blocks in RPO/block order.
+    for i in 0..n {
+        worklist.push_back(i);
+        in_queue[i] = true;
+    }
+
+    // Safety cap to guarantee termination even on pathological irreducible CFGs.
+    let max_pops = (n.max(1)) * 32;
+    let mut pops = 0usize;
+
+    while let Some(i) = worklist.pop_front() {
+        in_queue[i] = false;
+        pops += 1;
+        if pops > max_pops {
+            // Fall back to empty (conservatively always-flush) if pathological.
+            return BTreeMap::new();
+        }
+
+        let b = &func.blocks[i];
+        let new_in = if b.id == BlockId(0) {
+            StateSync::default()
+        } else {
+            let mut acc_opt: Option<StateSync> = None;
+            for &p in &preds[i] {
+                if visited[p] {
+                    acc_opt = Some(match acc_opt {
+                        None => out_map[p],
+                        Some(prev) => StateSync::intersect(&prev, &out_map[p]),
+                    });
+                }
+            }
+            let mut acc = acc_opt.unwrap_or_default();
+
+            // PHI-aware propagation (Unknown #121): if every visited incoming edge
+            // `(pred, inc_val)` of a PHI already holds `inc_val` in `%state[reg]`
+            // (or is a self-loop edge `inc_val == phi.dst`), then `%state[reg]`
+            // already holds `phi.dst` at entry to `b`.
+            for (phi_dst, phi_width, inc) in &phi_in_idx[i] {
+                let mut any_visited = false;
+                let mut any_non_self = false;
+                for &(p, v) in inc {
+                    if visited[p] {
+                        any_visited = true;
+                        if v != *phi_dst {
+                            any_non_self = true;
+                        }
+                    }
+                }
+                if !any_visited || !any_non_self {
+                    continue;
+                }
+                // Guard against incomplete PHI incoming lists vs CFG predecessors.
+                if inc.len() != preds[i].len() {
+                    continue;
+                }
+                // Unknown #123 fix: NEVER short-circuit `v == *phi_dst` without
+                // checking `out_map[p] == Some(v)`! A loop back-edge carrying
+                // `phi_dst` unchanged in SSA can still clobber `%state[reg]` via
+                // an intervening `@__c86_ext_call` inside the loop body.
+                match phi_width {
+                    Width::W64 => {
+                        for reg in 0..16 {
+                            let all_synced = inc.iter().all(|&(p, v)| {
+                                !visited[p] || out_map[p].gprs[reg] == Some(v)
+                            });
+                            if all_synced {
+                                acc.gprs[reg] = Some(*phi_dst);
+                                break;
+                            }
+                        }
+                    }
+                    Width::W128 => {
+                        for reg in 0..16 {
+                            let all_synced = inc.iter().all(|&(p, v)| {
+                                !visited[p] || out_map[p].xmms[reg] == Some(v)
+                            });
+                            if all_synced {
+                                acc.xmms[reg] = Some(*phi_dst);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            acc
+        };
+
+        let mut cur = new_in;
+        for inst in &b.insts {
+            cur.step_inst(
+                &inst.op,
+                inst.dst,
+                is_guest_context,
+                v2_fast_callees,
+                &mut from_state_calls,
+            );
+        }
+
+        let first_visit = !visited[i];
+        visited[i] = true;
+        if first_visit || in_map[i] != new_in || out_map[i] != cur {
+            in_map[i] = new_in;
+            out_map[i] = cur;
+            for &s in &succs[i] {
+                if !in_queue[s] {
+                    worklist.push_back(s);
+                    in_queue[s] = true;
+                }
+            }
+        }
+    }
+
+    func.blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, in_map[i]))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aot_x86_ir::{BasicBlock, DeoptState, X86Inst};
+    use aot_x86_ir::{BasicBlock, DeoptState, PhiNode, X86Inst};
 
     #[test]
     fn test_unknown98_state_sync_tracks_unmodified_and_clears_on_ext_call() {
+        let mut f = X86Function::new("sync_test", 0x1000);
+        let v_rbx = f.alloc_value();
+        let v_rsp = f.alloc_value();
+        let v_tgt = f.alloc_value();
+        let v_tok = f.alloc_value();
+        let v_rbx_post = f.alloc_value();
+        let v_rsp_post = f.alloc_value();
+
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x1000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                X86Inst { dst: Some(v_rbx), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rbx) },
+                X86Inst { dst: Some(v_rsp), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rsp) },
+                X86Inst { dst: Some(v_tgt), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1004, op: X86Op::Const(Width::W64, 0x2000) },
+                X86Inst {
+                    dst: Some(v_tok),
+                    dst_width: None,
+                    flag_def: None,
+                    guest_rip: 0x1008,
+                    op: X86Op::CallExternal {
+                        target: v_tgt,
+                        next_rip: 0x100d,
+                        deopt: DeoptState {
+                            guest_rip: 0x1008,
+                            live_gprs: vec![(Gpr::Rbx, v_rbx), (Gpr::Rsp, v_rsp)],
+                            live_flags: None,
+                        },
+                        in_xmms: vec![],
+                    },
+                },
+                X86Inst { dst: Some(v_rbx_post), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x100d, op: X86Op::CallResultGpr { call_id: v_tok, gpr: Gpr::Rbx } },
+                X86Inst { dst: Some(v_rsp_post), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x100d, op: X86Op::CallResultGpr { call_id: v_tok, gpr: Gpr::Rsp } },
+            ],
+            term: Terminator::Jump(BlockId(1)),
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(1),
+            guest_rip: 0x1010,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Ret {
+                ret_val: None,
+                rsp_out: v_rsp_post,
+                out_gprs: vec![(Gpr::Rbx, v_rbx_post)],
+                out_xmms: vec![],
+            },
+        });
+
+        let map = compute_block_entry_sync(&f, true, &BTreeMap::new());
+        assert_eq!(map[&BlockId(1)].get_gpr(Gpr::Rbx), Some(v_rbx_post));
+        assert_eq!(map[&BlockId(1)].get_gpr(Gpr::Rsp), Some(v_rsp_post));
+    }
+
+    #[test]
+    fn test_unknown123_phi_self_loop_invalidated_by_ext_call() {
+        // Loop header BB1 carries `phi_rbx = phi [BB0: v_rbx], [BB1: phi_rbx]`
+        // and executes a `CallExternal` inside the loop body, which clobbers
+        // `%state[rbx]`. On the back-edge BB1->BB1, `out_map[BB1].gprs[Rbx]` is
+        // `None`, so `BB1` MUST NOT claim `%state[rbx] == Some(phi_rbx)`.
+        let v_rbx = ValueId(1);
+        let v_phi = ValueId(2);
+        let v_call = ValueId(3);
+        let v_cond = ValueId(4);
+        let v_rsp = ValueId(5);
         let func = X86Function {
-            name: "test_state_sync".to_string(),
-            entry_rip: 0x14000_1000,
+            name: "test_u123".to_string(),
+            entry_rip: 0x1000,
             blocks: vec![
                 BasicBlock {
                     id: BlockId(0),
-                    guest_rip: 0x14000_1000,
+                    guest_rip: 0x1000,
                     phis: vec![],
                     flag_phis: vec![],
                     insts: vec![
                         X86Inst {
-                            dst: Some(ValueId(0)),
-                            op: X86Op::EntryGpr(Gpr::Rbx),
-                            guest_rip: 0x14000_1000,
+                            dst: Some(v_rbx),
+                            dst_width: Some(Width::W64),
                             flag_def: None,
-                            dst_width: None,
+                            op: X86Op::EntryGpr(Gpr::Rbx),
+                            guest_rip: 0x1000,
                         },
                         X86Inst {
-                            dst: Some(ValueId(1)),
-                            op: X86Op::EntryGpr(Gpr::Rsp),
-                            guest_rip: 0x14000_1000,
+                            dst: Some(v_rsp),
+                            dst_width: Some(Width::W64),
                             flag_def: None,
-                            dst_width: None,
+                            op: X86Op::EntryGpr(Gpr::Rsp),
+                            guest_rip: 0x1000,
                         },
                     ],
                     term: Terminator::Jump(BlockId(1)),
                 },
                 BasicBlock {
                     id: BlockId(1),
-                    guest_rip: 0x14000_1004,
-                    phis: vec![],
+                    guest_rip: 0x1010,
+                    phis: vec![PhiNode {
+                        dst: v_phi,
+                        width: Width::W64,
+                        incoming: vec![(BlockId(0), v_rbx), (BlockId(1), v_phi)],
+                    }],
                     flag_phis: vec![],
                     insts: vec![
                         X86Inst {
-                            dst: Some(ValueId(2)),
-                            op: X86Op::CallExternal {
-                                target: ValueId(0),
-                                next_rip: 0x14000_1009,
-                                deopt: DeoptState {
-                                    guest_rip: 0x14000_1004,
-                                    live_gprs: vec![(Gpr::Rbx, ValueId(0)), (Gpr::Rsp, ValueId(1))],
-                                    live_flags: None,
-                                },
-                                in_xmms: vec![],
-                            },
-                            guest_rip: 0x14000_1004,
-                            flag_def: None,
+                            dst: Some(v_call),
                             dst_width: None,
+                            flag_def: None,
+                            op: X86Op::CallExternal {
+                                target: v_rbx,
+                                next_rip: 0x1015,
+                                in_xmms: vec![],
+                                deopt: DeoptState::empty(0x1010),
+                            },
+                            guest_rip: 0x1010,
                         },
                         X86Inst {
-                            dst: Some(ValueId(3)),
-                            op: X86Op::CallResultGpr {
-                                call_id: ValueId(2),
-                                gpr: Gpr::Rbx,
-                            },
-                            guest_rip: 0x14000_1009,
+                            dst: Some(v_cond),
+                            dst_width: Some(Width::W8),
                             flag_def: None,
-                            dst_width: None,
+                            op: X86Op::Const(Width::W8, 1),
+                            guest_rip: 0x1015,
                         },
                     ],
-                    term: Terminator::Jump(BlockId(2)),
+                    term: Terminator::CondBranch {
+                        cond: v_cond,
+                        then_bb: BlockId(1),
+                        else_bb: BlockId(2),
+                    },
                 },
                 BasicBlock {
                     id: BlockId(2),
-                    guest_rip: 0x14000_1009,
+                    guest_rip: 0x1020,
                     phis: vec![],
                     flag_phis: vec![],
                     insts: vec![],
                     term: Terminator::Ret {
-                        ret_val: None,
-                        rsp_out: ValueId(1),
-                        out_gprs: vec![(Gpr::Rbx, ValueId(3))],
+                        ret_val: Some(v_phi),
+                        rsp_out: v_rsp,
+                        out_gprs: vec![(Gpr::Rbx, v_phi)],
                         out_xmms: vec![],
                     },
                 },
             ],
-            next_value_id: 4,
+            next_value_id: 6,
             next_flag_id: 0,
         };
-        let empty = BTreeMap::new();
-        let entry_sync = compute_block_entry_sync(&func, true, &empty);
-        assert_eq!(entry_sync[&BlockId(1)].gprs.get(&Gpr::Rbx), Some(&ValueId(0)));
-        assert_eq!(entry_sync[&BlockId(2)].gprs.get(&Gpr::Rbx), Some(&ValueId(3)));
-        assert_eq!(entry_sync[&BlockId(2)].gprs.get(&Gpr::Rsp), None);
+        let sync = compute_block_entry_sync(&func, true, &BTreeMap::new());
+        assert_eq!(
+            sync[&BlockId(1)].get_gpr(Gpr::Rbx),
+            None,
+            "loop back-edge after CallExternal must invalidate %state[rbx] sync"
+        );
+    }
+
+    #[test]
+    fn test_unknown121_phi_aware_state_sync_across_diamond_with_call() {
+        let mut f = X86Function::new("phi_sync_test", 0x1000);
+        let v_rbx = f.alloc_value();
+        let v_rsp = f.alloc_value();
+        let v_cond = f.alloc_value();
+        let v_tgt = f.alloc_value();
+        let v_tok = f.alloc_value();
+        let v_rbx_call = f.alloc_value();
+        let v_rbx_phi = f.alloc_value();
+
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x1000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                X86Inst { dst: Some(v_rbx), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rbx) },
+                X86Inst { dst: Some(v_rsp), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rsp) },
+                X86Inst { dst: Some(v_cond), dst_width: Some(Width::W8), flag_def: None, guest_rip: 0x1000, op: X86Op::Const(Width::W8, 1) },
+            ],
+            term: Terminator::CondBranch { cond: v_cond, then_bb: BlockId(1), else_bb: BlockId(2) },
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(1),
+            guest_rip: 0x1010,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                X86Inst { dst: Some(v_tgt), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1010, op: X86Op::Const(Width::W64, 0x3000) },
+                X86Inst {
+                    dst: Some(v_tok),
+                    dst_width: None,
+                    flag_def: None,
+                    guest_rip: 0x1014,
+                    op: X86Op::CallExternal {
+                        target: v_tgt,
+                        next_rip: 0x1019,
+                        deopt: DeoptState { guest_rip: 0x1014, live_gprs: vec![(Gpr::Rbx, v_rbx), (Gpr::Rsp, v_rsp)], live_flags: None },
+                        in_xmms: vec![],
+                    },
+                },
+                X86Inst { dst: Some(v_rbx_call), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1019, op: X86Op::CallResultGpr { call_id: v_tok, gpr: Gpr::Rbx } },
+            ],
+            term: Terminator::Jump(BlockId(3)),
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(2),
+            guest_rip: 0x1020,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Jump(BlockId(3)),
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(3),
+            guest_rip: 0x1030,
+            phis: vec![PhiNode {
+                dst: v_rbx_phi,
+                width: Width::W64,
+                incoming: vec![(BlockId(1), v_rbx_call), (BlockId(2), v_rbx)],
+            }],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Ret {
+                ret_val: None,
+                rsp_out: v_rsp,
+                out_gprs: vec![(Gpr::Rbx, v_rbx_phi)],
+                out_xmms: vec![],
+            },
+        });
+
+        let map = compute_block_entry_sync(&f, true, &BTreeMap::new());
+        assert_eq!(map[&BlockId(3)].get_gpr(Gpr::Rbx), Some(v_rbx_phi));
     }
 }

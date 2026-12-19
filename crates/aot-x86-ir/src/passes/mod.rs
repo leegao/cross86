@@ -2,6 +2,7 @@
 
 pub mod addr_fold;
 pub mod dead_flags;
+pub mod phi_simplify;
 pub mod stack_provenance;
 pub mod tso_relax;
 pub mod win64_flag_clobber;

@@ -186,6 +186,7 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut positional: Vec<&str> = Vec::new();
     let mut shard_size: usize = 1000;
+    let mut shard_size_explicit = false;
     let mut jobs: usize = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -221,6 +222,7 @@ fn run() -> Result<(), String> {
     for a in args.iter().skip(1) {
         if let Some(v) = a.strip_prefix("--shard-size=") {
             shard_size = v.parse().map_err(|_| format!("invalid --shard-size='{v}'"))?;
+            shard_size_explicit = true;
         } else if let Some(v) = a.strip_prefix("--jobs=") {
             jobs = v
                 .parse::<usize>()
@@ -342,6 +344,9 @@ fn run() -> Result<(), String> {
     let funcs = pe.build_logical_functions();
     let leaf_funcs = funcs.iter().filter(|f| f.is_leaf_discovered).count();
     let pdata_funcs = funcs.len() - leaf_funcs;
+    if use_v2_ir && !shard_size_explicit {
+        shard_size = 250;
+    }
     let sharded = funcs.len() > shard_size;
     let backend_name = if use_aot_jit { "aot-jit" } else if use_v2_ir { "v2" } else { "llvm" };
     eprintln!(
@@ -505,12 +510,87 @@ fn run() -> Result<(), String> {
             opt_level: opt_level.clamp(0, 3) as u8,
             flush_state_on_deopt: false,
             eh_spec: None,
+            external_v2_fast_abi: sharded,
         })
     } else {
         None
     };
+    let mut v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
+    let mut v2_sharded_allowed_rvas: Option<BTreeSet<u32>> = None;
     if use_v2_ir && !pe.has_writable_code_section && sharded {
-        eprintln!("[v2] sharded streaming mode (Unknown #118): lifting & emitting per shard on the fly (0 full-binary IR retention)");
+        let pre_t0 = Instant::now();
+        let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
+        let v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
+        let mut summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
+        let mut allowed_rvas: BTreeSet<u32> = BTreeSet::new();
+        let max_v2 = v2_max_funcs.unwrap_or(usize::MAX);
+        for f in &funcs {
+            if allowed_rvas.len() >= max_v2 {
+                break;
+            }
+            let root_rva = f.root_rva;
+            if !bisect.allows(root_rva) || v2_exclude_rvas.contains(&root_rva) {
+                continue;
+            }
+            if f.spans.len() > 1 {
+                continue;
+            }
+            let primary_span = f
+                .spans
+                .iter()
+                .find(|&&(b, _)| b == root_rva)
+                .copied()
+                .unwrap_or(f.spans[0]);
+            let guest_size = primary_span.1.saturating_sub(primary_span.0);
+            let Some(bytes) = pe.read_bytes_rva(primary_span.0, guest_size as usize) else {
+                continue;
+            };
+            let guest_va = pe.image_base + root_rva as u64;
+            let sym = format!("c86_aot_fn_{root_rva:08x}");
+            if let Ok(mut v2_fn) = aot_x86_ir::lift::lift_function_with_rodata(
+                &sym,
+                guest_va,
+                bytes,
+                v2_lift_cfg,
+                &v2_rodata_slices,
+            ) {
+                aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, v2_tso_cfg);
+                allowed_rvas.insert(root_rva);
+                // Record direct call edges for .c86deps transitive caller closure.
+                let mut edges: Vec<u32> = Vec::new();
+                for bb in &v2_fn.blocks {
+                    for inst in &bb.insts {
+                        if let aot_x86_ir::X86Op::CallDirect { target_va, .. } = &inst.op {
+                            if *target_va >= pe.image_base {
+                                let tgt_rva = (*target_va - pe.image_base) as u32;
+                                if !edges.contains(&tgt_rva) {
+                                    edges.push(tgt_rva);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !edges.is_empty() {
+                    v2_direct_call_edges.insert(root_rva, edges);
+                }
+                if let Some(summary) = aot_llvm_v2::summarize_v2_fast_callee(&v2_fn, sym) {
+                    summaries.insert(guest_va, summary);
+                }
+                // Drop `v2_fn` immediately — zero IR text or AST retained across shards.
+            }
+        }
+        let summary_cnt = summaries.len();
+        v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries(summaries);
+        v2_fast_callees.retain(|_, c| c.is_cross_shard_eligible());
+        eprintln!(
+            "[v2] sharded streaming metadata pre-pass (Unknown #118/#119): {} v2-eligible, {} summaries -> {} cross-shard _v2fast callees, {} call-edge roots in {:.2}s (0 IR text retained)",
+            allowed_rvas.len(),
+            summary_cnt,
+            v2_fast_callees.len(),
+            v2_direct_call_edges.len(),
+            pre_t0.elapsed().as_secs_f64(),
+        );
+        v2_sharded_allowed_rvas = Some(allowed_rvas);
     }
     if use_v2_ir && !pe.has_writable_code_section && !sharded {
         let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
@@ -833,6 +913,8 @@ fn run() -> Result<(), String> {
         v2_rodata_slices: &v2_rodata_slices,
         v2_tso_cfg: v2_tso_cfg_opt.as_ref(),
         v2_emit_opts: v2_emit_opts_opt.as_ref(),
+        v2_fast_callees: &v2_fast_callees,
+        v2_sharded_allowed_rvas: v2_sharded_allowed_rvas.as_ref(),
         fast_specs: &fast_specs,
         fast_callees: &fast_callees,
         sym_to_fast_spec: &sym_to_fast_spec,
@@ -1361,6 +1443,8 @@ struct ShardCompileContext<'a> {
     v2_rodata_slices: &'a [aot_x86_ir::jump_table::RodataSlice<'a>],
     v2_tso_cfg: Option<&'a aot_x86_ir::passes::tso_relax::TsoConfig>,
     v2_emit_opts: Option<&'a aot_llvm_v2::EmitOptions>,
+    v2_fast_callees: &'a BTreeMap<u64, aot_llvm_v2::V2FastCallee>,
+    v2_sharded_allowed_rvas: Option<&'a BTreeSet<u32>>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
     fast_callees: &'a BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>,
     sym_to_fast_spec: &'a BTreeMap<String, aot_cfg::FastAbiSpec>,
@@ -1475,7 +1559,6 @@ fn compile_shard(
 
     let mut shard_defined_syms: BTreeSet<String> = BTreeSet::new();
     let mut shard_v2_intrinsics: BTreeSet<String> = BTreeSet::new();
-    let empty_v2_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
     let shard_vas: BTreeSet<u64> = chunk
         .iter()
         .map(|f| ctx.pe.image_base + f.root_rva as u64)
@@ -1546,7 +1629,8 @@ fn compile_shard(
             });
             continue;
         } else if ctx.sharded && ctx.use_v2_ir && !ctx.pe.has_writable_code_section {
-            if f.spans.len() == 1 {
+            let allowed = ctx.v2_sharded_allowed_rvas.map_or(true, |s| s.contains(&root_rva));
+            if allowed && f.spans.len() == 1 {
                 if let (Some(lcfg), Some(tcfg), Some(eopts)) =
                     (ctx.v2_lift_cfg, ctx.v2_tso_cfg, ctx.v2_emit_opts)
                 {
@@ -1566,7 +1650,7 @@ fn compile_shard(
                                     &sym,
                                     eopts,
                                     true,
-                                    &empty_v2_callees,
+                                    ctx.v2_fast_callees,
                                 )
                             {
                                 if !needs_deopt || ctx.v2_deopt {

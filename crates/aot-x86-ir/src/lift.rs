@@ -1004,7 +1004,12 @@ pub fn lift_function_with_rodata(
             }
 
             match m {
-                Mnemonic::Nop => {}
+                Mnemonic::Nop
+                | Mnemonic::Prefetcht0
+                | Mnemonic::Prefetcht1
+                | Mnemonic::Prefetcht2
+                | Mnemonic::Prefetchnta
+                | Mnemonic::Prefetchw => {}
                 Mnemonic::Mov => {
                     let w = builder.operand_width(inst, 0)?;
                     let src = builder.read_operand(inst, 1, w)?;
@@ -1920,6 +1925,230 @@ pub fn lift_function_with_rodata(
                     builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
                     builder.cur_gpr.insert(Gpr::Rcx, zero);
                 }
+                Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq
+                    if !inst.has_rep_prefix() =>
+                {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let (w, step) = match m {
+                        Mnemonic::Stosb => (Width::W8, 1i64),
+                        Mnemonic::Stosw => (Width::W16, 2i64),
+                        Mnemonic::Stosd => (Width::W32, 4i64),
+                        Mnemonic::Stosq => (Width::W64, 8i64),
+                        _ => unreachable!(),
+                    };
+                    let rdi = builder.read_gpr_full(Gpr::Rdi);
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let val = if w == Width::W64 {
+                        rax
+                    } else {
+                        builder.emit(Some(w), false, X86Op::Trunc(w, rax), rip).0.unwrap()
+                    };
+                    let addr = AddrExpr::base_disp(rdi, 0);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::Store {
+                            ty: width_to_mem_type(w),
+                            addr,
+                            val,
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoRelease,
+                        },
+                        rip,
+                    );
+                    let c_step = builder.emit_const(Width::W64, step as u64, rip);
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: rdi,
+                            rhs: Some(c_step),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                }
+                Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsq
+                    if !inst.has_rep_prefix() =>
+                {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let (w, step) = match m {
+                        Mnemonic::Movsb => (Width::W8, 1i64),
+                        Mnemonic::Movsw => (Width::W16, 2i64),
+                        Mnemonic::Movsq => (Width::W64, 8i64),
+                        _ => unreachable!(),
+                    };
+                    let rsi = builder.read_gpr_full(Gpr::Rsi);
+                    let rdi = builder.read_gpr_full(Gpr::Rdi);
+                    let (val, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Load {
+                            ty: width_to_mem_type(w),
+                            addr: AddrExpr::base_disp(rsi, 0),
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoAcquire,
+                        },
+                        rip,
+                    );
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::Store {
+                            ty: width_to_mem_type(w),
+                            addr: AddrExpr::base_disp(rdi, 0),
+                            val: val.unwrap(),
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoRelease,
+                        },
+                        rip,
+                    );
+                    let c_step = builder.emit_const(Width::W64, step as u64, rip);
+                    let (new_rsi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: rsi,
+                            rhs: Some(c_step),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: rdi,
+                            rhs: Some(c_step),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.written_gprs.insert(Gpr::Rsi);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.cur_gpr.insert(Gpr::Rsi, new_rsi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                }
+                Mnemonic::Movsd
+                    if inst.op_kind(0) == OpKind::Memory
+                        && inst.op_kind(1) == OpKind::Memory
+                        && !inst.has_rep_prefix() =>
+                {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let rsi = builder.read_gpr_full(Gpr::Rsi);
+                    let rdi = builder.read_gpr_full(Gpr::Rdi);
+                    let (val, _) = builder.emit(
+                        Some(Width::W32),
+                        false,
+                        X86Op::Load {
+                            ty: MemType::I32,
+                            addr: AddrExpr::base_disp(rsi, 0),
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoAcquire,
+                        },
+                        rip,
+                    );
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::Store {
+                            ty: MemType::I32,
+                            addr: AddrExpr::base_disp(rdi, 0),
+                            val: val.unwrap(),
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoRelease,
+                        },
+                        rip,
+                    );
+                    let c_step = builder.emit_const(Width::W64, 4, rip);
+                    let (new_rsi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: rsi,
+                            rhs: Some(c_step),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: rdi,
+                            rhs: Some(c_step),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.written_gprs.insert(Gpr::Rsi);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.cur_gpr.insert(Gpr::Rsi, new_rsi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                }
+                Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx => {
+                    let w = builder.operand_width(&inst, 0)?;
+                    let val = builder.read_operand(&inst, 1, w)?;
+                    let cnt_raw = builder.read_operand(&inst, 2, w)?;
+                    let cnt = if w == Width::W8 {
+                        cnt_raw
+                    } else {
+                        builder.emit(Some(Width::W8), false, X86Op::Trunc(Width::W8, cnt_raw), rip).0.unwrap()
+                    };
+                    let kind = match m {
+                        Mnemonic::Shlx => AluKind::Shl,
+                        Mnemonic::Shrx => AluKind::Shr,
+                        Mnemonic::Sarx => AluKind::Sar,
+                        _ => unreachable!(),
+                    };
+                    let (res, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Shift {
+                            kind,
+                            width: w,
+                            val,
+                            count: cnt,
+                            prev_flags: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    builder.write_operand(&inst, 0, w, res.expect("bmi2 shift"))?;
+                }
+                Mnemonic::Xchg
+                    if inst.op_kind(0) == OpKind::Register
+                        && inst.op_kind(1) == OpKind::Register =>
+                {
+                    let w = builder.operand_width(&inst, 0)?;
+                    let a = builder.read_operand(&inst, 0, w)?;
+                    let b = builder.read_operand(&inst, 1, w)?;
+                    builder.write_operand(&inst, 0, w, b)?;
+                    builder.write_operand(&inst, 1, w, a)?;
+                }
                 Mnemonic::Stosq if inst.has_rep_prefix() => {
                     if !df_known_zero {
                         return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
@@ -2527,6 +2756,10 @@ pub fn lift_function_with_rodata(
                 | Mnemonic::Unpckhps
                 | Mnemonic::Unpcklpd
                 | Mnemonic::Unpckhpd
+                | Mnemonic::Punpckldq
+                | Mnemonic::Punpckhdq
+                | Mnemonic::Punpcklqdq
+                | Mnemonic::Punpckhqdq
                 | Mnemonic::Movlhps
                 | Mnemonic::Movhlps
                 | Mnemonic::Shufps
@@ -2540,10 +2773,10 @@ pub fn lift_function_with_rodata(
                     let lhs = builder.read_xmm(dst_x);
                     let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
                     let (fp_w, mask, lanes) = match m {
-                        Mnemonic::Unpcklps => (FpWidth::F32, [0, 4, 1, 5], 4),
-                        Mnemonic::Unpckhps => (FpWidth::F32, [2, 6, 3, 7], 4),
-                        Mnemonic::Unpcklpd => (FpWidth::F64, [0, 2, 0, 0], 2),
-                        Mnemonic::Unpckhpd => (FpWidth::F64, [1, 3, 0, 0], 2),
+                        Mnemonic::Unpcklps | Mnemonic::Punpckldq => (FpWidth::F32, [0, 4, 1, 5], 4),
+                        Mnemonic::Unpckhps | Mnemonic::Punpckhdq => (FpWidth::F32, [2, 6, 3, 7], 4),
+                        Mnemonic::Unpcklpd | Mnemonic::Punpcklqdq => (FpWidth::F64, [0, 2, 0, 0], 2),
+                        Mnemonic::Unpckhpd | Mnemonic::Punpckhqdq => (FpWidth::F64, [1, 3, 0, 0], 2),
                         Mnemonic::Movlhps => (FpWidth::F32, [0, 1, 4, 5], 4),
                         Mnemonic::Movhlps => (FpWidth::F32, [6, 7, 2, 3], 4),
                         Mnemonic::Shufps => {
@@ -2578,6 +2811,57 @@ pub fn lift_function_with_rodata(
                         rip,
                     );
                     builder.write_xmm(dst_x, res.expect("vec shuffle"));
+                }
+                Mnemonic::Pshufd => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let imm = inst.immediate8() as u32;
+                    let mask = [
+                        imm & 3,
+                        (imm >> 2) & 3,
+                        (imm >> 4) & 3,
+                        (imm >> 6) & 3,
+                    ];
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecShuffle {
+                            fp_w: FpWidth::F32,
+                            lhs: src,
+                            rhs: src,
+                            mask,
+                            lanes: 4,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("pshufd"));
+                }
+                Mnemonic::Movddup => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F64)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecShuffle {
+                            fp_w: FpWidth::F64,
+                            lhs: src,
+                            rhs: src,
+                            mask: [0, 0, 0, 0],
+                            lanes: 2,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("movddup"));
                 }
                 Mnemonic::Cvtps2pd => {
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
@@ -3014,51 +3298,10 @@ pub fn lift_function_with_rodata(
         });
     }
 
-    // Prune unused GPR phis to keep IR minimal & clean.
-    prune_unused_phis(&mut builder.func);
+    // Collapse trivial phis and prune unused phis / entry loads (Unknown #121).
+    crate::passes::phi_simplify::run(&mut builder.func);
 
     Ok(builder.func)
-}
-
-fn prune_unused_phis(func: &mut X86Function) {
-    loop {
-        let mut used: BTreeSet<ValueId> = BTreeSet::new();
-        for b in &func.blocks {
-            for inst in &b.insts {
-                for v in inst.used_values() {
-                    used.insert(v);
-                }
-            }
-            for v in b.term.used_values() {
-                used.insert(v);
-            }
-            for phi in &b.phis {
-                for &(_, v) in &phi.incoming {
-                    if v != phi.dst {
-                        used.insert(v);
-                    }
-                }
-            }
-        }
-        let mut removed = 0;
-        for b in &mut func.blocks {
-            let before = b.phis.len();
-            b.phis.retain(|p| used.contains(&p.dst));
-            removed += before - b.phis.len();
-        }
-        if removed == 0 {
-            if let Some(entry) = func.blocks.first_mut() {
-                entry.insts.retain(|inst| {
-                    if let (Some(d), X86Op::EntryXmm(_) | X86Op::EntryGpr(_)) = (inst.dst, &inst.op) {
-                        used.contains(&d)
-                    } else {
-                        true
-                    }
-                });
-            }
-            break;
-        }
-    }
 }
 
 #[cfg(test)]
