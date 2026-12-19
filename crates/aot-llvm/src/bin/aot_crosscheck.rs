@@ -503,13 +503,7 @@ fn main() {
         }
         let fn_name = format!("c86_cc_{}_{}", idx, sanitize_ident(&c.name));
         if use_v2 {
-            if c.expect_fault_rip.is_some() {
-                skipped_lift += 1;
-                *v2_skip_reasons
-                    .entry("v2_harness:FaultExpectingDeoptCase".to_string())
-                    .or_insert(0) += 1;
-                continue;
-            }
+            // Fault-expecting #DE cases are verified via setjmp/longjmp in __c86_deopt_exit!
             let mut v2_bytes = code.clone();
             if v2_bytes.last() != Some(&0xC3) {
                 v2_bytes.push(0xC3);
@@ -517,6 +511,7 @@ fn main() {
             let v2_cfg = aot_x86_ir::lift::LiftConfig::default();
             let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
                 has_volatile_metadata: c.has_vol_meta,
+                volatile_meta: None,
                 hardware_tso: false,
                 max_layer: 4,
             };
@@ -539,7 +534,7 @@ fn main() {
                         continue;
                     }
                     aot_x86_ir::passes::run_default_pipeline(&mut v2_fn, &v2_tso_cfg);
-                    let v2_opts = aot_llvm_v2::EmitOptions::default();
+                    let v2_opts = aot_llvm_v2::EmitOptions { flush_state_on_deopt: true, ..Default::default() };
                     match aot_llvm_v2::emit_guest_context_function_ir(&v2_fn, &fn_name, &v2_opts, true) {
                         Ok((ir, intrs, _needs_deopt)) => {
                             module_ir.push_str(&ir);
@@ -766,7 +761,9 @@ typedef struct __attribute__((aligned(16))) {{
     }
     writeln!(aot_c, "extern void c86_cc_aslr_slide_probe(MiniGuestState* s);").unwrap();
     if use_v2 {
-        writeln!(aot_c, "void __c86_deopt_exit(uint64_t rip, MiniGuestState* s) {{ s->next_rip = rip; }}").unwrap();
+        writeln!(aot_c, "#include <setjmp.h>").unwrap();
+        writeln!(aot_c, "static jmp_buf g_c86_deopt_jb; static uint64_t g_c86_deopt_rip = 0;").unwrap();
+        writeln!(aot_c, "void __c86_deopt_exit(uint64_t rip) {{ g_c86_deopt_rip = rip; longjmp(g_c86_deopt_jb, 1); }}").unwrap();
         writeln!(aot_c, "void __c86_ext_call(uint64_t rip, MiniGuestState* s) {{ s->next_rip = rip; }}").unwrap();
     }
     writeln!(aot_c, "int main(void) {{").unwrap();
@@ -822,9 +819,13 @@ typedef struct __attribute__((aligned(16))) {{
         write!(aot_c, "    {{ static const uint8_t rc[] = {{").unwrap();
         for b in &r.code { write!(aot_c, "0x{b:02x},").unwrap(); }
         writeln!(aot_c, "}}; if (rip_buf) memcpy(rip_buf, rc, sizeof(rc)); }}").unwrap();
-        writeln!(aot_c, "    {}(&st);", r.fn_name).unwrap();
-        if use_v2 && r.case.expect_fault_rip.is_none() {
-            writeln!(aot_c, "    st.gpr[4] -= 8;").unwrap();
+        if use_v2 {
+            writeln!(aot_c, "    g_c86_deopt_rip = 0; if (setjmp(g_c86_deopt_jb) == 0) {{ {}(&st); }} else {{ st.next_rip = g_c86_deopt_rip; }}", r.fn_name).unwrap();
+            if r.case.expect_fault_rip.is_none() {
+                writeln!(aot_c, "    st.gpr[4] -= 8;").unwrap();
+            }
+        } else {
+            writeln!(aot_c, "    {}(&st);", r.fn_name).unwrap();
         }
         writeln!(aot_c, "    int ok = 1;").unwrap();
         for (reg, exp) in &r.case.expect_reg {

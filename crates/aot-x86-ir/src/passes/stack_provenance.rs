@@ -62,6 +62,7 @@ pub fn run(func: &mut X86Function) -> usize {
                 }
                 let derived = match &inst.op {
                     X86Op::EntryGpr(Gpr::Rsp) => Some(Some(0i32)),
+                    X86Op::CallResultGpr { gpr: Gpr::Rsp, .. } => Some(None),
                     X86Op::Copy(_, src) => stack_ptrs.get(src).copied(),
                     X86Op::Lea(addr) if !addr.seg_gs => {
                         addr.base.and_then(|base| {

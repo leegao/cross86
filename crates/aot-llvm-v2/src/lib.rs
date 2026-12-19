@@ -13,11 +13,12 @@
 
 mod fast_abi;
 mod flags;
+mod state_sync;
 mod string_helpers;
 
 pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, V2FastCallee};
 use flags::{emit_eval_cond_i1, FlagOrigin};
-use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
+use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -41,6 +42,9 @@ pub struct EmitOptions {
     pub cpu: String,
     pub features: String,
     pub opt_level: u8,
+    /// When `true` (used by `aot_crosscheck` harness without stackmap unwinder),
+    /// cold `#DE` deopt trap blocks flush `deopt.live_gprs` to `%state` before `@__c86_deopt_exit`.
+    pub flush_state_on_deopt: bool,
 }
 
 impl Default for EmitOptions {
@@ -50,6 +54,7 @@ impl Default for EmitOptions {
             cpu: "generic".to_string(),
             features: "+lse".to_string(),
             opt_level: 2,
+            flush_state_on_deopt: false,
         }
     }
 }
@@ -93,13 +98,14 @@ fn fp_binop_llvm(op: FpBinOp) -> &'static str {
     }
 }
 
-fn splits_block(op: &X86Op) -> bool {
+fn block_split_count(op: &X86Op) -> usize {
     match op {
-        X86Op::Div { .. } => true,
+        X86Op::Div { signed: true, .. } => 2,
+        X86Op::Div { signed: false, .. } => 1,
         X86Op::AtomicCmpxchg { width, .. } | X86Op::AtomicXadd { width, .. } => {
-            *width != Width::W8
+            if *width != Width::W8 { 1 } else { 0 }
         }
-        _ => false,
+        _ => 0,
     }
 }
 
@@ -442,7 +448,7 @@ fn emit_ir_impl(
                             );
                         }
                     }
-                    X86Op::Alu { kind, width, lhs, rhs, .. } => {
+                    X86Op::Alu { kind, width, lhs, rhs, carry_in, .. } => {
                         if let Some(res) = inst.dst {
                             let origin = match kind {
                                 AluKind::Add => FlagOrigin::Add {
@@ -469,11 +475,13 @@ fn emit_ir_impl(
                                     width: *width,
                                     is_inc: true,
                                     res,
+                                    prev_cf: carry_in.and_then(|ft| em.flag_origins.get(&ft).cloned()).map(Box::new),
                                 },
                                 AluKind::Dec => FlagOrigin::IncDec {
                                     width: *width,
                                     is_inc: false,
                                     res,
+                                    prev_cf: carry_in.and_then(|ft| em.flag_origins.get(&ft).cloned()).map(Box::new),
                                 },
                                 _ => FlagOrigin::ResultZero {
                                     width: *width,
@@ -498,15 +506,57 @@ fn emit_ir_impl(
                             em.flag_origins.insert(fdef, origin);
                         }
                     }
-                    X86Op::Shift { width, .. } => {
+                    X86Op::ConstFlag { cf, prev } => {
+                        let prev_o = prev.and_then(|ft| em.flag_origins.get(&ft).cloned()).map(Box::new);
+                        em.flag_origins.insert(fdef, FlagOrigin::ConstCf { cf: *cf, prev: prev_o });
+                    }
+                    X86Op::BitTest { width, val, bit_idx } => {
+                        em.flag_origins.insert(
+                            fdef,
+                            FlagOrigin::BitTest {
+                                width: *width,
+                                val: *val,
+                                bit_idx: *bit_idx,
+                            },
+                        );
+                    }
+                    X86Op::DoubleShift { left, width, dst_in, count, prev_flags, .. } => {
                         if let Some(res) = inst.dst {
+                            let prev_o = prev_flags.and_then(|ft| em.flag_origins.get(&ft).cloned()).map(Box::new);
                             em.flag_origins.insert(
                                 fdef,
-                                FlagOrigin::ResultZero {
+                                FlagOrigin::DoubleShift {
+                                    is_left: *left,
+                                    width: *width,
+                                    dst_in: *dst_in,
+                                    count: *count,
+                                    res,
+                                    prev: prev_o,
+                                },
+                            );
+                        }
+                    }
+                    X86Op::Shift { kind, width, val, count, .. } => {
+                        if let Some(res) = inst.dst {
+                            let origin = match kind {
+                                AluKind::Shl | AluKind::Shr | AluKind::Sar => FlagOrigin::Shift {
+                                    kind: *kind,
+                                    width: *width,
+                                    lhs: *val,
+                                    count: *count,
+                                    res,
+                                },
+                                AluKind::Rol | AluKind::Ror => FlagOrigin::Rotate {
+                                    is_left: *kind == AluKind::Rol,
                                     width: *width,
                                     res,
                                 },
-                            );
+                                _ => FlagOrigin::ResultZero {
+                                    width: *width,
+                                    res,
+                                },
+                            };
+                            em.flag_origins.insert(fdef, origin);
                         }
                     }
                     X86Op::FpCmp { fp_w, lhs, rhs } => {
@@ -623,11 +673,11 @@ fn emit_ir_impl(
         .blocks
         .iter()
         .map(|b| {
-            let n_splits = b
+            let n_splits: usize = b
                 .insts
                 .iter()
-                .filter(|i| splits_block(&i.op))
-                .count();
+                .map(|i| block_split_count(&i.op))
+                .sum();
             let lbl = if n_splits == 0 {
                 bb_name(b.id)
             } else {
@@ -661,7 +711,33 @@ fn emit_ir_impl(
         }
     }
 
+    let is_guest_context = matches!(mode, EmitMode::GuestContext { .. });
+    let block_entry_sync = if has_state_ptr {
+        state_sync::compute_block_entry_sync(func, is_guest_context, v2_fast_callees)
+    } else {
+        BTreeMap::new()
+    };
+    let mut from_state_calls: BTreeSet<ValueId> = BTreeSet::new();
     for b in &func.blocks {
+        for inst in &b.insts {
+            match &inst.op {
+                X86Op::CallDirect { target_va, .. } if !v2_fast_callees.contains_key(target_va) => {
+                    if let Some(tok) = inst.dst {
+                        from_state_calls.insert(tok);
+                    }
+                }
+                X86Op::CallExternal { .. } => {
+                    if let Some(tok) = inst.dst {
+                        from_state_calls.insert(tok);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for b in &func.blocks {
+        let mut cur_sync = block_entry_sync.get(&b.id).cloned().unwrap_or_default();
         let mut local_split_idx = 0usize;
         let _ = writeln!(em.ir, "{}:", bb_name(b.id));
         if b.id == BlockId(0) && has_state_ptr {
@@ -832,6 +908,7 @@ fn emit_ir_impl(
                     width,
                     lhs,
                     rhs,
+                    carry_in,
                     ..
                 } => {
                     if let Some(dst) = inst.dst {
@@ -894,6 +971,65 @@ fn emit_ir_impl(
                             }
                             AluKind::Dec => {
                                 let _ = writeln!(em.ir, "  {d} = sub {ty} {l}, 1");
+                            }
+                            AluKind::Adc | AluKind::Sbb => {
+                                let r_id = rhs.unwrap_or(*lhs);
+                                let r = val_name(r_id);
+                                let cf_i1 = if let Some(ft) = carry_in {
+                                    let origin = em.flag_origins.get(ft).cloned().ok_or_else(|| {
+                                        EmitError::UnsupportedOp(format!(
+                                            "unresolved carry_in FlagTokenId({}) in {kind:?}",
+                                            ft.0
+                                        ))
+                                    })?;
+                                    emit_eval_cond_i1(
+                                        &mut em.ir,
+                                        &mut em.tmp_idx,
+                                        &mut em.needed_intrinsics,
+                                        aot_x86_ir::CondCode::B,
+                                        &origin,
+                                    )?
+                                } else {
+                                    let t = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {t} = icmp ne i1 true, true");
+                                    t
+                                };
+                                let cf_ext = em.next_tmp();
+                                let s1 = em.next_tmp();
+                                let op_s = if matches!(kind, AluKind::Adc) { "add" } else { "sub" };
+                                let _ = writeln!(em.ir, "  {cf_ext} = zext i1 {cf_i1} to {ty}");
+                                let _ = writeln!(em.ir, "  {s1} = {op_s} {ty} {l}, {r}");
+                                let _ = writeln!(em.ir, "  {d} = {op_s} {ty} {s1}, {cf_ext}");
+                                if let Some(fdef) = inst.flag_def {
+                                    let origin = if matches!(kind, AluKind::Adc) {
+                                        FlagOrigin::Adc {
+                                            width: *width,
+                                            lhs: *lhs,
+                                            rhs: r_id,
+                                            cf_i1,
+                                            res: dst,
+                                        }
+                                    } else {
+                                        FlagOrigin::Sbb {
+                                            width: *width,
+                                            lhs: *lhs,
+                                            rhs: r_id,
+                                            cf_i1,
+                                            res: dst,
+                                        }
+                                    };
+                                    em.flag_origins.insert(fdef, origin);
+                                }
+                            }
+                            AluKind::Shl | AluKind::Shr | AluKind::Sar => {
+                                let r = val_name(rhs.unwrap_or(*lhs));
+                                let op_s = match kind {
+                                    AluKind::Shl => "shl",
+                                    AluKind::Shr => "lshr",
+                                    AluKind::Sar => "ashr",
+                                    _ => unreachable!(),
+                                };
+                                let _ = writeln!(em.ir, "  {d} = {op_s} {ty} {l}, {r}");
                             }
                             other => {
                                 return Err(EmitError::UnsupportedOp(format!(
@@ -973,8 +1109,70 @@ fn emit_ir_impl(
                         }
                     }
                 }
-                X86Op::Cmp { .. } | X86Op::Test { .. } => {
+                X86Op::Cmp { .. } | X86Op::Test { .. } | X86Op::ConstFlag { .. } | X86Op::BitTest { .. } => {
                     // Symbolic only — zero LLVM instructions emitted until consumed by EvalCond!
+                }
+                X86Op::DoubleShift { left, width, dst_in, src, count, .. } => {
+                    if let Some(dst) = inst.dst {
+                        let ty = llvm_int_ty(*width);
+                        let di = val_name(*dst_in);
+                        let sr = val_name(*src);
+                        let cn = val_name(*count);
+                        let d = val_name(dst);
+                        let intr = if *left {
+                            format!("llvm.fshl.{ty}")
+                        } else {
+                            format!("llvm.fshr.{ty}")
+                        };
+                        em.needed_intrinsics.insert(format!("declare {ty} @{intr}({ty}, {ty}, {ty})"));
+                        if *left {
+                            let _ = writeln!(em.ir, "  {d} = call {ty} @{intr}({ty} {di}, {ty} {sr}, {ty} {cn})");
+                        } else {
+                            let _ = writeln!(em.ir, "  {d} = call {ty} @{intr}({ty} {sr}, {ty} {di}, {ty} {cn})");
+                        }
+                    }
+                }
+                X86Op::MaterializeRflags { flags } => {
+                    if let Some(dst) = inst.dst {
+                        let origin = em.flag_origins.get(flags).cloned().ok_or_else(|| {
+                            EmitError::UnsupportedOp(format!(
+                                "unresolved FlagTokenId({}) in MaterializeRflags",
+                                flags.0
+                            ))
+                        })?;
+                        let cf = emit_eval_cond_i1(&mut em.ir, &mut em.tmp_idx, &mut em.needed_intrinsics, aot_x86_ir::CondCode::B, &origin)?;
+                        let pf = emit_eval_cond_i1(&mut em.ir, &mut em.tmp_idx, &mut em.needed_intrinsics, aot_x86_ir::CondCode::P, &origin)?;
+                        let zf = emit_eval_cond_i1(&mut em.ir, &mut em.tmp_idx, &mut em.needed_intrinsics, aot_x86_ir::CondCode::E, &origin)?;
+                        let sf = emit_eval_cond_i1(&mut em.ir, &mut em.tmp_idx, &mut em.needed_intrinsics, aot_x86_ir::CondCode::S, &origin)?;
+                        let of = emit_eval_cond_i1(&mut em.ir, &mut em.tmp_idx, &mut em.needed_intrinsics, aot_x86_ir::CondCode::O, &origin)?;
+                        let cf64 = em.next_tmp();
+                        let pf64 = em.next_tmp();
+                        let pf_s = em.next_tmp();
+                        let zf64 = em.next_tmp();
+                        let zf_s = em.next_tmp();
+                        let sf64 = em.next_tmp();
+                        let sf_s = em.next_tmp();
+                        let of64 = em.next_tmp();
+                        let of_s = em.next_tmp();
+                        let m0 = em.next_tmp();
+                        let m1 = em.next_tmp();
+                        let m2 = em.next_tmp();
+                        let m3 = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {cf64} = zext i1 {cf} to i64");
+                        let _ = writeln!(em.ir, "  {pf64} = zext i1 {pf} to i64");
+                        let _ = writeln!(em.ir, "  {pf_s} = shl i64 {pf64}, 2");
+                        let _ = writeln!(em.ir, "  {zf64} = zext i1 {zf} to i64");
+                        let _ = writeln!(em.ir, "  {zf_s} = shl i64 {zf64}, 6");
+                        let _ = writeln!(em.ir, "  {sf64} = zext i1 {sf} to i64");
+                        let _ = writeln!(em.ir, "  {sf_s} = shl i64 {sf64}, 7");
+                        let _ = writeln!(em.ir, "  {of64} = zext i1 {of} to i64");
+                        let _ = writeln!(em.ir, "  {of_s} = shl i64 {of64}, 11");
+                        let _ = writeln!(em.ir, "  {m0} = or i64 514, {cf64}");
+                        let _ = writeln!(em.ir, "  {m1} = or i64 {m0}, {pf_s}");
+                        let _ = writeln!(em.ir, "  {m2} = or i64 {m1}, {zf_s}");
+                        let _ = writeln!(em.ir, "  {m3} = or i64 {m2}, {sf_s}");
+                        let _ = writeln!(em.ir, "  {} = or i64 {m3}, {of_s}", val_name(dst));
+                    }
                 }
                 X86Op::EvalCond { cc, flags } => {
                     if let Some(dst) = inst.dst {
@@ -1157,66 +1355,129 @@ fn emit_ir_impl(
                 } => {
                     if let Some(dst) = inst.dst {
                         let ty = llvm_int_ty(*width);
-                        let is_zero = em.next_tmp();
                         let trap_bb = format!("deopt_div_{}", em.tmp_idx);
-                        local_split_idx += 1;
-                        let ok_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
                         em.tmp_idx += 1;
-                        let _ = writeln!(
-                            em.ir,
-                            "  {is_zero} = icmp eq {ty} {}, 0",
-                            val_name(*divisor)
-                        );
-                        let _ = writeln!(
-                            em.ir,
-                            "  br i1 {is_zero}, label %{trap_bb}, label %{ok_bb}"
-                        );
-                        let _ = writeln!(em.ir, "{ok_bb}:");
-                        let div_op = if *signed { "sdiv" } else { "udiv" };
-                        match width {
-                            Width::W8 | Width::W16 | Width::W32 => {
-                                let (wty, sh) = match width {
-                                    Width::W8 => ("i16", 8),
-                                    Width::W16 => ("i32", 16),
-                                    Width::W32 => ("i64", 32),
-                                    _ => unreachable!(),
-                                };
-                                let ext = if *signed { "sext" } else { "zext" };
-                                let hi_w = em.next_tmp();
-                                let hi_s = em.next_tmp();
-                                let lo_w = em.next_tmp();
-                                let num = em.next_tmp();
-                                let den = em.next_tmp();
-                                let q_w = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {hi_w} = zext {ty} {} to {wty}", val_name(*hi));
-                                let _ = writeln!(em.ir, "  {hi_s} = shl {wty} {hi_w}, {sh}");
-                                let _ = writeln!(em.ir, "  {lo_w} = zext {ty} {} to {wty}", val_name(*lo));
-                                let _ = writeln!(em.ir, "  {num} = or {wty} {hi_s}, {lo_w}");
-                                let _ = writeln!(em.ir, "  {den} = {ext} {ty} {} to {wty}", val_name(*divisor));
-                                let _ = writeln!(em.ir, "  {q_w} = {div_op} {wty} {num}, {den}");
-                                let _ = writeln!(em.ir, "  {} = trunc {wty} {q_w} to {ty}", val_name(dst));
+                        if !*signed {
+                            // Unsigned DIV: traps #DE iff divisor == 0 OR hi >= divisor (1 icmp uge!).
+                            let bad = em.next_tmp();
+                            local_split_idx += 1;
+                            let ok_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
+                            let _ = writeln!(
+                                em.ir,
+                                "  {bad} = icmp uge {ty} {}, {}",
+                                val_name(*hi),
+                                val_name(*divisor)
+                            );
+                            let _ = writeln!(em.ir, "  br i1 {bad}, label %{trap_bb}, label %{ok_bb}");
+                            let _ = writeln!(em.ir, "{ok_bb}:");
+                            match width {
+                                Width::W8 | Width::W16 | Width::W32 => {
+                                    let (wty, sh) = match width {
+                                        Width::W8 => ("i16", 8),
+                                        Width::W16 => ("i32", 16),
+                                        Width::W32 => ("i64", 32),
+                                        _ => unreachable!(),
+                                    };
+                                    let hi_w = em.next_tmp();
+                                    let hi_s = em.next_tmp();
+                                    let lo_w = em.next_tmp();
+                                    let num = em.next_tmp();
+                                    let den = em.next_tmp();
+                                    let q_w = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {hi_w} = zext {ty} {} to {wty}", val_name(*hi));
+                                    let _ = writeln!(em.ir, "  {hi_s} = shl {wty} {hi_w}, {sh}");
+                                    let _ = writeln!(em.ir, "  {lo_w} = zext {ty} {} to {wty}", val_name(*lo));
+                                    let _ = writeln!(em.ir, "  {num} = or {wty} {hi_s}, {lo_w}");
+                                    let _ = writeln!(em.ir, "  {den} = zext {ty} {} to {wty}", val_name(*divisor));
+                                    let _ = writeln!(em.ir, "  {q_w} = udiv {wty} {num}, {den}");
+                                    let _ = writeln!(em.ir, "  {} = trunc {wty} {q_w} to {ty}", val_name(dst));
+                                }
+                                Width::W64 | Width::W128 => {
+                                    em.needed_intrinsics.insert(UDIV128_HELPER_IR.to_string());
+                                    let pair = em.next_tmp();
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {pair} = call {{ i64, i64 }} @\"#__c86_v2_udiv128\"(i64 {}, i64 {}, i64 {})",
+                                        val_name(*hi),
+                                        val_name(*lo),
+                                        val_name(*divisor)
+                                    );
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = extractvalue {{ i64, i64 }} {pair}, 0",
+                                        val_name(dst)
+                                    );
+                                }
                             }
-                            Width::W64 | Width::W128 => {
-                                em.needed_intrinsics.insert(UDIV128_HELPER_IR.to_string());
-                                let helper = if *signed {
-                                    em.needed_intrinsics.insert(SDIV128_HELPER_IR.to_string());
-                                    "\"#__c86_v2_sdiv128\""
-                                } else {
-                                    "\"#__c86_v2_udiv128\""
-                                };
-                                let pair = em.next_tmp();
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {pair} = call {{ i64, i64 }} @{helper}(i64 {}, i64 {}, i64 {})",
-                                    val_name(*hi),
-                                    val_name(*lo),
-                                    val_name(*divisor)
-                                );
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  {} = extractvalue {{ i64, i64 }} {pair}, 0",
-                                    val_name(dst)
-                                );
+                        } else {
+                            // Signed IDIV: check divisor == 0 (split 1) and quotient overflow (split 2).
+                            let is_zero = em.next_tmp();
+                            local_split_idx += 1;
+                            let div_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
+                            local_split_idx += 1;
+                            let ok_bb = format!("{}_s_{}", bb_name(b.id), local_split_idx);
+                            let _ = writeln!(em.ir, "  {is_zero} = icmp eq {ty} {}, 0", val_name(*divisor));
+                            match width {
+                                Width::W8 | Width::W16 | Width::W32 => {
+                                    let (wty, sh, wmin) = match width {
+                                        Width::W8 => ("i16", 8, "-32768"),
+                                        Width::W16 => ("i32", 16, "-2147483648"),
+                                        Width::W32 => ("i64", 32, "-9223372036854775808"),
+                                        _ => unreachable!(),
+                                    };
+                                    let hi_w = em.next_tmp();
+                                    let hi_s = em.next_tmp();
+                                    let lo_w = em.next_tmp();
+                                    let num = em.next_tmp();
+                                    let den = em.next_tmp();
+                                    let is_min = em.next_tmp();
+                                    let is_m1 = em.next_tmp();
+                                    let min_ovf = em.next_tmp();
+                                    let pre_bad = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {hi_w} = zext {ty} {} to {wty}", val_name(*hi));
+                                    let _ = writeln!(em.ir, "  {hi_s} = shl {wty} {hi_w}, {sh}");
+                                    let _ = writeln!(em.ir, "  {lo_w} = zext {ty} {} to {wty}", val_name(*lo));
+                                    let _ = writeln!(em.ir, "  {num} = or {wty} {hi_s}, {lo_w}");
+                                    let _ = writeln!(em.ir, "  {den} = sext {ty} {} to {wty}", val_name(*divisor));
+                                    let _ = writeln!(em.ir, "  {is_min} = icmp eq {wty} {num}, {wmin}");
+                                    let _ = writeln!(em.ir, "  {is_m1} = icmp eq {wty} {den}, -1");
+                                    let _ = writeln!(em.ir, "  {min_ovf} = and i1 {is_min}, {is_m1}");
+                                    let _ = writeln!(em.ir, "  {pre_bad} = or i1 {is_zero}, {min_ovf}");
+                                    let _ = writeln!(em.ir, "  br i1 {pre_bad}, label %{trap_bb}, label %{div_bb}");
+                                    let _ = writeln!(em.ir, "{div_bb}:");
+                                    let q_w = em.next_tmp();
+                                    let q_t = em.next_tmp();
+                                    let q_sext = em.next_tmp();
+                                    let q_ovf = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {q_w} = sdiv {wty} {num}, {den}");
+                                    let _ = writeln!(em.ir, "  {q_t} = trunc {wty} {q_w} to {ty}");
+                                    let _ = writeln!(em.ir, "  {q_sext} = sext {ty} {q_t} to {wty}");
+                                    let _ = writeln!(em.ir, "  {q_ovf} = icmp ne {wty} {q_sext}, {q_w}");
+                                    let _ = writeln!(em.ir, "  br i1 {q_ovf}, label %{trap_bb}, label %{ok_bb}");
+                                    let _ = writeln!(em.ir, "{ok_bb}:");
+                                    let _ = writeln!(em.ir, "  {} = add {ty} {q_t}, 0", val_name(dst));
+                                }
+                                Width::W64 | Width::W128 => {
+                                    em.needed_intrinsics.insert(UDIV128_HELPER_IR.to_string());
+                                    em.needed_intrinsics.insert(SDIV128_CHK_HELPER_IR.to_string());
+                                    let _ = writeln!(em.ir, "  br i1 {is_zero}, label %{trap_bb}, label %{div_bb}");
+                                    let _ = writeln!(em.ir, "{div_bb}:");
+                                    let tup = em.next_tmp();
+                                    let q_v = em.next_tmp();
+                                    let ovf = em.next_tmp();
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {tup} = call {{ i64, i64, i1 }} @\"#__c86_v2_sdiv128_chk\"(i64 {}, i64 {}, i64 {})",
+                                        val_name(*hi),
+                                        val_name(*lo),
+                                        val_name(*divisor)
+                                    );
+                                    let _ = writeln!(em.ir, "  {q_v} = extractvalue {{ i64, i64, i1 }} {tup}, 0");
+                                    let _ = writeln!(em.ir, "  {ovf} = extractvalue {{ i64, i64, i1 }} {tup}, 2");
+                                    let _ = writeln!(em.ir, "  br i1 {ovf}, label %{trap_bb}, label %{ok_bb}");
+                                    let _ = writeln!(em.ir, "{ok_bb}:");
+                                    let _ = writeln!(em.ir, "  {} = add i64 {q_v}, 0", val_name(dst));
+                                }
                             }
                         }
 
@@ -1233,8 +1494,17 @@ fn emit_ir_impl(
                         } else {
                             format!("i64 {mask}, {}", vals.join(", "))
                         };
+                        let mut flush_ir = String::new();
+                        if opts.flush_state_on_deopt && has_state_ptr {
+                            for &(gpr, v) in &deopt.live_gprs {
+                                let slot = gpr as u8;
+                                let p = em.next_tmp();
+                                let _ = writeln!(flush_ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                let _ = writeln!(flush_ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                            }
+                        }
                         cold_deopt_blocks.push(format!(
-                            "{trap_bb}:\n  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"({bundle}) ]\n  unreachable\n",
+                            "{trap_bb}:\n{flush_ir}  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"({bundle}) ]\n  unreachable\n",
                             deopt.guest_rip
                         ));
                     }
@@ -1807,6 +2077,9 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                         let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                         for &(g, v) in in_gprs {
+                            if g != Gpr::Rsp && cur_sync.gprs.get(&g) == Some(&v) {
+                                continue;
+                            }
                             let slot = g as u8;
                             let p = em.next_tmp();
                             let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
@@ -1817,6 +2090,9 @@ fn emit_ir_impl(
                             }
                         }
                         for &(x, v) in in_xmms {
+                            if cur_sync.xmms.get(&x) == Some(&v) {
+                                continue;
+                            }
                             let slot = 12 + (x.0 as usize);
                             let p = em.next_tmp();
                             let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
@@ -1846,6 +2122,9 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                     let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                     for &(g, v) in &deopt.live_gprs {
+                        if g != Gpr::Rsp && cur_sync.gprs.get(&g) == Some(&v) {
+                            continue;
+                        }
                         let slot = g as u8;
                         let p = em.next_tmp();
                         let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
@@ -1856,6 +2135,9 @@ fn emit_ir_impl(
                         }
                     }
                     for &(x, v) in in_xmms {
+                        if cur_sync.xmms.get(&x) == Some(&v) {
+                            continue;
+                        }
                         let slot = 12 + (x.0 as usize);
                         let p = em.next_tmp();
                         let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
@@ -1955,6 +2237,15 @@ fn emit_ir_impl(
                     )));
                 }
             }
+            if has_state_ptr {
+                cur_sync.step_inst(
+                    &inst.op,
+                    inst.dst,
+                    is_guest_context,
+                    v2_fast_callees,
+                    &mut from_state_calls,
+                );
+            }
         }
 
         match &b.term {
@@ -2016,12 +2307,18 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  {ra_ptr} = inttoptr i64 {ra_addr} to ptr");
                     let _ = writeln!(em.ir, "  {ra_val} = load i64, ptr {ra_ptr}, align 8");
                     for &(g, v) in out_gprs {
+                        if cur_sync.gprs.get(&g) == Some(&v) {
+                            continue;
+                        }
                         let slot = g as u8;
                         let p = em.next_tmp();
                         let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
                         let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
                     }
                     for &(x, v) in out_xmms {
+                        if cur_sync.xmms.get(&x) == Some(&v) {
+                            continue;
+                        }
                         let slot = 12 + (x.0 as usize);
                         let p = em.next_tmp();
                         let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
@@ -2338,6 +2635,7 @@ mod tests {
         // Relax with Layer-1 volatile metadata (clean PE fast path) to measure hot NEON loop density.
         let tso_cfg = TsoConfig {
             has_volatile_metadata: true,
+            volatile_meta: None,
             hardware_tso: false,
             max_layer: 4,
         };

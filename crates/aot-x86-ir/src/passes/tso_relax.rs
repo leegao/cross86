@@ -1,18 +1,54 @@
 //! 5-Layer Sound TSO Relaxation pass (`tso_relax.rs`, Phase 4.3).
 //!
 //! Monotone, proof-carrying layers independently toggleable via `max_layer` (0..=5):
-//! - Layer 1: PE Volatile Metadata (`has_volatile_metadata == true`) -> relax all non-volatile accesses.
+//! - Layer 1: PE Volatile Metadata (`VolatileMetaTable` from `IMAGE_VOLATILE_METADATA`):
+//!   relaxes an instruction at `guest_rip` iff its RVA lies inside `info_ranges`
+//!   (compiled with `/volatile:metadata`) AND is NOT listed in `access_rvas`
+//!   (`VolatileAccessTable`). Volatile RVAs and functions outside `info_ranges`
+//!   remain TSO-ordered unless relaxed by Layers 2–4 (Unknown #99).
 //! - Layer 2: Proven non-escaping local stack (`GuestStackFrame { escapes: false }`) -> `Relaxed`.
 //! - Layer 3: Immutable read-only PE sections (`ImmutableRdata`) -> `Relaxed`.
 //! - Layer 4: Thread-local `gs:` TEB accesses (`ThreadLocalGs`) -> `Relaxed`.
 //! - Layer 5: Hardware RCPC2 / TSO hint (leaves `HeapOrGlobal` at `TsoAcquire`/`TsoRelease`
 //!   unless `hardware_tso == true`, while reporting eligible count for `+rcpc-immo` `ldapur`/`stlur`).
 
+use std::collections::BTreeSet;
+
 use crate::ir::{MemOrder, MemProvenance, X86Function, X86Op};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Parsed PE `IMAGE_VOLATILE_METADATA` table for sound Layer 1 TSO relaxation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolatileMetaTable {
+    pub image_base: u64,
+    /// Explicit volatile instruction RVAs from `VolatileAccessTable` (MUST remain TSO-ordered).
+    pub access_rvas: BTreeSet<u32>,
+    /// Half-open `(start_rva, end_rva)` ranges from `VolatileInfoRangeTable` compiled with `/volatile:metadata`.
+    pub info_ranges: Vec<(u32, u32)>,
+}
+
+impl VolatileMetaTable {
+    /// Returns `true` iff `guest_rip` is provably non-volatile under PE Volatile Metadata:
+    /// it falls inside a `/volatile:metadata` info range AND is not in the volatile access table.
+    pub fn is_provably_non_volatile(&self, guest_rip: u64) -> bool {
+        let Some(rva_u64) = guest_rip.checked_sub(self.image_base) else {
+            return false;
+        };
+        let Ok(rva) = u32::try_from(rva_u64) else {
+            return false;
+        };
+        if self.access_rvas.contains(&rva) {
+            return false;
+        }
+        self.info_ranges.iter().any(|&(lo, hi)| rva >= lo && rva < hi)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TsoConfig {
     pub has_volatile_metadata: bool,
+    /// Optional parsed `IMAGE_VOLATILE_METADATA` table. When `Some`, Layer 1 checks
+    /// `is_provably_non_volatile(inst.guest_rip)` per instruction (sound).
+    pub volatile_meta: Option<VolatileMetaTable>,
     pub hardware_tso: bool,
     /// Highest relaxation layer enabled (`0` = strict TSO everywhere, `1..=5`).
     pub max_layer: u8,
@@ -22,6 +58,7 @@ impl Default for TsoConfig {
     fn default() -> Self {
         Self {
             has_volatile_metadata: false,
+            volatile_meta: None,
             hardware_tso: false,
             max_layer: 4,
         }
@@ -43,6 +80,7 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
 
     for b in &mut func.blocks {
         for inst in &mut b.insts {
+            let guest_rip = inst.guest_rip;
             let (prov, order, is_store) = match &mut inst.op {
                 X86Op::Load { prov, order, .. } | X86Op::LoadScalarFp { prov, order, .. } => {
                     (*prov, order, false)
@@ -59,7 +97,13 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
                 continue;
             }
 
-            if cfg.max_layer >= 1 && cfg.has_volatile_metadata {
+            let layer1_ok = cfg.max_layer >= 1
+                && match &cfg.volatile_meta {
+                    Some(vm) => vm.is_provably_non_volatile(guest_rip),
+                    None => cfg.has_volatile_metadata,
+                };
+
+            if layer1_ok {
                 *order = MemOrder::Relaxed;
                 stats.relaxed_layer1_vol_meta += 1;
             } else if cfg.max_layer >= 2
@@ -91,4 +135,81 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
     }
 
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AddrExpr, BasicBlock, BlockId, MemType, Terminator, ValueId, Width, X86Inst};
+
+    #[test]
+    fn test_unknown99_volatile_meta_table_soundness() {
+        let mut access_rvas = BTreeSet::new();
+        access_rvas.insert(0x61a8);
+        let vm = VolatileMetaTable {
+            image_base: 0x14000_0000,
+            access_rvas,
+            info_ranges: vec![(0x5a30, 0x68f0)],
+        };
+        assert!(vm.is_provably_non_volatile(0x14000_5a40));
+        assert!(!vm.is_provably_non_volatile(0x14000_61a8));
+        assert!(!vm.is_provably_non_volatile(0x14000_1000));
+
+        let mk_load = |id: u32, rip: u64| X86Inst {
+            dst: Some(ValueId(id)),
+            dst_width: Some(Width::W64),
+            op: X86Op::Load {
+                addr: AddrExpr::abs(0x2000),
+                ty: MemType::I64,
+                prov: MemProvenance::HeapOrGlobal,
+                order: MemOrder::TsoAcquire,
+            },
+            guest_rip: rip,
+            flag_def: None,
+        };
+        let mut func = X86Function {
+            name: "test_vol_meta".to_string(),
+            entry_rip: 0x14000_5a30,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                guest_rip: 0x14000_5a30,
+                phis: vec![],
+                flag_phis: vec![],
+                insts: vec![
+                    mk_load(0, 0x14000_5a40),
+                    mk_load(1, 0x14000_61a8),
+                    mk_load(2, 0x14000_1000),
+                ],
+                term: Terminator::Ret {
+                    ret_val: None,
+                    rsp_out: ValueId(0),
+                    out_gprs: vec![],
+                    out_xmms: vec![],
+                },
+            }],
+            next_value_id: 3,
+            next_flag_id: 0,
+        };
+        let cfg = TsoConfig {
+            has_volatile_metadata: true,
+            volatile_meta: Some(vm),
+            hardware_tso: false,
+            max_layer: 1,
+        };
+        let stats = run(&mut func, &cfg);
+        assert_eq!(stats.relaxed_layer1_vol_meta, 1);
+        assert_eq!(stats.remaining_tso, 2);
+        let orders: Vec<MemOrder> = func.blocks[0]
+            .insts
+            .iter()
+            .map(|i| match i.op {
+                X86Op::Load { order, .. } => order,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            orders,
+            vec![MemOrder::Relaxed, MemOrder::TsoAcquire, MemOrder::TsoAcquire]
+        );
+    }
 }

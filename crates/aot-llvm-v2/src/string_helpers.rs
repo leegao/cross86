@@ -226,3 +226,57 @@ slow:
   %e1 = insertvalue { i64, i64 } %e0, i64 %sr, 1
   ret { i64, i64 } %e1
 }"##;
+
+/// CRT-free 128-by-64 signed division `{ quot, rem, overflow }` with exact x86-64 `#DE` overflow detection.
+pub(crate) const SDIV128_CHK_HELPER_IR: &str = r##"define internal { i64, i64, i1 } @"#__c86_v2_sdiv128_chk"(i64 %hi, i64 %lo, i64 %den) nounwind uwtable "no-builtins" {
+entry:
+  %sext_hi = ashr i64 %lo, 63
+  %is_fast = icmp eq i64 %hi, %sext_hi
+  br i1 %is_fast, label %fast_chk, label %slow
+fast_chk:
+  %lo_min = icmp eq i64 %lo, -9223372036854775808
+  %den_m1 = icmp eq i64 %den, -1
+  %fast_ovf = and i1 %lo_min, %den_m1
+  br i1 %fast_ovf, label %ovf_ret, label %fast_ok
+fast_ok:
+  %qf = sdiv i64 %lo, %den
+  %rf = srem i64 %lo, %den
+  %f0 = insertvalue { i64, i64, i1 } poison, i64 %qf, 0
+  %f1 = insertvalue { i64, i64, i1 } %f0, i64 %rf, 1
+  %f2 = insertvalue { i64, i64, i1 } %f1, i1 false, 2
+  ret { i64, i64, i1 } %f2
+slow:
+  %num_neg = icmp slt i64 %hi, 0
+  %den_neg = icmp slt i64 %den, 0
+  %neg_lo = sub i64 0, %lo
+  %borrow = icmp ne i64 %lo, 0
+  %borrow_i = zext i1 %borrow to i64
+  %neg_hi_0 = sub i64 0, %hi
+  %neg_hi = sub i64 %neg_hi_0, %borrow_i
+  %abs_hi = select i1 %num_neg, i64 %neg_hi, i64 %hi
+  %abs_lo = select i1 %num_neg, i64 %neg_lo, i64 %lo
+  %neg_den = sub i64 0, %den
+  %abs_den = select i1 %den_neg, i64 %neg_den, i64 %den
+  %hi_ge = icmp uge i64 %abs_hi, %abs_den
+  br i1 %hi_ge, label %ovf_ret, label %slow_div
+slow_div:
+  %ures = call { i64, i64 } @"#__c86_v2_udiv128"(i64 %abs_hi, i64 %abs_lo, i64 %abs_den)
+  %uq = extractvalue { i64, i64 } %ures, 0
+  %ur = extractvalue { i64, i64 } %ures, 1
+  %q_neg = xor i1 %num_neg, %den_neg
+  %max_mag = select i1 %q_neg, i64 -9223372036854775808, i64 9223372036854775807
+  %q_ovf = icmp ugt i64 %uq, %max_mag
+  %sq_n = sub i64 0, %uq
+  %sq = select i1 %q_neg, i64 %sq_n, i64 %uq
+  %sr_n = sub i64 0, %ur
+  %sr = select i1 %num_neg, i64 %sr_n, i64 %ur
+  %e0 = insertvalue { i64, i64, i1 } poison, i64 %sq, 0
+  %e1 = insertvalue { i64, i64, i1 } %e0, i64 %sr, 1
+  %e2 = insertvalue { i64, i64, i1 } %e1, i1 %q_ovf, 2
+  ret { i64, i64, i1 } %e2
+ovf_ret:
+  %o0 = insertvalue { i64, i64, i1 } poison, i64 0, 0
+  %o1 = insertvalue { i64, i64, i1 } %o0, i64 0, 1
+  %o2 = insertvalue { i64, i64, i1 } %o1, i1 true, 2
+  ret { i64, i64, i1 } %o2
+}"##;

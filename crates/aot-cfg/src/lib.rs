@@ -69,6 +69,10 @@ pub struct PeImage {
     pub sections: Vec<PeSection>,
     pub pdata: Vec<PdataRaw>,
     pub has_volatile_metadata: bool,
+    /// Sorted RVAs from `IMAGE_VOLATILE_METADATA.VolatileAccessTable` (must remain TSO-ordered).
+    pub volatile_access_rvas: std::collections::BTreeSet<u32>,
+    /// `(start_rva, end_rva)` half-open ranges from `IMAGE_VOLATILE_METADATA.VolatileInfoRangeTable`.
+    pub volatile_info_ranges: Vec<(u32, u32)>,
     pub has_writable_code_section: bool,
 }
 
@@ -153,6 +157,8 @@ impl PeImage {
             sections,
             pdata: Vec::new(),
             has_volatile_metadata: false,
+            volatile_access_rvas: std::collections::BTreeSet::new(),
+            volatile_info_ranges: Vec::new(),
             has_writable_code_section,
         };
 
@@ -190,6 +196,42 @@ impl PeImage {
                             img.raw[lo + 0x100..lo + 0x108].try_into().unwrap(),
                         );
                         img.has_volatile_metadata = vol != 0;
+                        if vol != 0 && vol >= img.image_base {
+                            let vm_rva = (vol - img.image_base) as u32;
+                            if let Some(vo) = img.rva_to_off(vm_rva) {
+                                if vo + 24 <= img.raw.len() {
+                                    let vat_rva = u32::from_le_bytes(img.raw[vo + 8..vo + 12].try_into().unwrap());
+                                    let vat_sz = u32::from_le_bytes(img.raw[vo + 12..vo + 16].try_into().unwrap()) as usize;
+                                    let virt_rva = u32::from_le_bytes(img.raw[vo + 16..vo + 20].try_into().unwrap());
+                                    let virt_sz = u32::from_le_bytes(img.raw[vo + 20..vo + 24].try_into().unwrap()) as usize;
+                                    if vat_rva != 0 && vat_sz >= 4 {
+                                        if let Some(ao) = img.rva_to_off(vat_rva) {
+                                            for i in 0..(vat_sz / 4) {
+                                                let off = ao + i * 4;
+                                                if off + 4 <= img.raw.len() {
+                                                    let r = u32::from_le_bytes(img.raw[off..off + 4].try_into().unwrap());
+                                                    img.volatile_access_rvas.insert(r);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if virt_rva != 0 && virt_sz >= 8 {
+                                        if let Some(ro) = img.rva_to_off(virt_rva) {
+                                            for i in 0..(virt_sz / 8) {
+                                                let off = ro + i * 8;
+                                                if off + 8 <= img.raw.len() {
+                                                    let start = u32::from_le_bytes(img.raw[off..off + 4].try_into().unwrap());
+                                                    let len = u32::from_le_bytes(img.raw[off + 4..off + 8].try_into().unwrap());
+                                                    if len > 0 {
+                                                        img.volatile_info_ranges.push((start, start.saturating_add(len)));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

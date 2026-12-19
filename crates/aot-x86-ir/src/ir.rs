@@ -567,6 +567,30 @@ pub enum X86Op {
         call_id: ValueId,
         xmm: Xmm,
     },
+    /// Explicit carry flag constant (`STC` = true, `CLC` = false), preserving other flags from `prev`.
+    ConstFlag {
+        cf: bool,
+        prev: Option<FlagTokenId>,
+    },
+    /// Materializes x86-64 `RFLAGS` (`0x202 | CF | PF<<2 | ZF<<6 | SF<<7 | OF<<11`) from `flags` (`PUSHFQ`).
+    MaterializeRflags {
+        flags: FlagTokenId,
+    },
+    /// Bit test (`BT`/`BTS`/`BTR`/`BTC`): sets `CF = (val >> (bit_idx & (W-1))) & 1`.
+    BitTest {
+        width: Width,
+        val: ValueId,
+        bit_idx: ValueId,
+    },
+    /// Double-precision shift (`SHLD` when `left == true`, `SHRD` when `left == false`).
+    DoubleShift {
+        left: bool,
+        width: Width,
+        dst_in: ValueId,
+        src: ValueId,
+        count: ValueId,
+        prev_flags: Option<FlagTokenId>,
+    },
     /// Non-terminating cold deopt guard (e.g. `#DE` divide-by-zero check).
     DeoptExit {
         target_rip: ValueId,
@@ -592,7 +616,18 @@ impl X86Inst {
             | X86Op::EntryGpr(_)
             | X86Op::EntryFlags
             | X86Op::EntryXmm(_)
-            | X86Op::ZeroXmm => {}
+            | X86Op::ZeroXmm
+            | X86Op::ConstFlag { .. }
+            | X86Op::MaterializeRflags { .. } => {}
+            X86Op::BitTest { val, bit_idx, .. } => {
+                out.push(*val);
+                out.push(*bit_idx);
+            }
+            X86Op::DoubleShift { dst_in, src, count, .. } => {
+                out.push(*dst_in);
+                out.push(*src);
+                out.push(*count);
+            }
             X86Op::ScalarFp { dst_vec, src_vec, .. }
             | X86Op::MergeScalarFp { dst_vec, src_vec, .. } => {
                 out.push(*dst_vec);
@@ -739,7 +774,8 @@ impl X86Inst {
                 prev_flags: Some(f),
                 ..
             } => out.push(*f),
-            X86Op::EvalCond { flags, .. } | X86Op::EvalFlag { flags, .. } => out.push(*flags),
+            X86Op::EvalCond { flags, .. } | X86Op::EvalFlag { flags, .. } | X86Op::MaterializeRflags { flags } => out.push(*flags),
+            X86Op::ConstFlag { prev: Some(ft), .. } | X86Op::DoubleShift { prev_flags: Some(ft), .. } => out.push(*ft),
             X86Op::CallExternal { deopt, .. } | X86Op::DeoptExit { deopt, .. } | X86Op::Div { deopt, .. } => {
                 if let Some(f) = deopt.live_flags {
                     out.push(f);

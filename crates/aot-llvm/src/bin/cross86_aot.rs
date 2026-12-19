@@ -201,6 +201,8 @@ fn run() -> Result<(), String> {
     let mut v2_deopt = false;
     let mut use_aot_jit = false;
     let mut use_v2_ir = false;
+    let mut v2_max_funcs: Option<usize> = None;
+    let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
@@ -243,6 +245,10 @@ fn run() -> Result<(), String> {
             v2_c86meta = true;
         } else if a == "--v2-deopt" {
             v2_deopt = true;
+            if !v2_c86meta {
+                eprintln!("[cross86-aot] note: --v2-deopt requires .c86meta shape tables; implicitly enabling --v2-c86meta");
+                v2_c86meta = true;
+            }
         } else if a == "--aot-jit" || a == "--backend=aot-jit" {
             use_aot_jit = true;
             use_v2_ir = false;
@@ -254,6 +260,10 @@ fn run() -> Result<(), String> {
         } else if a == "--backend=v2" {
             use_aot_jit = false;
             use_v2_ir = true;
+        } else if let Some(v) = a.strip_prefix("--v2-max-funcs=") {
+            v2_max_funcs = Some(v.parse().map_err(|_| format!("invalid --v2-max-funcs='{v}'"))?);
+        } else if let Some(v) = a.strip_prefix("--v2-exclude-rva=") {
+            for rva in parse_rva_list(v)? { v2_exclude_rvas.insert(rva); }
         } else if a == "--keep-objs" {
             keep_objs = true;
         } else if a == "--strict-no-fallback" {
@@ -391,6 +401,15 @@ fn run() -> Result<(), String> {
             .collect();
         let v2_tso_cfg = aot_x86_ir::passes::tso_relax::TsoConfig {
             has_volatile_metadata: pe.has_volatile_metadata,
+            volatile_meta: if pe.has_volatile_metadata && !pe.volatile_info_ranges.is_empty() {
+                Some(aot_x86_ir::passes::tso_relax::VolatileMetaTable {
+                    image_base: pe.image_base,
+                    access_rvas: pe.volatile_access_rvas.clone(),
+                    info_ranges: pe.volatile_info_ranges.clone(),
+                })
+            } else {
+                None
+            },
             hardware_tso: false,
             max_layer: tso_max_layer,
         };
@@ -399,6 +418,7 @@ fn run() -> Result<(), String> {
             cpu: "generic".to_string(),
             features: target_features.to_string(),
             opt_level: opt_level.clamp(0, 3) as u8,
+            flush_state_on_deopt: false,
         };
         let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut v2_lifted_rvas: Vec<u32> = Vec::new();
@@ -448,6 +468,14 @@ fn run() -> Result<(), String> {
             BTreeMap::new()
         };
         for (root_rva, guest_va, sym, v2_fn) in &v2_lifted_fns {
+            if v2_exclude_rvas.contains(root_rva) {
+                continue;
+            }
+            if let Some(cap) = v2_max_funcs {
+                if v2_lifted_ir.len() >= cap {
+                    continue;
+                }
+            }
             match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
                 v2_fn,
                 sym,
@@ -478,7 +506,16 @@ fn run() -> Result<(), String> {
         );
         if !v2_lifted_rvas.is_empty() {
             let preview: Vec<String> = v2_lifted_rvas.iter().take(12).map(|r| format!("{r:#x}")).collect();
-            eprintln!("[v2] lifted RVAs (first 12): {}", preview.join(", "));
+            eprintln!("[v2] lifted RVAs (first 12): {} (last: {:#x})", preview.join(", "), v2_lifted_rvas.last().unwrap());
+            if let Ok(dump_str) = std::env::var("CROSS86_V2_DUMP_RVA") {
+                if let Ok(dump_rva) = u32::from_str_radix(dump_str.trim_start_matches("0x"), 16) {
+                    if let Some(ir) = v2_lifted_ir.get(&(pe.image_base + dump_rva as u64)) {
+                        eprintln!("=== V2 IR FOR RVA {dump_rva:#x} ===
+{ir}
+=== END V2 IR ===");
+                    }
+                }
+            }
         }
         let mut reasons_sorted: Vec<_> = v2_fallback_reasons.into_iter().collect();
         reasons_sorted.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1123,29 +1160,41 @@ struct ShardOutput {
     obj_bytes_len: usize,
 }
 
+fn extract_ir_decl_symbol(line: &str) -> Option<&str> {
+    if !(line.starts_with("declare ") || line.starts_with("define ")) {
+        return None;
+    }
+    let at = line.find('@')?;
+    let rest = &line[at..];
+    let paren = rest.find('(')?;
+    Some(&rest[..=paren])
+}
+
 fn append_dedup_v2_intrinsics(ir: &mut String, v2_intrinsics: &BTreeSet<String>) {
+    if v2_intrinsics.is_empty() {
+        return;
+    }
+    // Single-pass O(N) symbol table of all existing `declare`/`define` headers in the shard
+    // (Unknown #85 hardening: avoids O(N*M) rescanning on 4M+ line shards and handles
+    // multi-line helper definitions cleanly).
+    let mut declared: std::collections::HashSet<String> = ir
+        .lines()
+        .filter_map(extract_ir_decl_symbol)
+        .map(str::to_string)
+        .collect();
     for decl in v2_intrinsics {
         if decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit") {
             continue;
         }
-        // Deduplicate against all declarations already emitted by aotv1's footer (Unknown #85).
-        let key = decl
-            .split('@')
-            .nth(1)
-            .and_then(|s| s.split('(').next())
-            .map(|n| format!("@{n}("));
-        let already = key
-            .as_deref()
-            .map(|k| {
-                ir.lines().any(|l| {
-                    (l.starts_with("declare ") || l.starts_with("define ")) && l.contains(k)
-                })
-            })
-            .unwrap_or(false);
-        if !already {
-            ir.push_str(decl);
-            ir.push('\n');
+        let first_line = decl.lines().find(|l| !l.trim().is_empty()).unwrap_or(decl);
+        let key = extract_ir_decl_symbol(first_line).map(str::to_string);
+        if let Some(k) = key {
+            if !declared.insert(k) {
+                continue;
+            }
         }
+        ir.push_str(decl);
+        ir.push('\n');
     }
 }
 

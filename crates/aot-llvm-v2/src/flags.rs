@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use aot_x86_ir::{CondCode, FpWidth, ValueId, Width};
+use aot_x86_ir::{AluKind, CondCode, FpWidth, ValueId, Width};
 
 use crate::EmitError;
 
@@ -50,11 +50,27 @@ pub(crate) enum FlagOrigin {
         lhs: ValueId,
         rhs: ValueId,
     },
-    /// `INC` / `DEC` (updates `ZF, SF, OF, PF`; leaves `CF` unchanged!).
+    /// `INC` / `DEC` (updates `ZF, SF, OF, PF`; preserves `CF` from `prev_cf`!).
     IncDec {
         width: Width,
         is_inc: bool,
         res: ValueId,
+        prev_cf: Option<Box<FlagOrigin>>,
+    },
+    /// `ROL` / `ROR` (`CF` = last bit rotated into LSB/MSB, `OF` for count == 1).
+    Rotate {
+        is_left: bool,
+        width: Width,
+        res: ValueId,
+    },
+    /// `SHLD` / `SHRD` (`CF` = last bit shifted out, plus `ZF`/`SF`/`PF`; preserves `prev` when `count == 0`).
+    DoubleShift {
+        is_left: bool,
+        width: Width,
+        dst_in: ValueId,
+        count: ValueId,
+        res: ValueId,
+        prev: Option<Box<FlagOrigin>>,
     },
     /// `BSF` / `BSR` (`ZF = (src == 0)`).
     BitScan {
@@ -71,6 +87,41 @@ pub(crate) enum FlagOrigin {
         fp_w: FpWidth,
         lhs: ValueId,
         rhs: ValueId,
+    },
+    /// `STC` (`true`) / `CLC` (`false`), preserving other flags from `prev`.
+    ConstCf {
+        cf: bool,
+        prev: Option<Box<FlagOrigin>>,
+    },
+    /// `BT`/`BTS`/`BTR`/`BTC`: `CF = (val >> (bit_idx & (W-1))) & 1`.
+    BitTest {
+        width: Width,
+        val: ValueId,
+        bit_idx: ValueId,
+    },
+    /// `ADC lhs, rhs, cf_in` (`res = lhs + rhs + cf_in`).
+    Adc {
+        width: Width,
+        lhs: ValueId,
+        rhs: ValueId,
+        cf_i1: String,
+        res: ValueId,
+    },
+    /// `SBB lhs, rhs, cf_in` (`res = lhs - rhs - cf_in`).
+    Sbb {
+        width: Width,
+        lhs: ValueId,
+        rhs: ValueId,
+        cf_i1: String,
+        res: ValueId,
+    },
+    /// `SHL` / `SHR` / `SAR` with exact `CF`/`OF`/`ZF`/`SF`/`PF`.
+    Shift {
+        kind: AluKind,
+        width: Width,
+        lhs: ValueId,
+        count: ValueId,
+        res: ValueId,
     },
 }
 
@@ -324,15 +375,30 @@ pub(crate) fn emit_eval_cond_i1(
             let _ = writeln!(ir, "  {and_t} = and {ty} {}, {}", val_name(*lhs), val_name(*rhs));
             emit_logic_cond_i1(ir, tmp_idx, needed_intrinsics, *width, ty, cc, &and_t)
         }
-        FlagOrigin::IncDec { width, is_inc, res } => {
+        FlagOrigin::IncDec { width, is_inc, res, prev_cf } => {
             let ty = llvm_int_ty(*width);
             let r = val_name(*res);
             match cc {
-                // INC/DEC do NOT modify CF!
+                // INC/DEC do NOT modify CF — delegate CF reads to `prev_cf`!
                 CondCode::B | CondCode::Ae | CondCode::Be | CondCode::A => {
-                    Err(EmitError::UnsupportedOp(format!(
-                        "CondCode::{cc:?} reads CF across INC/DEC"
-                    )))
+                    let Some(pcf) = prev_cf else {
+                        return Err(EmitError::UnsupportedOp(format!(
+                            "CondCode::{cc:?} reads CF across INC/DEC"
+                        )));
+                    };
+                    let cf = emit_eval_cond_i1(ir, tmp_idx, needed_intrinsics, CondCode::B, pcf)?;
+                    match cc {
+                        CondCode::B => Ok(cf),
+                        CondCode::Ae => Ok(emit_not_i1(ir, tmp_idx, &cf)),
+                        CondCode::Be | CondCode::A => {
+                            let zf = next_tmp(tmp_idx);
+                            let be = next_tmp(tmp_idx);
+                            let _ = writeln!(ir, "  {zf} = icmp eq {ty} {r}, 0");
+                            let _ = writeln!(ir, "  {be} = or i1 {cf}, {zf}");
+                            if cc == CondCode::Be { Ok(be) } else { Ok(emit_not_i1(ir, tmp_idx, &be)) }
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 CondCode::E | CondCode::Ne => {
                     let t = next_tmp(tmp_idx);
@@ -431,6 +497,273 @@ pub(crate) fn emit_eval_cond_i1(
                 _ => Err(EmitError::UnsupportedOp(format!(
                     "CondCode::{cc:?} on ResultZero (CF/OF not tracked)"
                 ))),
+            }
+        }
+        FlagOrigin::Rotate { is_left, width, res } => {
+            let ty = llvm_int_ty(*width);
+            let rv = val_name(*res);
+            let bits = width.bits();
+            match cc {
+                CondCode::B | CondCode::Ae => {
+                    let cf = if *is_left {
+                        let b0 = next_tmp(tmp_idx);
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {b0} = and {ty} {rv}, 1");
+                        let _ = writeln!(ir, "  {t} = icmp ne {ty} {b0}, 0");
+                        t
+                    } else {
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {t} = icmp slt {ty} {rv}, 0");
+                        t
+                    };
+                    if cc == CondCode::B { Ok(cf) } else { Ok(emit_not_i1(ir, tmp_idx, &cf)) }
+                }
+                CondCode::O | CondCode::No => {
+                    let of = if *is_left {
+                        let msb = next_tmp(tmp_idx);
+                        let b0 = next_tmp(tmp_idx);
+                        let cf = next_tmp(tmp_idx);
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {msb} = icmp slt {ty} {rv}, 0");
+                        let _ = writeln!(ir, "  {b0} = and {ty} {rv}, 1");
+                        let _ = writeln!(ir, "  {cf} = icmp ne {ty} {b0}, 0");
+                        let _ = writeln!(ir, "  {t} = xor i1 {msb}, {cf}");
+                        t
+                    } else {
+                        let s1 = next_tmp(tmp_idx);
+                        let s2 = next_tmp(tmp_idx);
+                        let xr = next_tmp(tmp_idx);
+                        let b1 = next_tmp(tmp_idx);
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {s1} = lshr {ty} {rv}, {}", bits - 1);
+                        let _ = writeln!(ir, "  {s2} = lshr {ty} {rv}, {}", bits - 2);
+                        let _ = writeln!(ir, "  {xr} = xor {ty} {s1}, {s2}");
+                        let _ = writeln!(ir, "  {b1} = and {ty} {xr}, 1");
+                        let _ = writeln!(ir, "  {t} = icmp ne {ty} {b1}, 0");
+                        t
+                    };
+                    if cc == CondCode::O { Ok(of) } else { Ok(emit_not_i1(ir, tmp_idx, &of)) }
+                }
+                _ => Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on Rotate"))),
+            }
+        }
+        FlagOrigin::DoubleShift { is_left, width, dst_in, count, res, prev } => {
+            let ty = llvm_int_ty(*width);
+            let rv = val_name(*res);
+            let bits = width.bits() as u64;
+            let computed = match cc {
+                CondCode::E | CondCode::Ne => {
+                    let t = next_tmp(tmp_idx);
+                    let pred = if cc == CondCode::E { "eq" } else { "ne" };
+                    let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {rv}, 0");
+                    t
+                }
+                CondCode::S | CondCode::Ns => {
+                    let t = next_tmp(tmp_idx);
+                    let pred = if cc == CondCode::S { "slt" } else { "sge" };
+                    let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {rv}, 0");
+                    t
+                }
+                CondCode::P | CondCode::Np => {
+                    emit_parity_i1(ir, tmp_idx, needed_intrinsics, *width, &rv, cc == CondCode::Np)
+                }
+                CondCode::B | CondCode::Ae => {
+                    let c64 = if *width == Width::W64 {
+                        val_name(*count)
+                    } else {
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {t} = zext {ty} {} to i64", val_name(*count));
+                        t
+                    };
+                    let d64 = if *width == Width::W64 {
+                        val_name(*dst_in)
+                    } else {
+                        let t = next_tmp(tmp_idx);
+                        let _ = writeln!(ir, "  {t} = zext {ty} {} to i64", val_name(*dst_in));
+                        t
+                    };
+                    let bp = next_tmp(tmp_idx);
+                    if *is_left {
+                        let _ = writeln!(ir, "  {bp} = sub i64 {bits}, {c64}");
+                    } else {
+                        let _ = writeln!(ir, "  {bp} = sub i64 {c64}, 1");
+                    }
+                    let bp_s = next_tmp(tmp_idx);
+                    let sh = next_tmp(tmp_idx);
+                    let b1 = next_tmp(tmp_idx);
+                    let cf = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {bp_s} = and i64 {bp}, 63");
+                    let _ = writeln!(ir, "  {sh} = lshr i64 {d64}, {bp_s}");
+                    let _ = writeln!(ir, "  {b1} = and i64 {sh}, 1");
+                    let _ = writeln!(ir, "  {cf} = icmp ne i64 {b1}, 0");
+                    if cc == CondCode::B { cf } else { emit_not_i1(ir, tmp_idx, &cf) }
+                }
+                CondCode::O | CondCode::No => {
+                    let m1 = next_tmp(tmp_idx);
+                    let m2 = next_tmp(tmp_idx);
+                    let of = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {m1} = icmp slt {ty} {}, 0", val_name(*dst_in));
+                    let _ = writeln!(ir, "  {m2} = icmp slt {ty} {rv}, 0");
+                    let _ = writeln!(ir, "  {of} = xor i1 {m1}, {m2}");
+                    if cc == CondCode::O { of } else { emit_not_i1(ir, tmp_idx, &of) }
+                }
+                _ => return Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on DoubleShift"))),
+            };
+            if let Some(p_orig) = prev {
+                if let Ok(prev_i1) = emit_eval_cond_i1(ir, tmp_idx, needed_intrinsics, cc, p_orig) {
+                    let is_z = next_tmp(tmp_idx);
+                    let sel = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {is_z} = icmp eq {ty} {}, 0", val_name(*count));
+                    let _ = writeln!(ir, "  {sel} = select i1 {is_z}, i1 {prev_i1}, i1 {computed}");
+                    return Ok(sel);
+                }
+            }
+            Ok(computed)
+        }
+        FlagOrigin::ConstCf { cf, prev } => {
+            match cc {
+                CondCode::B => {
+                    let t = next_tmp(tmp_idx);
+                    let lit = if *cf { "true" } else { "false" };
+                    let _ = writeln!(ir, "  {t} = icmp eq i1 {lit}, true");
+                    Ok(t)
+                }
+                CondCode::Ae => {
+                    let t = next_tmp(tmp_idx);
+                    let lit = if *cf { "false" } else { "true" };
+                    let _ = writeln!(ir, "  {t} = icmp eq i1 {lit}, true");
+                    Ok(t)
+                }
+                _ => {
+                    if let Some(p_orig) = prev {
+                        emit_eval_cond_i1(ir, tmp_idx, needed_intrinsics, cc, p_orig)
+                    } else {
+                        Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on ConstCf")))
+                    }
+                }
+            }
+        }
+        FlagOrigin::BitTest { width, val, bit_idx } => {
+            let ty = llvm_int_ty(*width);
+            let shifted = next_tmp(tmp_idx);
+            let bit = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {shifted} = lshr {ty} {}, {}", val_name(*val), val_name(*bit_idx));
+            let _ = writeln!(ir, "  {bit} = and {ty} {shifted}, 1");
+            match cc {
+                CondCode::B => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp ne {ty} {bit}, 0");
+                    Ok(t)
+                }
+                CondCode::Ae => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp eq {ty} {bit}, 0");
+                    Ok(t)
+                }
+                _ => Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on BitTest"))),
+            }
+        }
+        FlagOrigin::Adc { width, lhs, rhs, cf_i1, res } => {
+            let ty = llvm_int_ty(*width);
+            let l = val_name(*lhs);
+            let r = val_name(*rhs);
+            let rv = val_name(*res);
+            emit_adc_sbb_cond_i1(ir, tmp_idx, needed_intrinsics, *width, ty, true, cc, &l, &r, cf_i1, &rv)
+        }
+        FlagOrigin::Sbb { width, lhs, rhs, cf_i1, res } => {
+            let ty = llvm_int_ty(*width);
+            let l = val_name(*lhs);
+            let r = val_name(*rhs);
+            let rv = val_name(*res);
+            emit_adc_sbb_cond_i1(ir, tmp_idx, needed_intrinsics, *width, ty, false, cc, &l, &r, cf_i1, &rv)
+        }
+        FlagOrigin::Shift { kind, width, lhs, count, res } => {
+            let ty = llvm_int_ty(*width);
+            let rv = val_name(*res);
+            let mask = if *width == Width::W64 { 63 } else { 31 };
+            let bits = width.bits() as u64;
+            match cc {
+                CondCode::E | CondCode::Ne => {
+                    let t = next_tmp(tmp_idx);
+                    let pred = if cc == CondCode::E { "eq" } else { "ne" };
+                    let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::S | CondCode::Ns => {
+                    let t = next_tmp(tmp_idx);
+                    let pred = if cc == CondCode::S { "slt" } else { "sge" };
+                    let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::P | CondCode::Np => {
+                    Ok(emit_parity_i1(ir, tmp_idx, needed_intrinsics, *width, &rv, cc == CondCode::Np))
+                }
+                CondCode::B | CondCode::Ae => {
+                    // Exact shift CF (for count > 0):
+                    // SHL: bit (W - c) of lhs; SHR/SAR: bit (c - 1) of lhs.
+                    let cnt_w = next_tmp(tmp_idx);
+                    let cnt_m = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {cnt_w} = zext i8 {} to i64", val_name(*count));
+                    let _ = writeln!(ir, "  {cnt_m} = and i64 {cnt_w}, {mask}");
+                    let l64 = if *width == Width::W64 {
+                        val_name(*lhs)
+                    } else {
+                        let t = next_tmp(tmp_idx);
+                        let ext = if *kind == AluKind::Sar { "sext" } else { "zext" };
+                        let _ = writeln!(ir, "  {t} = {ext} {ty} {} to i64", val_name(*lhs));
+                        t
+                    };
+                    let bit_pos = next_tmp(tmp_idx);
+                    if *kind == AluKind::Shl {
+                        let _ = writeln!(ir, "  {bit_pos} = sub i64 {bits}, {cnt_m}");
+                    } else {
+                        let _ = writeln!(ir, "  {bit_pos} = sub i64 {cnt_m}, 1");
+                    }
+                    let bp_safe = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {bp_safe} = and i64 {bit_pos}, 63");
+                    let sh = next_tmp(tmp_idx);
+                    let b1 = next_tmp(tmp_idx);
+                    let cf_raw = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {sh} = lshr i64 {l64}, {bp_safe}");
+                    let _ = writeln!(ir, "  {b1} = and i64 {sh}, 1");
+                    let _ = writeln!(ir, "  {cf_raw} = icmp ne i64 {b1}, 0");
+                    if cc == CondCode::B {
+                        Ok(cf_raw)
+                    } else {
+                        Ok(emit_not_i1(ir, tmp_idx, &cf_raw))
+                    }
+                }
+                CondCode::O | CondCode::No => {
+                    // Exact 1-bit shift OF: SHL: MSB(res) ^ CF; SHR: MSB(lhs); SAR: 0.
+                    let of = match kind {
+                        AluKind::Sar => {
+                            let t = next_tmp(tmp_idx);
+                            let _ = writeln!(ir, "  {t} = icmp ne i1 true, true");
+                            t
+                        }
+                        AluKind::Shr => {
+                            let t = next_tmp(tmp_idx);
+                            let _ = writeln!(ir, "  {t} = icmp slt {ty} {}, 0", val_name(*lhs));
+                            t
+                        }
+                        AluKind::Shl => {
+                            let msb_in = next_tmp(tmp_idx);
+                            let msb_out = next_tmp(tmp_idx);
+                            let t = next_tmp(tmp_idx);
+                            let _ = writeln!(ir, "  {msb_in} = icmp slt {ty} {}, 0", val_name(*lhs));
+                            let _ = writeln!(ir, "  {msb_out} = icmp slt {ty} {rv}, 0");
+                            let _ = writeln!(ir, "  {t} = xor i1 {msb_in}, {msb_out}");
+                            t
+                        }
+                        _ => return Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on Shift::{kind:?}"))),
+                    };
+                    if cc == CondCode::O {
+                        Ok(of)
+                    } else {
+                        Ok(emit_not_i1(ir, tmp_idx, &of))
+                    }
+                }
+                _ => Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on Shift"))),
             }
         }
         FlagOrigin::FpCmp { fp_w, lhs, rhs } => {
@@ -616,6 +949,128 @@ fn emit_logic_cond_i1(
         }
         CondCode::P | CondCode::Np => {
             Ok(emit_parity_i1(ir, tmp_idx, needed_intrinsics, width, r, cc == CondCode::Np))
+        }
+    }
+}
+
+fn emit_adc_sbb_cond_i1(
+    ir: &mut String,
+    tmp_idx: &mut u32,
+    needed_intrinsics: &mut BTreeSet<String>,
+    width: Width,
+    ty: &str,
+    is_adc: bool,
+    cc: CondCode,
+    l: &str,
+    r: &str,
+    cf_i1: &str,
+    res: &str,
+) -> Result<String, EmitError> {
+    let emit_cf = |ir: &mut String, tmp_idx: &mut u32, needed: &mut BTreeSet<String>| -> String {
+        let cf_ext = next_tmp(tmp_idx);
+        let _ = writeln!(ir, "  {cf_ext} = zext i1 {cf_i1} to {ty}");
+        let intr = if is_adc {
+            format!("llvm.uadd.with.overflow.{ty}")
+        } else {
+            format!("llvm.usub.with.overflow.{ty}")
+        };
+        needed.insert(format!("declare {{ {ty}, i1 }} @{intr}({ty}, {ty})"));
+        let p1 = next_tmp(tmp_idx);
+        let s1 = next_tmp(tmp_idx);
+        let c1 = next_tmp(tmp_idx);
+        let p2 = next_tmp(tmp_idx);
+        let c2 = next_tmp(tmp_idx);
+        let cf = next_tmp(tmp_idx);
+        let _ = writeln!(ir, "  {p1} = call {{ {ty}, i1 }} @{intr}({ty} {l}, {ty} {r})");
+        let _ = writeln!(ir, "  {s1} = extractvalue {{ {ty}, i1 }} {p1}, 0");
+        let _ = writeln!(ir, "  {c1} = extractvalue {{ {ty}, i1 }} {p1}, 1");
+        let _ = writeln!(ir, "  {p2} = call {{ {ty}, i1 }} @{intr}({ty} {s1}, {ty} {cf_ext})");
+        let _ = writeln!(ir, "  {c2} = extractvalue {{ {ty}, i1 }} {p2}, 1");
+        let _ = writeln!(ir, "  {cf} = or i1 {c1}, {c2}");
+        cf
+    };
+    let emit_of = |ir: &mut String, tmp_idx: &mut u32, needed: &mut BTreeSet<String>| -> String {
+        let cf_ext = next_tmp(tmp_idx);
+        let _ = writeln!(ir, "  {cf_ext} = zext i1 {cf_i1} to {ty}");
+        let intr = if is_adc {
+            format!("llvm.sadd.with.overflow.{ty}")
+        } else {
+            format!("llvm.ssub.with.overflow.{ty}")
+        };
+        needed.insert(format!("declare {{ {ty}, i1 }} @{intr}({ty}, {ty})"));
+        let p1 = next_tmp(tmp_idx);
+        let s1 = next_tmp(tmp_idx);
+        let o1 = next_tmp(tmp_idx);
+        let p2 = next_tmp(tmp_idx);
+        let o2 = next_tmp(tmp_idx);
+        let of = next_tmp(tmp_idx);
+        let _ = writeln!(ir, "  {p1} = call {{ {ty}, i1 }} @{intr}({ty} {l}, {ty} {r})");
+        let _ = writeln!(ir, "  {s1} = extractvalue {{ {ty}, i1 }} {p1}, 0");
+        let _ = writeln!(ir, "  {o1} = extractvalue {{ {ty}, i1 }} {p1}, 1");
+        let _ = writeln!(ir, "  {p2} = call {{ {ty}, i1 }} @{intr}({ty} {s1}, {ty} {cf_ext})");
+        let _ = writeln!(ir, "  {o2} = extractvalue {{ {ty}, i1 }} {p2}, 1");
+        let _ = writeln!(ir, "  {of} = xor i1 {o1}, {o2}");
+        of
+    };
+    match cc {
+        CondCode::E | CondCode::Ne => {
+            let t = next_tmp(tmp_idx);
+            let pred = if cc == CondCode::E { "eq" } else { "ne" };
+            let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {res}, 0");
+            Ok(t)
+        }
+        CondCode::B => Ok(emit_cf(ir, tmp_idx, needed_intrinsics)),
+        CondCode::Ae => {
+            let cf = emit_cf(ir, tmp_idx, needed_intrinsics);
+            Ok(emit_not_i1(ir, tmp_idx, &cf))
+        }
+        CondCode::Be | CondCode::A => {
+            let cf = emit_cf(ir, tmp_idx, needed_intrinsics);
+            let zf = next_tmp(tmp_idx);
+            let be = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {zf} = icmp eq {ty} {res}, 0");
+            let _ = writeln!(ir, "  {be} = or i1 {cf}, {zf}");
+            if cc == CondCode::Be { Ok(be) } else { Ok(emit_not_i1(ir, tmp_idx, &be)) }
+        }
+        CondCode::S | CondCode::Ns => {
+            let t = next_tmp(tmp_idx);
+            let pred = if cc == CondCode::S { "slt" } else { "sge" };
+            let _ = writeln!(ir, "  {t} = icmp {pred} {ty} {res}, 0");
+            Ok(t)
+        }
+        CondCode::O => Ok(emit_of(ir, tmp_idx, needed_intrinsics)),
+        CondCode::No => {
+            let of = emit_of(ir, tmp_idx, needed_intrinsics);
+            Ok(emit_not_i1(ir, tmp_idx, &of))
+        }
+        CondCode::P | CondCode::Np => {
+            Ok(emit_parity_i1(ir, tmp_idx, needed_intrinsics, width, res, cc == CondCode::Np))
+        }
+        CondCode::L | CondCode::Ge | CondCode::Le | CondCode::G => {
+            let sf = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {sf} = icmp slt {ty} {res}, 0");
+            let of = emit_of(ir, tmp_idx, needed_intrinsics);
+            let lt = next_tmp(tmp_idx);
+            let _ = writeln!(ir, "  {lt} = xor i1 {sf}, {of}");
+            match cc {
+                CondCode::L => Ok(lt),
+                CondCode::Ge => Ok(emit_not_i1(ir, tmp_idx, &lt)),
+                CondCode::Le => {
+                    let zf = next_tmp(tmp_idx);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {zf} = icmp eq {ty} {res}, 0");
+                    let _ = writeln!(ir, "  {t} = or i1 {zf}, {lt}");
+                    Ok(t)
+                }
+                CondCode::G => {
+                    let zf = next_tmp(tmp_idx);
+                    let le = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {zf} = icmp eq {ty} {res}, 0");
+                    let _ = writeln!(ir, "  {le} = or i1 {zf}, {lt}");
+                    Ok(emit_not_i1(ir, tmp_idx, &le))
+                }
+                _ => unreachable!(),
+            }
         }
     }
 }
