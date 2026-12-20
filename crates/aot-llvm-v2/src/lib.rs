@@ -122,6 +122,10 @@ pub struct EmitOptions {
     pub eh_spec: Option<EhSpec>,
     /// Emit `dso_local fastcc` for `_v2` inner bodies and `declare fastcc` for cross-shard calls.
     pub external_v2_fast_abi: bool,
+    /// Unknown #133A SMC safety: when `false` (default), direct `_v2` calls whose callee spans
+    /// any 4 KiB guest page outside the caller's own page range are marked `noinline` so LLVM
+    /// cannot bake a cross-page callee body into the caller. Same-page helpers remain inlineable.
+    pub allow_cross_page_v2_inlining: bool,
 }
 
 impl Default for EmitOptions {
@@ -134,6 +138,7 @@ impl Default for EmitOptions {
             flush_state_on_deopt: false,
             eh_spec: None,
             external_v2_fast_abi: false,
+            allow_cross_page_v2_inlining: false,
         }
     }
 }
@@ -871,6 +876,7 @@ fn emit_ir_impl(
         }
     }
 
+    let caller_page_span = fast_abi::function_guest_page_span(func);
     let mut cold_deopt_blocks: Vec<String> = Vec::new();
     let has_state_ptr = match mode {
         EmitMode::GuestContext { .. } => true,
@@ -3118,6 +3124,18 @@ fn emit_ir_impl(
                         }
                         let rty = callee.ret_ty();
                         let res_var = em.next_tmp();
+                        // Unknown #133A: prevent cross-page _v2 inlining so SMC patching on a
+                        // callee's 4 KiB page cannot leave a stale inlined copy inside a caller
+                        // executing on a different guest page.
+                        let cross_page = !fast_abi::is_same_guest_page_span(
+                            caller_page_span,
+                            callee.guest_page_span(),
+                        );
+                        let call_attrs = if cross_page && !opts.allow_cross_page_v2_inlining {
+                            " noinline"
+                        } else {
+                            ""
+                        };
                         if let Some(eh) = &opts.eh_spec {
                             if let Some(site) = eh.find_site(inst.guest_rip) {
                                 local_split_idx += 1;
@@ -3127,13 +3145,13 @@ fn emit_ir_impl(
                                 if rty == "void" {
                                     let _ = writeln!(
                                         em.ir,
-                                        "  invoke fastcc void @\"{callee_ir_sym}\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        "  invoke fastcc void @\"{callee_ir_sym}\"({}){call_attrs} to label %{cont_lbl} unwind label %{lpad_lbl}",
                                         cargs.join(", ")
                                     );
                                 } else {
                                     let _ = writeln!(
                                         em.ir,
-                                        "  {res_var} = invoke fastcc {rty} @\"{callee_ir_sym}\"({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        "  {res_var} = invoke fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs} to label %{cont_lbl} unwind label %{lpad_lbl}",
                                         cargs.join(", ")
                                     );
                                 }
@@ -3165,26 +3183,26 @@ fn emit_ir_impl(
                             } else if rty == "void" {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  call fastcc void @\"{callee_ir_sym}\"({})",
+                                    "  call fastcc void @\"{callee_ir_sym}\"({}){call_attrs}",
                                     cargs.join(", ")
                                 );
                             } else {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({})",
+                                    "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs}",
                                     cargs.join(", ")
                                 );
                             }
                         } else if rty == "void" {
                             let _ = writeln!(
                                 em.ir,
-                                "  call fastcc void @\"{callee_ir_sym}\"({})",
+                                "  call fastcc void @\"{callee_ir_sym}\"({}){call_attrs}",
                                 cargs.join(", ")
                             );
                         } else {
                             let _ = writeln!(
                                 em.ir,
-                                "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({})",
+                                "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs}",
                                 cargs.join(", ")
                             );
                         }
@@ -4240,5 +4258,60 @@ WITH_EH:
         assert!(dis.contains("dmb	ishst"), "expected dmb ishst in disassembly:
 {dis}");
         assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn unknown133a_cross_page_v2_call_emits_noinline_and_same_page_remains_inlineable() {
+        // Callee: lea rax, [rcx + 7]; ret
+        let callee_code: &[u8] = &[0x48, 0x8d, 0x41, 0x07, 0xc3];
+        // Caller (same page): call rel32(+0x100); ret  (at 0x140001000 -> target 0x140001105)
+        let same_caller_code: &[u8] = &[0xe8, 0x00, 0x01, 0x00, 0x00, 0xc3];
+        // Caller (cross page): call rel32(+0x2000); ret (at 0x140001000 -> target 0x140003005)
+        let cross_caller_code: &[u8] = &[0xe8, 0x00, 0x20, 0x00, 0x00, 0xc3];
+
+        let mut lift_cfg = LiftConfig::default();
+        lift_cfg.known_callees.insert(0x140001105);
+        lift_cfg.known_callees.insert(0x140003005);
+        let mut callee_same = lift_function("callee_same", 0x140001105, callee_code, &lift_cfg).unwrap();
+        let mut callee_cross = lift_function("callee_cross", 0x140003005, callee_code, &lift_cfg).unwrap();
+        let mut caller_same = lift_function("caller_same", 0x140001000, same_caller_code, &lift_cfg).unwrap();
+        let mut caller_cross = lift_function("caller_cross", 0x140001000, cross_caller_code, &lift_cfg).unwrap();
+        let tso = aot_x86_ir::passes::tso_relax::TsoConfig::default();
+        for f in [&mut callee_same, &mut callee_cross, &mut caller_same, &mut caller_cross] {
+            aot_x86_ir::passes::run_default_pipeline(f, &tso);
+        }
+
+        let fast_map = fast_abi::build_v2_fast_callees(&[
+            (callee_same.entry_rip, "callee_same", &callee_same),
+            (callee_cross.entry_rip, "callee_cross", &callee_cross),
+        ]);
+        let opts = EmitOptions::default();
+
+        let (ir_same, _, _) = emit_guest_context_function_ir_with_callees(&caller_same, "caller_same", &opts, true, &fast_map).unwrap();
+        let (ir_cross, _, _) = emit_guest_context_function_ir_with_callees(&caller_cross, "caller_cross", &opts, true, &fast_map).unwrap();
+
+        let same_call_line = ir_same.lines().find(|l| l.contains("@\"#callee_same_v2\"")).expect("same-page fast call");
+        let cross_call_line = ir_cross.lines().find(|l| l.contains("@\"#callee_cross_v2\"")).expect("cross-page fast call");
+
+        assert!(!same_call_line.contains("noinline"), "same-page _v2 call should remain inlineable: {same_call_line}");
+        assert!(cross_call_line.contains("noinline"), "cross-page _v2 call MUST carry noinline (Unknown #133A): {cross_call_line}");
+
+        // Verify both Android-2020 and Android-2024 feature sets compile cleanly through LLVM 21
+        // with zero forbidden ARM64EC registers.
+        let mut full_ir = String::new();
+        full_ir.push_str("target triple = \"arm64ec-pc-windows-msvc\"\n");
+        let (ir_callee, _, _) = emit_guest_context_function_ir_with_callees(&callee_cross, "callee_cross", &opts, true, &fast_map).unwrap();
+        full_ir.push_str(&ir_callee);
+        full_ir.push_str(&ir_cross);
+        for feats in ["+lse,+rcpc,+rcpc-immo", "+lse,+lse2,+rcpc,+rcpc-immo,+rcpc3"] {
+            let mut popts = EmitOptions::default();
+            popts.features = feats.to_string();
+            let obj = compile_ir_to_arm64ec_obj(&full_ir, &popts)
+                .unwrap_or_else(|e| panic!("LLVM 21 failed for features '{feats}': {e:?}"));
+            let disasm = disassemble_coff(&obj, "caller_cross");
+            assert_zero_forbidden_ec_regs(&disasm);
+            // Because cross-page call is noinline, caller_cross must keep a `bl` call to callee_cross_v2!
+            assert!(disasm.contains("\tbl\t"), "cross-page noinline call was unexpectedly inlined for {feats}:\n{disasm}");
+        }
     }
 }

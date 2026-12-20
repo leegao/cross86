@@ -5,6 +5,7 @@ pub mod trampolines;
 pub mod abi;
 pub mod research;
 pub mod metrics;
+pub mod target_profile;
 pub mod toolchain;
 pub(crate) mod ctx;
 pub(crate) mod lower;

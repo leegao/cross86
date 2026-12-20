@@ -10,7 +10,12 @@ use aot_cfg::PeImage;
 use aot_llvm::{
     EmitLinkage, SuperBlockMetadata, TranslateOptions, aot_jit, emit_llvm_declarations_with,
     extract_post_call_continuations, fast_abi_param_types, fast_abi_ret_type_ex,
-    is_cross_shard_fast_eligible_ex, toolchain, translate_superblock_with_meta,
+    is_cross_shard_fast_eligible_ex,
+    target_profile::{
+        C86_GLOBAL_FLAG_TSO_RELAXED, C86_GLOBAL_FLAG_VOLATILE_META, TargetProfile,
+        format_required_isa_flags,
+    },
+    toolchain, translate_superblock_with_meta,
 };
 
 /// Entry flags in `.c86meta`:
@@ -21,7 +26,6 @@ const AOT_FLAG_NATIVE_BODY: u32 = 1 << 0;
 const AOT_FLAG_HAS_EH_OR_UH: u32 = 1 << 1;
 const AOT_FLAG_VOLATILE_META: u32 = 1 << 2;
 const AOT_FLAG_CONTINUATION: u32 = 1 << 3;
-const C86_GLOBAL_FLAG_REQUIRES_RCPC2: u32 = 1 << 1;
 
 
 /// Returns true if `f` is a pure 1-instruction `ff 25 <disp32>` indirect jump stub
@@ -274,6 +278,7 @@ fn run() -> Result<(), String> {
     let mut keep_continuations = false;
     let mut cold_thunks = true;
     let mut enable_rcpc2 = false;
+    let mut target_profile = TargetProfile::Generic;
     let mut v2_rai_bare_ret = false;
     let mut v2_c86meta = false;
     let mut v2_deopt = false;
@@ -323,6 +328,8 @@ fn run() -> Result<(), String> {
             cold_thunks = false;
         } else if a == "--rcpc2" {
             enable_rcpc2 = true;
+        } else if let Some(p) = a.strip_prefix("--target-profile=") {
+            target_profile = TargetProfile::parse(p)?;
         } else if a == "--v2-rai-bare-ret" {
             v2_rai_bare_ret = true;
         } else if a == "--v2-c86meta" {
@@ -418,8 +425,14 @@ fn run() -> Result<(), String> {
     };
 
     let target_triple = "arm64ec-pc-windows-msvc";
-    let effective_rcpc2 = enable_rcpc2 || (tso_max_layer >= 5 && aot_llvm_v2::host_supports_rcpc2());
-    let target_features = if effective_rcpc2 { "+rcpc-immo" } else { "" };
+    let resolved_isa = target_profile.resolve(
+        enable_rcpc2,
+        aot_llvm_v2::host_supports_rcpc2(),
+        tso_max_layer,
+    );
+    let effective_rcpc2 = resolved_isa.enable_rcpc2;
+    let target_features = resolved_isa.llvm_features;
+    let required_isa_flags = resolved_isa.required_meta_flags;
 
     let out_dll_path = PathBuf::from(out_dll);
     if let Some(parent) = out_dll_path.parent() {
@@ -446,7 +459,7 @@ fn run() -> Result<(), String> {
     let effective_relaxed_tso = pe.has_volatile_metadata || tso_relaxed;
     let tso_mode_name = if tso_relaxed { "relaxed" } else { "strict" };
     eprintln!(
-        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, tso={}, writable_code={}, backend={}, sharded={}, shard_size={}, shard_bytes={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
+        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, tso={}, writable_code={}, backend={}, profile={}, isa_flags=0x{:x} [{}], sharded={}, shard_size={}, shard_bytes={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
         input_pe,
         pe.raw.len(),
         funcs.len(),
@@ -457,6 +470,9 @@ fn run() -> Result<(), String> {
         tso_mode_name,
         pe.has_writable_code_section,
         backend_name,
+        target_profile.as_str(),
+        required_isa_flags,
+        format_required_isa_flags(required_isa_flags),
         sharded,
         shard_size,
         shard_bytes,
@@ -626,6 +642,7 @@ fn run() -> Result<(), String> {
             flush_state_on_deopt: false,
             eh_spec: None,
             external_v2_fast_abi: sharded,
+            allow_cross_page_v2_inlining: false,
         })
     } else {
         None
@@ -1101,6 +1118,8 @@ fn run() -> Result<(), String> {
         fn_shape_ids: &fn_shape_ids,
         use_aot_jit,
         effective_relaxed_tso,
+        tso_relaxed,
+        required_isa_flags,
         enable_rcpc2: effective_rcpc2,
         arm64ec_clang: &arm64ec_clang,
         out_dll_path: &out_dll_path,
@@ -1256,7 +1275,8 @@ fn run() -> Result<(), String> {
             &pe,
             &entries,
             true,
-            effective_rcpc2,
+            required_isa_flags,
+            tso_relaxed,
             v2_c86meta,
             v2_deopt,
             v2_deopt || use_v2_ir,
@@ -1404,7 +1424,8 @@ fn emit_meta_sections(
     pe: &PeImage,
     entries: &[MetaEntry],
     emit_decls: bool,
-    enable_rcpc2: bool,
+    required_isa_flags: u32,
+    tso_relaxed: bool,
     v2_c86meta: bool,
     v2_deopt: bool,
     emit_ext_call_stub: bool,
@@ -1443,9 +1464,13 @@ fn emit_meta_sections(
         entries.len()
     )
     .unwrap();
-    let global_flags: u32 = (if pe.has_volatile_metadata { 1 } else { 0 })
-        | (if enable_rcpc2 {
-            C86_GLOBAL_FLAG_REQUIRES_RCPC2
+    let global_flags: u32 = (if pe.has_volatile_metadata {
+        C86_GLOBAL_FLAG_VOLATILE_META
+    } else {
+        0
+    }) | required_isa_flags
+        | (if tso_relaxed {
+            C86_GLOBAL_FLAG_TSO_RELAXED
         } else {
             0
         });
@@ -1643,6 +1668,8 @@ struct ShardCompileContext<'a> {
     fn_shape_ids: &'a BTreeMap<u64, (u8, u16)>,
     use_aot_jit: bool,
     effective_relaxed_tso: bool,
+    tso_relaxed: bool,
+    required_isa_flags: u32,
     enable_rcpc2: bool,
     arm64ec_clang: &'a Path,
     out_dll_path: &'a Path,
@@ -2163,7 +2190,8 @@ fn compile_shard(
             ctx.pe,
             &entries,
             false,
-            ctx.enable_rcpc2,
+            ctx.required_isa_flags,
+            ctx.tso_relaxed,
             ctx.v2_c86meta,
             ctx.v2_deopt,
             emit_ext_call_stub,

@@ -678,6 +678,8 @@ mod tests {
             0x2000,
             V2FastCallee {
                 sym: "ro_state_callee".to_string(),
+                guest_page_start: 0x2,
+                guest_page_end: 0x2,
                 needs_state: true,
                 clobbers_state: false,
                 entry_gprs: vec![Gpr::Rsp],

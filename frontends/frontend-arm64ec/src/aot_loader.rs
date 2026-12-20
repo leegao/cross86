@@ -29,6 +29,15 @@ const C86_META_VERSION_V2: u32 = 2;
 const SHAPE_TRAMPOLINE_COUNT: usize = 32;
 const AOT_FLAG_NATIVE_BODY: u32 = 1 << 0;
 const C86_GLOBAL_FLAG_REQUIRES_RCPC2: u32 = 1 << 1;
+const C86_GLOBAL_FLAG_REQUIRES_LSE: u32 = 1 << 2;
+const C86_GLOBAL_FLAG_REQUIRES_LSE2: u32 = 1 << 3;
+const C86_GLOBAL_FLAG_REQUIRES_RCPC3: u32 = 1 << 4;
+const C86_GLOBAL_FLAG_REQUIRES_RCPC: u32 = 1 << 5;
+const C86_GLOBAL_ISA_REQUIRED_MASK: u32 = C86_GLOBAL_FLAG_REQUIRES_RCPC
+    | C86_GLOBAL_FLAG_REQUIRES_RCPC2
+    | C86_GLOBAL_FLAG_REQUIRES_RCPC3
+    | C86_GLOBAL_FLAG_REQUIRES_LSE
+    | C86_GLOBAL_FLAG_REQUIRES_LSE2;
 const STATUS_AOT_STRICT_FAILURE: i32 = 0xC000_0001u32 as i32; // STATUS_UNSUCCESSFUL
 
 static AOT_STRICT_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
@@ -100,28 +109,104 @@ fn utf16_lossy_preview(slice: &[u16]) -> String {
     out
 }
 
-/// Check host ARMv8.4-RCPC2 (`ldapur`/`stlur`) support.
-/// Uses `windows_aarch64::host_features()` first (native Windows ARM64 + registry/EL1 query),
-/// falling back to `mrs id_aa64isar1_el1` on Linux/Wine/QEMU where the kernel emulates EL0 MRS
-/// (note: ARM64EC sets `target_arch = "arm64ec"`, not `"aarch64"`).
-#[inline]
-fn host_supports_rcpc2() -> bool {
-    if windows_aarch64::host_features().contains(backend_aarch64::HostFeatures::RCPC2) {
-        return true;
+/// Detect supported ARM64 ISA extensions on the current host, returning a bitmask
+/// matching `C86_GLOBAL_FLAG_REQUIRES_*` in `.c86meta`.
+///
+/// Queries `windows_aarch64::host_features()` first (native Windows ARM64 + registry/EL1),
+/// then ORs in Linux/Wine/QEMU EL0-emulated `ID_AA64ISAR0_EL1` / `ID_AA64ISAR1_EL1` /
+/// `ID_AA64MMFR2_EL1` fields when running under Wine/Hangover so LSE/LSE2/RCPC/RCPC2/RCPC3
+/// are detected accurately before any `.aot.dll` code is executed.
+fn detect_host_isa_flags() -> u32 {
+    let hf = windows_aarch64::host_features();
+    let mut flags = 0u32;
+    if hf.contains(backend_aarch64::HostFeatures::LSE) {
+        flags |= C86_GLOBAL_FLAG_REQUIRES_LSE;
+    }
+    if hf.contains(backend_aarch64::HostFeatures::LSE2) {
+        flags |= C86_GLOBAL_FLAG_REQUIRES_LSE2;
+    }
+    if hf.contains(backend_aarch64::HostFeatures::RCPC) {
+        flags |= C86_GLOBAL_FLAG_REQUIRES_RCPC;
+    }
+    if hf.contains(backend_aarch64::HostFeatures::RCPC2) {
+        flags |= C86_GLOBAL_FLAG_REQUIRES_RCPC2 | C86_GLOBAL_FLAG_REQUIRES_RCPC;
+    }
+    if hf.contains(backend_aarch64::HostFeatures::RCPC3) {
+        flags |= C86_GLOBAL_FLAG_REQUIRES_RCPC3
+            | C86_GLOBAL_FLAG_REQUIRES_RCPC2
+            | C86_GLOBAL_FLAG_REQUIRES_RCPC;
     }
     #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
     if crate::ntdll::uses_wine_synchronous_notifications() {
+        let isar0: u64;
         let isar1: u64;
+        let mmfr2: u64;
         unsafe {
             core::arch::asm!(
-                "mrs {}, id_aa64isar1_el1",
+                "mrs {0}, id_aa64isar0_el1",
+                "mrs {1}, id_aa64isar1_el1",
+                "mrs {2}, id_aa64mmfr2_el1",
+                out(reg) isar0,
                 out(reg) isar1,
+                out(reg) mmfr2,
                 options(nomem, nostack, preserves_flags)
             );
         }
-        return ((isar1 >> 20) & 0xf) >= 2;
+        // ID_AA64ISAR0_EL1.Atomic [23:20]: >= 2 indicates FEAT_LSE
+        if ((isar0 >> 20) & 0xf) >= 2 {
+            flags |= C86_GLOBAL_FLAG_REQUIRES_LSE;
+        }
+        // ID_AA64ISAR1_EL1.LRCPC [23:20]: 1=RCPC, 2=RCPC2, 3=RCPC3
+        let lrcpc = (isar1 >> 20) & 0xf;
+        if lrcpc >= 1 {
+            flags |= C86_GLOBAL_FLAG_REQUIRES_RCPC;
+        }
+        if lrcpc >= 2 {
+            flags |= C86_GLOBAL_FLAG_REQUIRES_RCPC2;
+        }
+        if lrcpc >= 3 {
+            flags |= C86_GLOBAL_FLAG_REQUIRES_RCPC3;
+        }
+        // ID_AA64MMFR2_EL1.AT [35:32]: >= 1 indicates FEAT_LSE2
+        if ((mmfr2 >> 32) & 0xf) >= 1 {
+            flags |= C86_GLOBAL_FLAG_REQUIRES_LSE2;
+        }
     }
-    false
+    flags
+}
+
+/// Verify that every ARM64 ISA extension required by `.c86meta` `header_flags` is present
+/// in `host_flags`. Returns `Err(diagnostic)` listing the exact missing extensions so the
+/// loader can reject the `.aot.dll` cleanly before executing any instruction (preventing `SIGILL`).
+fn check_required_isa_features(header_flags: u32, host_flags: u32) -> Result<(), String> {
+    let required = header_flags & C86_GLOBAL_ISA_REQUIRED_MASK;
+    let missing = required & !host_flags;
+    if missing == 0 {
+        return Ok(());
+    }
+    let mut msg = String::new();
+    let _ = write!(&mut msg, "AOT DLL requires unsupported ARM64 ISA feature(s): ");
+    let mut first = true;
+    for &(bit, name) in &[
+        (C86_GLOBAL_FLAG_REQUIRES_LSE, "LSE"),
+        (C86_GLOBAL_FLAG_REQUIRES_LSE2, "LSE2"),
+        (C86_GLOBAL_FLAG_REQUIRES_RCPC, "RCPC"),
+        (C86_GLOBAL_FLAG_REQUIRES_RCPC2, "RCPC2"),
+        (C86_GLOBAL_FLAG_REQUIRES_RCPC3, "RCPC3"),
+    ] {
+        if (missing & bit) != 0 {
+            if !first {
+                let _ = write!(&mut msg, ", ");
+            }
+            let _ = write!(&mut msg, "{name}");
+            first = false;
+        }
+    }
+    let _ = write!(
+        &mut msg,
+        " (required={required:#x}, host={host_flags:#x})"
+    );
+    Err(msg)
 }
 
 const FAST_CACHE_SIZE: usize = 256;
@@ -865,12 +950,12 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         ntdll::debug_print(&msg);
         return None;
     }
-    if (hdr.flags & C86_GLOBAL_FLAG_REQUIRES_RCPC2) != 0 && !host_supports_rcpc2() {
-        let msg = "AOT DLL requires ARMv8.4 RCPC2 (LRCPC >= 2), unsupported on host";
+    let host_isa_flags = detect_host_isa_flags();
+    if let Err(msg) = check_required_isa_features(hdr.flags, host_isa_flags) {
         if is_aot_strict() {
-            strict_abort(msg);
+            strict_abort(&msg);
         }
-        ntdll::debug_print(msg);
+        ntdll::debug_print(&msg);
         return None;
     }
 

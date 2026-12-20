@@ -736,6 +736,7 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
             flush_state_on_deopt: false,
             eh_spec: None,
             external_v2_fast_abi: false,
+            allow_cross_page_v2_inlining: false,
         };
         let mut v2_fns: Vec<(u32, u64, String, aot_x86_ir::X86Function)> = Vec::new();
         for &f in &funcs {

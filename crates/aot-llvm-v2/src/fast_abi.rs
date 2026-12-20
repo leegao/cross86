@@ -16,6 +16,10 @@ use aot_x86_ir::{AluKind, BlockId, FpWidth, Gpr, MemProvenance, MemType, Termina
 #[derive(Debug, Clone)]
 pub struct V2FastCallee {
     pub sym: String,
+    /// Inclusive 4 KiB guest code page range `[guest_page_start, guest_page_end]`
+    /// spanned by this callee's lifted x86-64 instructions (Unknown #133A SMC guard).
+    pub guest_page_start: u64,
+    pub guest_page_end: u64,
     pub needs_state: bool,
     /// True iff the callee may write to `%state` on a returning path (e.g. calls `@__c86_ext_call`).
     /// False when `%state` is only read for `image_slide` (`rip_rel`) or `teb` (`seg_gs`).
@@ -26,11 +30,48 @@ pub struct V2FastCallee {
     pub out_xmms: Vec<Xmm>,
 }
 
+/// Compute the inclusive 4 KiB guest page range `(min_page, max_page)` covered by `func`.
+pub fn function_guest_page_span(func: &X86Function) -> (u64, u64) {
+    let mut min_pg = func.entry_rip >> 12;
+    let mut max_pg = min_pg;
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if inst.guest_rip != 0 {
+                let pg = inst.guest_rip >> 12;
+                if pg < min_pg {
+                    min_pg = pg;
+                }
+                if pg > max_pg {
+                    max_pg = pg;
+                }
+            }
+        }
+    }
+    (min_pg, max_pg)
+}
+
+/// Returns `true` iff every 4 KiB guest code page touched by the callee is already
+/// covered by the caller's own guest page range (Unknown #133A).
+///
+/// When `false`, inlining the callee into the caller would bake a cross-page guest
+/// body into the caller's native code, creating stale-inlined-body risk under SMC
+/// patching on the callee's page; callers therefore emit `noinline` on that call site.
+#[inline]
+pub fn is_same_guest_page_span(caller_span: (u64, u64), callee_span: (u64, u64)) -> bool {
+    callee_span.0 >= caller_span.0 && callee_span.1 <= caller_span.1
+}
+
 impl V2FastCallee {
     /// Unknown #122 (mirrors Unknown #47): ARM64EC `AArch64Arm64ECCallLowering`
     /// corrupts COFF EC symbols on `dso_local fastcc @"#..."` and fails exit-thunk
     /// lowering when returning >8 GPRs or >8 XMMs. Cross-shard `_v2` bodies therefore
     /// use unprefixed `dso_local` IR names when eligible.
+    /// Inclusive 4 KiB guest page span `(start_page, end_page)` of this callee.
+    #[inline]
+    pub fn guest_page_span(&self) -> (u64, u64) {
+        (self.guest_page_start, self.guest_page_end)
+    }
+
     pub fn is_cross_shard_eligible(&self) -> bool {
         self.out_gprs.len() <= 8 && self.out_xmms.len() <= 8
     }
@@ -91,6 +132,8 @@ pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCal
 /// Per-function compact metadata summary for streaming cross-shard fixpoint (Unknown #119).
 pub struct FnSummary {
     pub sym: String,
+    guest_page_start: u64,
+    guest_page_end: u64,
     local_needs_state: bool,
     local_clobbers_state: bool,
     local_mod_gprs: BTreeSet<Gpr>,
@@ -924,8 +967,11 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
         }
     }
 
+    let (guest_page_start, guest_page_end) = function_guest_page_span(func);
     Some(FnSummary {
         sym,
+        guest_page_start,
+        guest_page_end,
         local_needs_state,
         local_clobbers_state,
         local_mod_gprs,
@@ -1102,6 +1148,8 @@ pub fn build_v2_fast_callees_from_summaries(
                     va,
                     V2FastCallee {
                         sym: s.sym.clone(),
+                        guest_page_start: s.guest_page_start,
+                        guest_page_end: s.guest_page_end,
                         needs_state: needs_state[&va],
                         clobbers_state: clobbers_state[&va],
                         entry_gprs: need_gprs[&va].iter().copied().collect(),
@@ -1153,5 +1201,14 @@ mod tests {
         assert!(sig.out_gprs.contains(&Gpr::Rax));
         assert!(sig.entry_gprs.contains(&Gpr::Rcx));
         assert!(sig.entry_gprs.contains(&Gpr::Rdx));
+    }
+
+    #[test]
+    fn test_unknown133a_same_guest_page_span_semantics() {
+        assert!(is_same_guest_page_span((0x140001, 0x140001), (0x140001, 0x140001)));
+        assert!(is_same_guest_page_span((0x140001, 0x140003), (0x140002, 0x140002)));
+        assert!(!is_same_guest_page_span((0x140001, 0x140001), (0x140002, 0x140002)));
+        // Callee starts on caller's page but spills into next page -> cross-page!
+        assert!(!is_same_guest_page_span((0x140001, 0x140001), (0x140001, 0x140002)));
     }
 }
