@@ -443,6 +443,29 @@ fn main() {
         ..Default::default()
     });
     parsed_cases.push(ParsedCase {
+        name: "targeted_sse2_pmovmskb_bswap".into(),
+        init_reg: [
+            ("rdi".into(), 0x10000000),
+            ("rbx".into(), 0x01234567_89abcdef),
+        ].into(),
+        init_mem: vec![(
+            0x10000000,
+            vec![
+                0x7e, 0x81, 0xfe, 0x01, 0xff, 0x00, 0x7f, 0x80,
+                0x01, 0x00, 0x80, 0x80, 0x7f, 0x80, 0x00, 0xff,
+            ],
+        )],
+        expect_reg: [
+            ("rax".into(), 0xac96),
+            ("rcx".into(), 0x0e),
+            ("rdx".into(), 0x03),
+            ("rbx".into(), 0xefcdab89_67452301),
+            ("r8".into(), 0x00000000_ffff8001),
+        ].into(),
+        asm_body: "movdqu xmm0, [rdi]\npmovmskb eax, xmm0\nmovmskps ecx, xmm0\nmovmskpd edx, xmm0\nbswap rbx\nmov r9, rax\nmov rax, 0x8001\ncwde\nmov r8, rax\nmov rax, r9\nhlt".into(),
+        ..Default::default()
+    });
+    parsed_cases.push(ParsedCase {
         name: "targeted_sse2_ucomisd_unordered_nan".into(),
         init_reg: [("rdi".into(), 0x10000000)].into(),
         init_mem: vec![

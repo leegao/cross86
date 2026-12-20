@@ -529,6 +529,16 @@ pub enum X86Op {
     CvtPs2Pd {
         src: ValueId,
     },
+    /// Extract sign-bit mask from XMM lanes (`Pmovmskb`=8, `Movmskps`=32, `Movmskpd`=64).
+    VecMoveMask {
+        elem_bits: u8,
+        src: ValueId,
+    },
+    /// Byte-swap 32-bit or 64-bit GPR (`Bswap`).
+    Bswap {
+        width: Width,
+        src: ValueId,
+    },
     /// SSE2 `CVTTSD2SI`: convert low f64 lane (truncating toward zero) to signed i32/i64.
     CvtTsd2Si {
         width: Width,
@@ -717,6 +727,8 @@ impl X86Inst {
                 out.push(*rhs);
             }
             X86Op::CvtPs2Pd { src }
+            | X86Op::VecMoveMask { src, .. }
+            | X86Op::Bswap { src, .. }
             | X86Op::CvtTsd2Si { src, .. }
             | X86Op::MovGprToXmm { src, .. }
             | X86Op::MovXmmToGpr { src, .. }
@@ -892,6 +904,8 @@ impl X86Inst {
                 f(rhs);
             }
             X86Op::CvtPs2Pd { src }
+            | X86Op::VecMoveMask { src, .. }
+            | X86Op::Bswap { src, .. }
             | X86Op::CvtTsd2Si { src, .. }
             | X86Op::MovGprToXmm { src, .. }
             | X86Op::MovXmmToGpr { src, .. }

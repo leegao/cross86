@@ -1330,6 +1330,23 @@ pub fn lift_function_with_rodata(
                     let (rax, _) = builder.emit(Some(Width::W64), false, X86Op::Sext(Width::W64, eax), rip);
                     builder.write_reg(Register::RAX, rax.unwrap_or(eax), rip)?;
                 }
+                Mnemonic::Cwde => {
+                    let (ax, _) = builder.read_reg(Register::AX, rip)?;
+                    let (eax, _) = builder.emit(Some(Width::W32), false, X86Op::Sext(Width::W32, ax), rip);
+                    builder.write_reg(Register::EAX, eax.unwrap_or(ax), rip)?;
+                }
+                Mnemonic::Bswap => {
+                    let w = builder.operand_width(inst, 0)?;
+                    if !matches!(w, Width::W32 | Width::W64) {
+                        return Err(LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("bswap unsupported width {:?}", w),
+                        });
+                    }
+                    let src = builder.read_operand(inst, 0, w)?;
+                    let (res, _) = builder.emit(Some(w), false, X86Op::Bswap { width: w, src }, rip);
+                    builder.write_operand(inst, 0, w, res.unwrap_or(src))?;
+                }
                 Mnemonic::Cdq => {
                     let (eax, _) = builder.read_reg(Register::EAX, rip)?;
                     let c31 = builder.emit_const(Width::W8, 31, rip);
@@ -2862,6 +2879,29 @@ pub fn lift_function_with_rodata(
                         rip,
                     );
                     builder.write_xmm(dst_x, res.expect("movddup"));
+                }
+                Mnemonic::Pmovmskb | Mnemonic::Movmskps | Mnemonic::Movmskpd => {
+                    let elem_bits = match inst.mnemonic() {
+                        Mnemonic::Pmovmskb => 8u8,
+                        Mnemonic::Movmskps => 32u8,
+                        Mnemonic::Movmskpd => 64u8,
+                        _ => unreachable!(),
+                    };
+                    let w = builder.operand_width(&inst, 0)?;
+                    let src_x = decode_xmm(inst.op_register(1)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM src for {:?}, got {:?}", inst.mnemonic(), inst.op_register(1)),
+                        }
+                    })?;
+                    let src = builder.read_xmm(src_x);
+                    let (res, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::VecMoveMask { elem_bits, src },
+                        rip,
+                    );
+                    builder.write_operand(&inst, 0, w, res.expect("movmsk"))?;
                 }
                 Mnemonic::Cvtps2pd => {
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {

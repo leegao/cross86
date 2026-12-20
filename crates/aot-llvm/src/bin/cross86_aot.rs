@@ -23,6 +23,34 @@ const AOT_FLAG_VOLATILE_META: u32 = 1 << 2;
 const AOT_FLAG_CONTINUATION: u32 = 1 << 3;
 const C86_GLOBAL_FLAG_REQUIRES_RCPC2: u32 = 1 << 1;
 
+
+/// Returns true if `f` is a pure 1-instruction `ff 25 <disp32>` indirect jump stub
+/// (such as a PE IAT thunk for `strlen`, `memcpy`, `memset`, etc.), optionally followed
+/// only by `0x90` (NOP) or `0xcc` (INT3) alignment padding.
+/// Emitting AOT entries for these stubs causes a wasted `jit_to_aot_thunk` round-trip
+/// on every import call just to load the target pointer into `state.rip` and immediately
+/// exit back to the JIT. Skipping them lets the JIT dispatch directly to the target.
+fn is_pure_iat_jmp_stub(pe: &PeImage, root_rva: u32, spans: &[(u32, u32)]) -> bool {
+    if spans.len() != 1 {
+        return false;
+    }
+    let (sp_start, sp_end) = spans[0];
+    if sp_start != root_rva {
+        return false;
+    }
+    let len = sp_end.saturating_sub(sp_start) as usize;
+    if !(6..=16).contains(&len) {
+        return false;
+    }
+    let Some(bytes) = pe.read_bytes_rva(sp_start, len) else {
+        return false;
+    };
+    if bytes[0] != 0xff || bytes[1] != 0x25 {
+        return false;
+    }
+    bytes[6..].iter().all(|&b| b == 0x90 || b == 0xcc)
+}
+
 fn is_safe_aot_body(sb: &aarch64_ir::SuperBlock) -> bool {
     use aarch64_ir::{BranchTarget, ExitReason, ExitTarget, TerminatorKind};
     let is_safe_exit = |reason: ExitReason, target: ExitTarget| -> bool {
@@ -459,6 +487,22 @@ fn run() -> Result<(), String> {
                     rt_thunk_rvas.len()
                 );
             }
+        }
+    }
+    // Unknown #125: Skip pure 6-byte `ff 25 <disp32>` IAT jump stubs from AOT so import
+    // calls (`strlen`, `memcpy`, `memset`, etc.) do not pay a wasted `jit_to_aot_thunk`
+    // round-trip on every invocation.
+    {
+        let mut iat_stubs_skipped = 0usize;
+        for f in &funcs {
+            if is_pure_iat_jmp_stub(&pe, f.root_rva, &f.spans) && bisect.exclude_rvas.insert(f.root_rva) {
+                iat_stubs_skipped += 1;
+            }
+        }
+        if iat_stubs_skipped > 0 {
+            eprintln!(
+                "Auto-excluded {iat_stubs_skipped} pure 6-byte IAT jump stub(s) (ff 25) from AOT"
+            );
         }
     }
     let imm_ranges = pe.immutable_va_ranges();

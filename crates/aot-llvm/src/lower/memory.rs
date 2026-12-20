@@ -61,13 +61,16 @@ pub(crate) fn try_lower_memory(
                             let mem_bits = (mem_bytes * 8).clamp(8, 64);
                             let val_t = ctx.next_tmp();
                             let ty = format!("i{mem_bits}");
-                            let align = mem_bytes.max(1);
                             if is_relaxed {
-                                writeln!(ctx.ir, "  {val_t} = load {ty}, ptr {ptr_t}, align {align}").unwrap();
+                                writeln!(ctx.ir, "  {val_t} = load {ty}, ptr {ptr_t}, align 1").unwrap();
                             } else if is_imm_rdata {
-                                writeln!(ctx.ir, "  {val_t} = load atomic {ty}, ptr {ptr_t} acquire, align {align}, !cross86.immutable_rdata !1").unwrap();
+                                writeln!(ctx.ir, "  {val_t} = load {ty}, ptr {ptr_t}, align 1, !cross86.immutable_rdata !1").unwrap();
+                            } else if mem_bits == 8 {
+                                writeln!(ctx.ir, "  {val_t} = load atomic i8, ptr {ptr_t} acquire, align 1").unwrap();
                             } else {
-                                writeln!(ctx.ir, "  {val_t} = load atomic {ty}, ptr {ptr_t} acquire, align {align}").unwrap();
+                                // Unknown #124/#125: multi-byte ldar traps on unaligned x86 accesses.
+                                writeln!(ctx.ir, "  {val_t} = load {ty}, ptr {ptr_t}, align 1").unwrap();
+                                writeln!(ctx.ir, "  fence acquire").unwrap();
                             }
                             let r64 = ctx.zext_from(&val_t, mem_bits);
                             ctx.store_res(iid, 0, &r64);
@@ -88,10 +91,9 @@ pub(crate) fn try_lower_memory(
                             let ptr_t = ctx.next_tmp();
                             let val_t = ctx.next_tmp();
                             writeln!(ctx.ir, "  {ptr_t} = inttoptr i64 {a} to ptr").unwrap();
-                            if is_relaxed {
-                                writeln!(ctx.ir, "  {val_t} = load i{mem_bits}, ptr {ptr_t}, align {mem_bytes}").unwrap();
-                            } else {
-                                writeln!(ctx.ir, "  {val_t} = load atomic i{mem_bits}, ptr {ptr_t} acquire, align {mem_bytes}").unwrap();
+                            writeln!(ctx.ir, "  {val_t} = load i{mem_bits}, ptr {ptr_t}, align 1").unwrap();
+                            if !is_relaxed {
+                                writeln!(ctx.ir, "  fence acquire").unwrap();
                             }
                             let r64 = ctx.zext_from(&val_t, mem_bits);
                             ctx.store_res(iid, i as u16, &r64);
@@ -127,11 +129,14 @@ pub(crate) fn try_lower_memory(
                             let val = ctx.load_val(ops[0]);
                             let w = (mem_bytes * 8).clamp(8, 64);
                             let vt = ctx.trunc_to(&val, w);
-                            let align = mem_bytes.max(1);
                             if is_relaxed {
-                                writeln!(ctx.ir, "  store i{w} {vt}, ptr {ptr_t}, align {align}").unwrap();
+                                writeln!(ctx.ir, "  store i{w} {vt}, ptr {ptr_t}, align 1").unwrap();
+                            } else if w == 8 {
+                                writeln!(ctx.ir, "  store atomic i8 {vt}, ptr {ptr_t} release, align 1").unwrap();
                             } else {
-                                writeln!(ctx.ir, "  store atomic i{w} {vt}, ptr {ptr_t} release, align {align}").unwrap();
+                                // Unknown #124/#125: multi-byte stlr traps on unaligned x86 accesses.
+                                writeln!(ctx.ir, "  fence release").unwrap();
+                                writeln!(ctx.ir, "  store i{w} {vt}, ptr {ptr_t}, align 1").unwrap();
                             }
                         }
                     }
@@ -150,11 +155,10 @@ pub(crate) fn try_lower_memory(
                             let ptr_t = ctx.next_tmp();
                             let vt = ctx.trunc_to(&v, w);
                             writeln!(ctx.ir, "  {ptr_t} = inttoptr i64 {a} to ptr").unwrap();
-                            if is_relaxed {
-                                writeln!(ctx.ir, "  store i{w} {vt}, ptr {ptr_t}, align {mem_bytes}").unwrap();
-                            } else {
-                                writeln!(ctx.ir, "  store atomic i{w} {vt}, ptr {ptr_t} release, align {mem_bytes}").unwrap();
+                            if !is_relaxed {
+                                writeln!(ctx.ir, "  fence release").unwrap();
                             }
+                            writeln!(ctx.ir, "  store i{w} {vt}, ptr {ptr_t}, align 1").unwrap();
                         }
                     }
 

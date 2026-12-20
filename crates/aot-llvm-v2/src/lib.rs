@@ -2363,6 +2363,39 @@ fn emit_ir_impl(
                 X86Op::X87CmpF64 { .. } => {
                     // Lazy flag producer (FlagOrigin::X87Cmp): zero instructions until consumed.
                 }
+                X86Op::VecMoveMask { elem_bits, src } => {
+                    if let Some(dst) = inst.dst {
+                        let d = val_name(dst);
+                        let dst_ty = llvm_int_ty(inst.dst_width.unwrap_or(Width::W32));
+                        let (vty, cmp_ty, mask_ty) = match elem_bits {
+                            8 => ("<16 x i8>", "<16 x i1>", "i16"),
+                            32 => ("<4 x i32>", "<4 x i1>", "i4"),
+                            64 => ("<2 x i64>", "<2 x i1>", "i2"),
+                            _ => return Err(EmitError::UnsupportedOp(format!("VecMoveMask elem_bits={elem_bits}"))),
+                        };
+                        let vec_val = if *elem_bits == 64 {
+                            val_name(*src)
+                        } else {
+                            let bc = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {bc} = bitcast <2 x i64> {} to {vty}", val_name(*src));
+                            bc
+                        };
+                        let cmp = em.next_tmp();
+                        let m = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {cmp} = icmp slt {vty} {vec_val}, zeroinitializer");
+                        let _ = writeln!(em.ir, "  {m} = bitcast {cmp_ty} {cmp} to {mask_ty}");
+                        let _ = writeln!(em.ir, "  {d} = zext {mask_ty} {m} to {dst_ty}");
+                    }
+                }
+                X86Op::Bswap { width, src } => {
+                    if let Some(dst) = inst.dst {
+                        let d = val_name(dst);
+                        let ty = llvm_int_ty(*width);
+                        let intr = format!("llvm.bswap.{ty}");
+                        em.needed_intrinsics.insert(format!("declare {ty} @{intr}({ty})"));
+                        let _ = writeln!(em.ir, "  {d} = call {ty} @{intr}({ty} {})", val_name(*src));
+                    }
+                }
                 X86Op::CvtPs2Pd { src } => {
                     if let Some(dst) = inst.dst {
                         let v4 = em.next_tmp();
@@ -3306,6 +3339,30 @@ mod tests {
     }
 
     /// Stage C end-to-end: IMUL, CDQ, IDIV (cold #DE deopt), POPCNT, TZCNT, LOCK CMPXCHG, MFENCE.
+    #[test]
+    fn pmovmskb_bswap_cwde_compile_clean_arm64ec_with_zero_forbidden_regs() {
+        let code: &[u8] = &[
+            0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+            0x66, 0x0f, 0xd7, 0xc0, // pmovmskb eax, xmm0
+            0x0f, 0x50, 0xd0,       // movmskps edx, xmm0
+            0x66, 0x0f, 0x50, 0xc8, // movmskpd ecx, xmm0
+            0x01, 0xd0,             // add eax, edx
+            0x01, 0xc8,             // add eax, ecx
+            0x98,                   // cwde
+            0x0f, 0xc8,             // bswap eax
+            0x48, 0x0f, 0xc8,       // bswap rax
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("pmovmskb_bswap", 0x140007000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let (ir, obj) = compile_function_arm64ec(&func, &EmitOptions::default()).expect("compile -O2");
+        assert!(ir.contains("bitcast <16 x i1>"), "expected pmovmskb i16 bitcast:\n{ir}");
+        assert!(ir.contains("@llvm.bswap.i64"), "expected bswap intrinsic:\n{ir}");
+        let disasm = disassemble_coff(&obj, "pmovmskb_bswap");
+        assert_zero_forbidden_ec_regs(&disasm);
+        assert!(disasm.contains("rev"), "expected ARM64 rev for bswap:\n{disasm}");
+    }
+
     #[test]
     fn stage_c_compiles_clean_arm64ec_with_cold_deopt_and_zero_forbidden_regs() {
         let code: &[u8] = &[

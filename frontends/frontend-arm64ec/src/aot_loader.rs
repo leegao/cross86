@@ -358,6 +358,77 @@ static AOT_REGISTRY_LOCK: AtomicBool = AtomicBool::new(false);
 static AOT_LOADED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static AOT_NEG_CACHED_COUNT: AtomicUsize = AtomicUsize::new(0);
 static AOT_NATIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+static AOT_PROFILE_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
+const PROF_SLOTS: usize = 64;
+static PROF_HIT_RIP: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_HIT_CNT: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_EXT_RIP: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_EXT_CNT: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+
+fn is_aot_profile() -> bool {
+    let cached = AOT_PROFILE_CACHE.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let enabled = match windows_aarch64::config::environment_variable_ascii(b"CROSS86_AOT_PROFILE") {
+        Some(val) => {
+            let decoded = String::from_utf16_lossy(&val);
+            let trimmed = decoded.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    };
+    AOT_PROFILE_CACHE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    enabled
+}
+
+fn prof_inc(rips: &[AtomicU64; PROF_SLOTS], cnts: &[AtomicU64; PROF_SLOTS], rip: u64) {
+    if rip == 0 { return; }
+    let start = ((rip >> 4) as usize) & (PROF_SLOTS - 1);
+    for off in 0..PROF_SLOTS {
+        let idx = (start + off) & (PROF_SLOTS - 1);
+        let cur = rips[idx].load(Ordering::Relaxed);
+        if cur == rip {
+            cnts[idx].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if cur == 0 && rips[idx].compare_exchange(0, rip, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            cnts[idx].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+fn dump_aot_profile(tag: &str) {
+    let mut hits: Vec<(u64, u64)> = (0..PROF_SLOTS)
+        .filter_map(|i| {
+            let r = PROF_HIT_RIP[i].load(Ordering::Relaxed);
+            let c = PROF_HIT_CNT[i].load(Ordering::Relaxed);
+            if r != 0 && c > 0 { Some((c, r)) } else { None }
+        })
+        .collect();
+    hits.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut exts: Vec<(u64, u64)> = (0..PROF_SLOTS)
+        .filter_map(|i| {
+            let r = PROF_EXT_RIP[i].load(Ordering::Relaxed);
+            let c = PROF_EXT_CNT[i].load(Ordering::Relaxed);
+            if r != 0 && c > 0 { Some((c, r)) } else { None }
+        })
+        .collect();
+    exts.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut msg = String::new();
+    let _ = write!(&mut msg, "AOT_PROFILE[{tag}] top_hits=");
+    for (c, r) in hits.iter().take(10) {
+        let _ = write!(&mut msg, "{r:#x}:{c} ");
+    }
+    let _ = write!(&mut msg, "| top_ext_calls=");
+    for (c, r) in exts.iter().take(10) {
+        let _ = write!(&mut msg, "{r:#x}:{c} ");
+    }
+    ntdll::debug_print(&msg);
+}
+
 static AOT_EXEC_HITS: AtomicU64 = AtomicU64::new(0);
 static AOT_FAST_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static AOT_SMC_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
@@ -1369,6 +1440,12 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     // Unknown #81: Count entry before invoking AOT so process-terminating functions
     // (e.g. `main()` calling `ExitProcess` via `@__c86_ext_call`) still record their hit.
     let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if is_aot_profile() {
+        prof_inc(&PROF_HIT_RIP, &PROF_HIT_CNT, entry_rip);
+        if hits % 25_000 == 0 {
+            dump_aot_profile("periodic");
+        }
+    }
     let aot_fn = match target {
         DispatchTarget::V1Direct(fn_ptr) => {
             unsafe { jit_to_aot_thunk(fn_ptr, &mut st, thunk_sp_ptr) };
@@ -1430,6 +1507,7 @@ pub fn log_termination_stats() {
         loaded, neg, native, hits, fhits, smc, deopts, ext_calls
     );
     ntdll::debug_print(&msg);
+    if is_aot_profile() { dump_aot_profile("exit"); }
     if is_aot_strict() && hits == 0 {
         strict_abort("aot_exec_hits == 0 at process termination (silent JIT fallback detected)");
     }
@@ -1982,7 +2060,13 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     target_rip: u64,
     st_ptr: *mut MiniGuestState,
 ) -> u64 {
-    AOT_EXT_CALLS.fetch_add(1, Ordering::Relaxed);
+    let ec = AOT_EXT_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if is_aot_profile() {
+        prof_inc(&PROF_EXT_RIP, &PROF_EXT_CNT, target_rip);
+        if ec % 25_000 == 0 {
+            dump_aot_profile("ext_periodic");
+        }
+    }
     if st_ptr.is_null() {
         strict_abort("Phase 3.6 ext_call bridge entered with null MiniGuestState");
     }
