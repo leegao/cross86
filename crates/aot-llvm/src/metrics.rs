@@ -156,12 +156,14 @@ pub fn classify_function_structural(
         return bd;
     }
 
-    let first_ret_idx = insns
+    // Unknown #127: Use the *last* `ret` (not the first) so multi-return functions with an
+    // early guard return at the top do not misclassify the main hot body as `deopt_cold`.
+    let last_ret_idx = insns
         .iter()
-        .position(|(m, _)| matches!(m.as_str(), "ret" | "retaa" | "retab"));
+        .rposition(|(m, _)| matches!(m.as_str(), "ret" | "retaa" | "retab"));
 
     for (idx, (mnem, ops)) in insns.iter().enumerate() {
-        let bucket = if first_ret_idx.is_some_and(|r| idx > r)
+        let bucket = if last_ret_idx.is_some_and(|r| idx > r)
             || is_direct_deopt_or_smc_insn(mnem, ops)
         {
             StructuralBucket::DeoptCold
@@ -534,6 +536,23 @@ mod tests {
         assert!((bd.r_x86_hot(5) - 1.0).abs() < 1e-9);
         assert!((bd.r_x86_tot(5) - 2.6).abs() < 1e-9);
         assert!((bd.s_scaff() - 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_structural_buckets_multi_return_not_misclassified_as_deopt_cold() {
+        let insns: Vec<(String, String)> = vec![
+            ("cbz".into(), "x0, 0x10".into()),
+            ("mov".into(), "x0, #0".into()),
+            ("ret".into(), "".into()), // early return
+            ("add".into(), "x0, x0, #1".into()),
+            ("mul".into(), "x0, x0, x1".into()),
+            ("ret".into(), "".into()), // final return
+            ("brk".into(), "#1".into()), // cold trap tail after last ret
+        ];
+        let bd = classify_function_structural(&insns, false);
+        assert_eq!(bd.body_hot, 6);
+        assert_eq!(bd.deopt_cold, 1);
+        assert_eq!(bd.total(), insns.len());
     }
 
     #[test]

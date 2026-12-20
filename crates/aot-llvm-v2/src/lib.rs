@@ -148,6 +148,50 @@ fn llvm_int_ty(w: Width) -> &'static str {
     }
 }
 
+
+/// Returns `true` if the very next memory/barrier/call instruction in `rest` (same basic block)
+/// unconditionally emits a leading `fence release` or `fence seq_cst` (`dmb ish`) before touching
+/// memory. In that case, a preceding `fence acquire` (`dmb ishld`) with zero intervening memory
+/// operations is strictly subsumed by the immediately following `dmb ish` and can be safely omitted
+/// (Unknown #127).
+fn next_mem_op_emits_leading_full_fence(
+    rest: &[aot_x86_ir::X86Inst],
+    opts: &EmitOptions,
+) -> bool {
+    let has_rcpc = opts.features.contains("+rcpc-immo");
+    for next in rest {
+        match &next.op {
+            X86Op::Store { ty, order, .. } => {
+                let allow_atomic = *ty == MemType::I8 || (*ty != MemType::V128 && has_rcpc);
+                return !allow_atomic
+                    && matches!(order, MemOrder::TsoRelease | MemOrder::SeqCst | MemOrder::TsoAcquire);
+            }
+            X86Op::StoreScalarFp { order, .. } => {
+                return !has_rcpc
+                    && matches!(order, MemOrder::TsoRelease | MemOrder::SeqCst | MemOrder::TsoAcquire);
+            }
+            X86Op::Load { ty, order, .. } => {
+                let allow_atomic = *ty == MemType::I8 || (*ty != MemType::V128 && has_rcpc);
+                return !allow_atomic
+                    && matches!(order, MemOrder::TsoRelease | MemOrder::SeqCst);
+            }
+            X86Op::LoadScalarFp { order, .. } => {
+                return !has_rcpc
+                    && matches!(order, MemOrder::TsoRelease | MemOrder::SeqCst);
+            }
+            X86Op::Fence(_) => return true,
+            X86Op::AtomicCmpxchg { .. }
+            | X86Op::AtomicXadd { .. }
+            | X86Op::CallDirect { .. }
+            | X86Op::CallExternal { .. }
+            | X86Op::RepMovs { .. }
+            | X86Op::RepStos { .. } => return false,
+            _ => continue,
+        }
+    }
+    false
+}
+
 fn llvm_mem_ty(ty: MemType) -> (&'static str, u32) {
     match ty {
         MemType::I8 => ("i8", 1),
@@ -963,7 +1007,7 @@ fn emit_ir_impl(
             );
         }
 
-        for inst in &b.insts {
+        for (inst_idx, inst) in b.insts.iter().enumerate() {
             match &inst.op {
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
@@ -1543,7 +1587,9 @@ fn emit_ir_impl(
                                         "  {} = load {lty}, ptr {ptr}, align 1",
                                         val_name(dst)
                                     );
-                                    let _ = writeln!(em.ir, "  fence acquire");
+                                    if !next_mem_op_emits_leading_full_fence(&b.insts[inst_idx + 1..], opts) {
+                                        let _ = writeln!(em.ir, "  fence acquire");
+                                    }
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
@@ -3311,8 +3357,9 @@ mod tests {
 {ir}");
         assert!(ir.contains("store i64") && ir.contains("align 1"), "expected align 1 i64 store:
 {ir}");
-        assert!(ir.contains("fence acquire"), "expected fence acquire:
-{ir}");
+        // Unknown #127: Load(TsoAcquire) immediately followed by Store(TsoRelease) coalesces
+        // `fence acquire` (dmb ishld) into the immediately following `fence release` (dmb ish).
+        assert!(!ir.contains("fence acquire"), "expected fence acquire to coalesce into following fence release:\n{ir}");
         assert!(ir.contains("fence release"), "expected fence release:
 {ir}");
         assert!(ir.contains("load atomic i8"), "1-byte TsoAcquire should still emit load atomic i8:
@@ -3330,8 +3377,7 @@ mod tests {
 {disasm}");
         assert!(disasm.contains("stlrb"), "1-byte store should emit stlrb:
 {disasm}");
-        assert!(disasm.contains("dmb	ishld") || disasm.contains("dmb ishld"), "expected dmb ishld:
-{disasm}");
+        assert!(!disasm.contains("dmb	ishld") && !disasm.contains("dmb ishld"), "dmb ishld should coalesce into following dmb ish:\n{disasm}");
         assert!(disasm.contains("dmb	ish
 ") || disasm.contains("dmb ish
 "), "expected dmb ish:

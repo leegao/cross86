@@ -125,7 +125,7 @@ pub fn run(func: &mut X86Function) -> usize {
                     // Win64 RSP is always live across calls, but passing a stack-slot address
                     // (e.g. `lea rcx, [rsp+0x20]`) as an argument allows the callee to alias
                     // our local frame or publish it to another thread.
-                    if in_gprs.iter().any(|(g, a)| *g != Gpr::Rsp && stack_ptrs.contains_key(a)) {
+                    if in_gprs.iter().any(|(g, a)| !matches!(g, Gpr::Rsp | Gpr::Rbp) && stack_ptrs.contains_key(a)) {
                         frame_escapes = true;
                     }
                 }
@@ -136,9 +136,15 @@ pub fn run(func: &mut X86Function) -> usize {
                     // External Win32 calls can inspect stack slots if any pointer was passed;
                     // conservative: any Lea of stack slot passed in deopt live_gprs (other than Rsp)
                     // marks the frame escaping.
+                    // Under Win64 ABI, external/indirect calls receive pointer arguments in
+                    // RCX/RDX/R8/R9 (or RAX for varargs/chkstk, or stack memory caught by Store).
+                    // Callee-saved frame pointers (RBP, RBX, etc.) live across the call in
+                    // `deopt.live_gprs` do not escape the stack frame.
                     if let X86Op::CallExternal { deopt, .. } = &inst.op {
                         for &(gpr, v) in &deopt.live_gprs {
-                            if gpr != Gpr::Rsp && stack_ptrs.contains_key(&v) {
+                            if matches!(gpr, Gpr::Rcx | Gpr::Rdx | Gpr::R8 | Gpr::R9 | Gpr::Rax)
+                                && stack_ptrs.contains_key(&v)
+                            {
                                 frame_escapes = true;
                             }
                         }
