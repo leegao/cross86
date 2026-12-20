@@ -439,6 +439,7 @@ jobs:
 
           WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/cross86-arm64ec.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/libarm64ecfex.dll"
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
@@ -448,6 +449,7 @@ jobs:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+          HODLL64: "cross86-arm64ec.dll"
           CROSS86_AOT_STRICT: "1"
           DISPLAY_NAME: ${{ matrix.display_name }}
           EXE_NAME: ${{ matrix.exe_name }}
@@ -476,6 +478,7 @@ jobs:
           wineserver -k || true
           mkdir -p "$SYS32"
           cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/libarm64ecfex.dll"
           cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
           cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
 

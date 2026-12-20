@@ -430,6 +430,7 @@ jobs:
 
           WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/cross86-arm64ec.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/libarm64ecfex.dll"
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
@@ -438,6 +439,7 @@ jobs:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+          HODLL64: "cross86-arm64ec.dll"
           CROSS86_AOT_STRICT: "1"
           EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
           EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
@@ -462,6 +464,7 @@ jobs:
           wineserver -k || true
           mkdir -p "$SYS32"
           cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/libarm64ecfex.dll"
           cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
           cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
 
@@ -487,6 +490,14 @@ jobs:
               wineserver -k 2>/dev/null || true
               elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
               elapsed_s=$(awk "BEGIN {printf \"%.3f\", $elapsed_ms / 1000}")
+              if ! grep -q "cross86: ARM64EC config:" "$log"; then
+                echo "ERROR: cross86-arm64ec.dll did NOT load for $mode iter $iter (DroidDeck-Proton likely ran FEX libarm64ecfex.dll)!" >&2
+                exit 1
+              fi
+              if ! grep -q "AOT loaded \.aot\.dll" "$log"; then
+                echo "ERROR: ${EXE_NAME}.aot.dll did NOT load for $mode iter $iter!" >&2
+                exit 1
+              fi
               echo "$elapsed_s" >> "bench_logs/times_${mode}.txt"
               echo "[$mode] Iteration $iter finished in ${elapsed_s}s"
             done
