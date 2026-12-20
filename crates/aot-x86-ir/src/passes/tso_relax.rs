@@ -50,6 +50,9 @@ pub struct TsoConfig {
     /// `is_provably_non_volatile(inst.guest_rip)` per instruction (sound).
     pub volatile_meta: Option<VolatileMetaTable>,
     pub hardware_tso: bool,
+    /// Explicit relaxed-TSO mode (`--tso-mode=relaxed`): relaxes all normal
+    /// loads/stores to `MemOrder::Relaxed` while preserving `MemOrder::SeqCst` (`LOCK`/`MFENCE`).
+    pub relaxed_tso: bool,
     /// Highest relaxation layer enabled (`0` = strict TSO everywhere, `1..=5`).
     pub max_layer: u8,
 }
@@ -60,6 +63,7 @@ impl Default for TsoConfig {
             has_volatile_metadata: false,
             volatile_meta: None,
             hardware_tso: false,
+            relaxed_tso: false,
             max_layer: 4,
         }
     }
@@ -72,6 +76,7 @@ pub struct TsoRelaxStats {
     pub relaxed_layer3_rdata: usize,
     pub relaxed_layer4_gs: usize,
     pub relaxed_layer5_hw_tso: usize,
+    pub relaxed_tso_override: usize,
     pub remaining_tso: usize,
 }
 
@@ -94,6 +99,12 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
             // Preserve explicit SeqCst (LOCK / MFENCE) barriers unconditionally.
             if *order == MemOrder::SeqCst {
                 stats.remaining_tso += 1;
+                continue;
+            }
+
+            if cfg.relaxed_tso {
+                *order = MemOrder::Relaxed;
+                stats.relaxed_tso_override += 1;
                 continue;
             }
 
@@ -194,6 +205,7 @@ mod tests {
             has_volatile_metadata: true,
             volatile_meta: Some(vm),
             hardware_tso: false,
+            relaxed_tso: false,
             max_layer: 1,
         };
         let stats = run(&mut func, &cfg);
@@ -211,5 +223,60 @@ mod tests {
             orders,
             vec![MemOrder::Relaxed, MemOrder::TsoAcquire, MemOrder::TsoAcquire]
         );
+    }
+
+    #[test]
+    fn test_relaxed_tso_preserves_seq_cst_and_relaxes_normal_mem() {
+        let mk_load = |id: u32, order: MemOrder| X86Inst {
+            dst: Some(ValueId(id)),
+            dst_width: Some(Width::W64),
+            op: X86Op::Load {
+                addr: AddrExpr::abs(0x2000),
+                ty: MemType::I64,
+                prov: MemProvenance::HeapOrGlobal,
+                order,
+            },
+            guest_rip: 0x14000_2000,
+            flag_def: None,
+        };
+        let mut func = X86Function {
+            name: "relaxed_test".to_string(),
+            entry_rip: 0x14000_2000,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                guest_rip: 0x14000_2000,
+                phis: vec![],
+                flag_phis: vec![],
+                insts: vec![
+                    mk_load(1, MemOrder::TsoAcquire),
+                    mk_load(2, MemOrder::SeqCst),
+                ],
+                term: Terminator::Ret {
+                    ret_val: None,
+                    rsp_out: ValueId(0),
+                    out_gprs: vec![],
+                    out_xmms: vec![],
+                },
+            }],
+            next_value_id: 3,
+            next_flag_id: 0,
+        };
+        let cfg = TsoConfig {
+            relaxed_tso: true,
+            ..TsoConfig::default()
+        };
+        let stats = run(&mut func, &cfg);
+        assert_eq!(stats.relaxed_tso_override, 1);
+        assert_eq!(stats.remaining_tso, 1);
+        let ord0 = match func.blocks[0].insts[0].op {
+            X86Op::Load { order, .. } => order,
+            _ => unreachable!(),
+        };
+        let ord1 = match func.blocks[0].insts[1].op {
+            X86Op::Load { order, .. } => order,
+            _ => unreachable!(),
+        };
+        assert_eq!(ord0, MemOrder::Relaxed);
+        assert_eq!(ord1, MemOrder::SeqCst);
     }
 }

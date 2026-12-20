@@ -3965,6 +3965,7 @@ mod tests {
             has_volatile_metadata: true,
             volatile_meta: None,
             hardware_tso: false,
+            relaxed_tso: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -4042,6 +4043,7 @@ mod tests {
             has_volatile_metadata: true,
             volatile_meta: None,
             hardware_tso: false,
+            relaxed_tso: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);

@@ -283,6 +283,7 @@ fn run() -> Result<(), String> {
     let mut v2_max_funcs: Option<usize> = None;
     let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
+    let mut tso_relaxed = false;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
@@ -340,6 +341,14 @@ fn run() -> Result<(), String> {
             use_v2_ir = false;
         } else if let Some(l) = a.strip_prefix("--tso-layer=") {
             tso_max_layer = l.parse::<u8>().unwrap_or(4).clamp(1, 5);
+        } else if a == "--tso-relaxed" {
+            tso_relaxed = true;
+        } else if let Some(m) = a.strip_prefix("--tso-mode=") {
+            match m.to_ascii_lowercase().as_str() {
+                "relaxed" | "none" | "off" => tso_relaxed = true,
+                "strict" | "acqrel" | "tso" => tso_relaxed = false,
+                _ => return Err(format!("invalid --tso-mode='{m}' (expected relaxed|strict|acqrel)")),
+            }
         } else if a == "--backend=v2" {
             use_aot_jit = false;
             use_v2_ir = true;
@@ -434,8 +443,10 @@ fn run() -> Result<(), String> {
     let sharded = funcs.len() > shard_size
         || (shard_bytes > 0 && total_guest_bytes > shard_bytes && funcs.len() > 1);
     let backend_name = if use_aot_jit { "aot-jit" } else if use_v2_ir { "v2" } else { "llvm" };
+    let effective_relaxed_tso = pe.has_volatile_metadata || tso_relaxed;
+    let tso_mode_name = if tso_relaxed { "relaxed" } else { "strict" };
     eprintln!(
-        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, writable_code={}, backend={}, sharded={}, shard_size={}, shard_bytes={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
+        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, tso={}, writable_code={}, backend={}, sharded={}, shard_size={}, shard_bytes={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
         input_pe,
         pe.raw.len(),
         funcs.len(),
@@ -443,6 +454,7 @@ fn run() -> Result<(), String> {
         leaf_funcs,
         pe.export_rvas.len(),
         pe.has_volatile_metadata,
+        tso_mode_name,
         pe.has_writable_code_section,
         backend_name,
         sharded,
@@ -599,6 +611,7 @@ fn run() -> Result<(), String> {
                 None
             },
             hardware_tso: false,
+            relaxed_tso: tso_relaxed,
             max_layer: tso_max_layer,
         })
     } else {
@@ -927,7 +940,7 @@ fn run() -> Result<(), String> {
             if v2_lifted_ir.contains_key(&(pe.image_base + root_rva as u64)) {
                 continue;
             }
-            if let Ok(lf) = aot_cfg::lift_pe_function(&pe, f, pe.has_volatile_metadata) {
+            if let Ok(lf) = aot_cfg::lift_pe_function(&pe, f, effective_relaxed_tso) {
                 let meta = SuperBlockMetadata::from_lifted(&lf, imm_ranges.clone(), pe.image_base);
                 let sb = lf.sb;
                 if is_safe_aot_body(&sb) {
@@ -937,7 +950,7 @@ fn run() -> Result<(), String> {
                         &sym,
                         &sb,
                         TranslateOptions {
-                            has_volatile_metadata: pe.has_volatile_metadata,
+                            has_volatile_metadata: effective_relaxed_tso,
                             linkage,
                             omit_declarations: true,
                             noinline_thunk_call: false,
@@ -1087,6 +1100,7 @@ fn run() -> Result<(), String> {
         use_v2_ir,
         fn_shape_ids: &fn_shape_ids,
         use_aot_jit,
+        effective_relaxed_tso,
         enable_rcpc2: effective_rcpc2,
         arm64ec_clang: &arm64ec_clang,
         out_dll_path: &out_dll_path,
@@ -1628,6 +1642,7 @@ struct ShardCompileContext<'a> {
     use_v2_ir: bool,
     fn_shape_ids: &'a BTreeMap<u64, (u8, u16)>,
     use_aot_jit: bool,
+    effective_relaxed_tso: bool,
     enable_rcpc2: bool,
     arm64ec_clang: &'a Path,
     out_dll_path: &'a Path,
@@ -1857,7 +1872,7 @@ fn compile_shard(
             })?;
             (Ok(sb), Ok(meta), true)
         } else {
-            match aot_cfg::lift_pe_function(ctx.pe, f, ctx.pe.has_volatile_metadata) {
+            match aot_cfg::lift_pe_function(ctx.pe, f, ctx.effective_relaxed_tso) {
                 Ok(lf) => {
                     meta_owned = SuperBlockMetadata::from_lifted(
                         &lf,
@@ -1880,7 +1895,7 @@ fn compile_shard(
                             &sym,
                             sb,
                             &aot_jit_pool,
-                            ctx.pe.has_volatile_metadata,
+                            ctx.effective_relaxed_tso,
                         ) {
                             Ok(fn_asm) => {
                                 asm_buf.push_str(&fn_asm);
@@ -1930,7 +1945,7 @@ fn compile_shard(
                             &sym,
                             sb,
                             TranslateOptions {
-                                has_volatile_metadata: ctx.pe.has_volatile_metadata,
+                                has_volatile_metadata: ctx.effective_relaxed_tso,
                                 linkage: ctx.linkage,
                                 omit_declarations: true,
                                 noinline_thunk_call: false,
@@ -2126,7 +2141,7 @@ fn compile_shard(
                 "generic",
                 ctx.target_features,
                 ctx.opt_level,
-                ctx.pe.has_volatile_metadata,
+                ctx.effective_relaxed_tso,
                 true,
             )
             .map_err(|e| format!("LLVM O{} failed on shard {shard_idx}: {e}", ctx.opt_level))?;
@@ -2179,7 +2194,7 @@ fn compile_shard(
             "generic",
             ctx.target_features,
             ctx.opt_level,
-            ctx.pe.has_volatile_metadata,
+            ctx.effective_relaxed_tso,
             true,
         )
         .map_err(|e| format!("LLVM 21 compilation of .aot.dll module failed: {e}"))?;
