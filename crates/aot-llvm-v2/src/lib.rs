@@ -219,6 +219,8 @@ fn fp_binop_llvm(op: FpBinOp) -> &'static str {
         FpBinOp::Mul => "fmul",
         FpBinOp::Div => "fdiv",
         FpBinOp::Sqrt => "sqrt",
+        FpBinOp::Min => "min",
+        FpBinOp::Max => "max",
     }
 }
 
@@ -2138,6 +2140,12 @@ fn emit_ir_impl(
                             };
                             em.needed_intrinsics.insert(format!("declare {sty} {intr}({sty})"));
                             let _ = writeln!(em.ir, "  {r0} = call {sty} {intr}({sty} {s0})");
+                        } else if matches!(op, FpBinOp::Min | FpBinOp::Max) {
+                            let pred = if matches!(op, FpBinOp::Min) { "olt" } else { "ogt" };
+                            let cmp = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {d0} = extractelement {vty} {dv}, i32 0");
+                            let _ = writeln!(em.ir, "  {cmp} = fcmp {pred} {sty} {d0}, {s0}");
+                            let _ = writeln!(em.ir, "  {r0} = select i1 {cmp}, {sty} {d0}, {sty} {s0}");
                         } else {
                             let fop = fp_binop_llvm(*op);
                             let _ = writeln!(em.ir, "  {d0} = extractelement {vty} {dv}, i32 0");
@@ -2156,10 +2164,21 @@ fn emit_ir_impl(
                         let lv = em.next_tmp();
                         let rv = em.next_tmp();
                         let res = em.next_tmp();
-                        let fop = fp_binop_llvm(*op);
                         let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(*lhs));
                         let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(*rhs));
-                        let _ = writeln!(em.ir, "  {res} = {fop} {vty} {lv}, {rv}");
+                        if matches!(op, FpBinOp::Min | FpBinOp::Max) {
+                            let pred = if matches!(op, FpBinOp::Min) { "olt" } else { "ogt" };
+                            let bty = match fp_w {
+                                FpWidth::F32 => "<4 x i1>",
+                                FpWidth::F64 => "<2 x i1>",
+                            };
+                            let cmp = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {cmp} = fcmp {pred} {vty} {lv}, {rv}");
+                            let _ = writeln!(em.ir, "  {res} = select {bty} {cmp}, {vty} {lv}, {vty} {rv}");
+                        } else {
+                            let fop = fp_binop_llvm(*op);
+                            let _ = writeln!(em.ir, "  {res} = {fop} {vty} {lv}, {rv}");
+                        }
                         let _ = writeln!(em.ir, "  {} = bitcast {vty} {res} to <2 x i64>", val_name(dst));
                     }
                 }
@@ -2358,7 +2377,7 @@ fn emit_ir_impl(
                             FpBinOp::Sub => "fsub",
                             FpBinOp::Mul => "fmul",
                             FpBinOp::Div => "fdiv",
-                            FpBinOp::Sqrt => unreachable!("X87BinF64 does not use Sqrt"),
+                            FpBinOp::Sqrt | FpBinOp::Min | FpBinOp::Max => unreachable!("X87BinF64 does not use Sqrt/Min/Max"),
                         };
                         let _ = writeln!(em.ir, "  {d_out} = {mop} double {dl}, {dr}");
                         let _ = writeln!(em.ir, "  {} = bitcast double {d_out} to i64", val_name(dst));
@@ -2489,6 +2508,134 @@ fn emit_ir_impl(
                             "  {} = select i1 {ok}, {ity} {sat}, {ity} {sentinel}",
                             val_name(dst)
                         );
+                    }
+                }
+                X86Op::CvtTss2Si { width, src } => {
+                    if let Some(dst) = inst.dst {
+                        let (ity, intr, lo_hex, hi_hex, sentinel) = match *width {
+                            Width::W64 => (
+                                "i64",
+                                "@llvm.fptosi.sat.i64.f64",
+                                "0xC3E0000000000000", // -2^63 exact
+                                "0x43E0000000000000", // +2^63 exact
+                                "-9223372036854775808",
+                            ),
+                            _ => (
+                                "i32",
+                                "@llvm.fptosi.sat.i32.f64",
+                                "0xC1E0000000000000", // -2^31 exact
+                                "0x41E0000000000000", // +2^31 exact
+                                "-2147483648",
+                            ),
+                        };
+                        em.needed_intrinsics.insert(format!("declare {ity} {intr}(double)"));
+                        let v4f = em.next_tmp();
+                        let f0 = em.next_tmp();
+                        let d0 = em.next_tmp();
+                        let sat = em.next_tmp();
+                        let ok_lo = em.next_tmp();
+                        let ok_hi = em.next_tmp();
+                        let ok = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {v4f} = bitcast <2 x i64> {} to <4 x float>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {f0} = extractelement <4 x float> {v4f}, i32 0");
+                        let _ = writeln!(em.ir, "  {d0} = fpext float {f0} to double");
+                        let _ = writeln!(em.ir, "  {sat} = call {ity} {intr}(double {d0})");
+                        let _ = writeln!(em.ir, "  {ok_lo} = fcmp oge double {d0}, {lo_hex}");
+                        let _ = writeln!(em.ir, "  {ok_hi} = fcmp olt double {d0}, {hi_hex}");
+                        let _ = writeln!(em.ir, "  {ok} = and i1 {ok_lo}, {ok_hi}");
+                        let _ = writeln!(
+                            em.ir,
+                            "  {} = select i1 {ok}, {ity} {sat}, {ity} {sentinel}",
+                            val_name(dst)
+                        );
+                    }
+                }
+                X86Op::CvtDq2Ps { src } => {
+                    if let Some(dst) = inst.dst {
+                        let vi = em.next_tmp();
+                        let vf = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {vi} = bitcast <2 x i64> {} to <4 x i32>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {vf} = sitofp <4 x i32> {vi} to <4 x float>");
+                        let _ = writeln!(em.ir, "  {} = bitcast <4 x float> {vf} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CvtTps2Dq { src } => {
+                    if let Some(dst) = inst.dst {
+                        em.needed_intrinsics.insert(
+                            "declare <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double>)".to_string(),
+                        );
+                        let v4f = em.next_tmp();
+                        let v4d = em.next_tmp();
+                        let sat = em.next_tmp();
+                        let ok_lo = em.next_tmp();
+                        let ok_hi = em.next_tmp();
+                        let ok = em.next_tmp();
+                        let res = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {v4f} = bitcast <2 x i64> {} to <4 x float>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {v4d} = fpext <4 x float> {v4f} to <4 x double>");
+                        let _ = writeln!(em.ir, "  {sat} = call <4 x i32> @llvm.fptosi.sat.v4i32.v4f64(<4 x double> {v4d})");
+                        let _ = writeln!(em.ir, "  {ok_lo} = fcmp oge <4 x double> {v4d}, <double 0xC1E0000000000000, double 0xC1E0000000000000, double 0xC1E0000000000000, double 0xC1E0000000000000>");
+                        let _ = writeln!(em.ir, "  {ok_hi} = fcmp olt <4 x double> {v4d}, <double 0x41E0000000000000, double 0x41E0000000000000, double 0x41E0000000000000, double 0x41E0000000000000>");
+                        let _ = writeln!(em.ir, "  {ok} = and <4 x i1> {ok_lo}, {ok_hi}");
+                        let _ = writeln!(em.ir, "  {res} = select <4 x i1> {ok}, <4 x i32> {sat}, <4 x i32> <i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 -2147483648>");
+                        let _ = writeln!(em.ir, "  {} = bitcast <4 x i32> {res} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::VecIntBin { op, elem_bits, lhs, rhs } => {
+                    if let Some(dst) = inst.dst {
+                        let vty = match *elem_bits {
+                            8 => "<16 x i8>",
+                            16 => "<8 x i16>",
+                            32 => "<4 x i32>",
+                            64 => "<2 x i64>",
+                            _ => return Err(EmitError::UnsupportedOp(format!("VecIntBin elem_bits={elem_bits}"))),
+                        };
+                        let iop = match op {
+                            aot_x86_ir::VecIntBinOp::Add => "add",
+                            aot_x86_ir::VecIntBinOp::Sub => "sub",
+                        };
+                        if *elem_bits == 64 {
+                            let _ = writeln!(em.ir, "  {} = {iop} <2 x i64> {}, {}", val_name(dst), val_name(*lhs), val_name(*rhs));
+                        } else {
+                            let lv = em.next_tmp();
+                            let rv = em.next_tmp();
+                            let res = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(*lhs));
+                            let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(*rhs));
+                            let _ = writeln!(em.ir, "  {res} = {iop} {vty} {lv}, {rv}");
+                            let _ = writeln!(em.ir, "  {} = bitcast {vty} {res} to <2 x i64>", val_name(dst));
+                        }
+                    }
+                }
+                X86Op::VecIntShiftImm { op, elem_bits, src, count } => {
+                    if let Some(dst) = inst.dst {
+                        if *count >= *elem_bits && !matches!(op, aot_x86_ir::VecShiftOp::Ashr) {
+                            let _ = writeln!(em.ir, "  {} = add <2 x i64> zeroinitializer, zeroinitializer", val_name(dst));
+                        } else {
+                            let (lanes, ety, vty) = match *elem_bits {
+                                16 => (8usize, "i16", "<8 x i16>"),
+                                32 => (4usize, "i32", "<4 x i32>"),
+                                64 => (2usize, "i64", "<2 x i64>"),
+                                _ => return Err(EmitError::UnsupportedOp(format!("VecIntShiftImm elem_bits={elem_bits}"))),
+                            };
+                            let eff = (*count).min(elem_bits - 1);
+                            let sop = match op {
+                                aot_x86_ir::VecShiftOp::Shl => "shl",
+                                aot_x86_ir::VecShiftOp::Lshr => "lshr",
+                                aot_x86_ir::VecShiftOp::Ashr => "ashr",
+                            };
+                            let splat: Vec<String> = (0..lanes).map(|_| format!("{ety} {eff}")).collect();
+                            let splat_str = format!("<{}>", splat.join(", "));
+                            if *elem_bits == 64 {
+                                let _ = writeln!(em.ir, "  {} = {sop} <2 x i64> {}, {splat_str}", val_name(dst), val_name(*src));
+                            } else {
+                                let sv = em.next_tmp();
+                                let res = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to {vty}", val_name(*src));
+                                let _ = writeln!(em.ir, "  {res} = {sop} {vty} {sv}, {splat_str}", );
+                                let _ = writeln!(em.ir, "  {} = bitcast {vty} {res} to <2 x i64>", val_name(dst));
+                            }
+                        }
                     }
                 }
                 X86Op::MovGprToXmm { width, src } => {

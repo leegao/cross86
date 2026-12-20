@@ -171,6 +171,53 @@ impl BisectFilter {
     }
 }
 
+fn function_guest_bytes(f: &aot_cfg::FunctionSpanSet) -> usize {
+    f.spans
+        .iter()
+        .map(|&(start, end)| end.saturating_sub(start) as usize)
+        .sum()
+}
+
+/// Partition `funcs` into contiguous shards bounded by both function count (`max_funcs`)
+/// and active guest `.text` byte volume (`max_guest_bytes`, 0 = unlimited).
+/// Prevents heavy C++ template / monolithic shards from causing multi-GB LLVM RSS spikes
+/// (Unknown #128) while keeping a single oversized function in its own 1-function shard.
+fn partition_shards<'a>(
+    funcs: &'a [aot_cfg::FunctionSpanSet],
+    max_funcs: usize,
+    max_guest_bytes: usize,
+    bisect: &BisectFilter,
+) -> Vec<&'a [aot_cfg::FunctionSpanSet]> {
+    let max_funcs = max_funcs.max(1);
+    if max_guest_bytes == 0 {
+        return funcs.chunks(max_funcs).collect();
+    }
+    let mut shards = Vec::new();
+    let mut start = 0usize;
+    let mut active_count = 0usize;
+    let mut active_bytes = 0usize;
+    for (i, f) in funcs.iter().enumerate() {
+        let active = bisect.allows(f.root_rva);
+        let fn_bytes = if active { function_guest_bytes(f) } else { 0 };
+        let would_exceed_count = active_count >= max_funcs;
+        let would_exceed_bytes = active && active_bytes.saturating_add(fn_bytes) > max_guest_bytes;
+        if active_count > 0 && (would_exceed_count || would_exceed_bytes) {
+            shards.push(&funcs[start..i]);
+            start = i;
+            active_count = 0;
+            active_bytes = 0;
+        }
+        if active {
+            active_count += 1;
+            active_bytes = active_bytes.saturating_add(fn_bytes);
+        }
+    }
+    if start < funcs.len() {
+        shards.push(&funcs[start..]);
+    }
+    shards
+}
+
 fn load_fallback_manifest(path: &str) -> Result<BTreeSet<u32>, String> {
     let txt = fs::read_to_string(path)
         .map_err(|e| format!("failed to read --fallback-manifest '{path}': {e}"))?;
@@ -215,6 +262,8 @@ fn run() -> Result<(), String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut shard_size: usize = 1000;
     let mut shard_size_explicit = false;
+    let mut shard_bytes: usize = 0;
+    let mut shard_bytes_explicit = false;
     let mut jobs: usize = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -251,6 +300,9 @@ fn run() -> Result<(), String> {
         if let Some(v) = a.strip_prefix("--shard-size=") {
             shard_size = v.parse().map_err(|_| format!("invalid --shard-size='{v}'"))?;
             shard_size_explicit = true;
+        } else if let Some(v) = a.strip_prefix("--shard-bytes=") {
+            shard_bytes = v.parse().map_err(|_| format!("invalid --shard-bytes='{v}'"))?;
+            shard_bytes_explicit = true;
         } else if let Some(v) = a.strip_prefix("--jobs=") {
             jobs = v
                 .parse::<usize>()
@@ -375,10 +427,15 @@ fn run() -> Result<(), String> {
     if use_v2_ir && !shard_size_explicit {
         shard_size = 250;
     }
-    let sharded = funcs.len() > shard_size;
+    if use_v2_ir && !shard_bytes_explicit {
+        shard_bytes = 131_072; // 128 KB guest .text cap per shard (Unknown #128)
+    }
+    let total_guest_bytes: usize = funcs.iter().map(function_guest_bytes).sum();
+    let sharded = funcs.len() > shard_size
+        || (shard_bytes > 0 && total_guest_bytes > shard_bytes && funcs.len() > 1);
     let backend_name = if use_aot_jit { "aot-jit" } else if use_v2_ir { "v2" } else { "llvm" };
     eprintln!(
-        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, writable_code={}, backend={}, sharded={}, shard_size={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
+        "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, writable_code={}, backend={}, sharded={}, shard_size={}, shard_bytes={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
         input_pe,
         pe.raw.len(),
         funcs.len(),
@@ -390,6 +447,7 @@ fn run() -> Result<(), String> {
         backend_name,
         sharded,
         shard_size,
+        shard_bytes,
         jobs,
         target_triple,
         target_features,
@@ -992,7 +1050,7 @@ fn run() -> Result<(), String> {
         .map(|(sym, spec)| (sym.clone(), spec.clone()))
         .collect();
 
-    let chunks: Vec<&[_]> = funcs.chunks(shard_size.max(1)).collect();
+    let chunks: Vec<&[_]> = partition_shards(&funcs, shard_size, shard_bytes, &bisect);
     let num_shards = chunks.len();
     let ctx = ShardCompileContext {
         input_pe,
@@ -2146,4 +2204,70 @@ fn compile_shard(
         first_rva,
         last_rva,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_fn(rva: u32, size: u32) -> aot_cfg::FunctionSpanSet {
+        aot_cfg::FunctionSpanSet {
+            root_rva: rva,
+            spans: vec![(rva, rva + size)],
+            unwind_flags: 0,
+            is_leaf_discovered: false,
+        }
+    }
+
+    fn empty_bisect() -> BisectFilter {
+        BisectFilter {
+            only_rvas: BTreeSet::new(),
+            exclude_rvas: BTreeSet::new(),
+            bisect_range: None,
+        }
+    }
+
+    #[test]
+    fn partition_shards_splits_on_guest_byte_cap() {
+        let funcs = vec![
+            mk_fn(0x1000, 50_000),
+            mk_fn(0x2000, 50_000),
+            mk_fn(0x3000, 50_000),
+            mk_fn(0x4000, 10_000),
+        ];
+        let shards = partition_shards(&funcs, 250, 100_000, &empty_bisect());
+        assert_eq!(shards.len(), 2);
+        assert_eq!(shards[0].len(), 2);
+        assert_eq!(shards[1].len(), 2);
+    }
+
+    #[test]
+    fn partition_shards_isolates_oversized_single_function() {
+        let funcs = vec![
+            mk_fn(0x1000, 10_000),
+            mk_fn(0x2000, 200_000),
+            mk_fn(0x3000, 10_000),
+        ];
+        let shards = partition_shards(&funcs, 250, 131_072, &empty_bisect());
+        assert_eq!(shards.len(), 3);
+        assert_eq!(shards[0].len(), 1);
+        assert_eq!(shards[1].len(), 1);
+        assert_eq!(shards[2].len(), 1);
+    }
+
+    #[test]
+    fn partition_shards_respects_max_funcs_and_zero_byte_cap() {
+        let funcs = vec![
+            mk_fn(0x1000, 100),
+            mk_fn(0x2000, 100),
+            mk_fn(0x3000, 100),
+            mk_fn(0x4000, 100),
+            mk_fn(0x5000, 100),
+        ];
+        let shards = partition_shards(&funcs, 2, 0, &empty_bisect());
+        assert_eq!(shards.len(), 3);
+        assert_eq!(shards[0].len(), 2);
+        assert_eq!(shards[1].len(), 2);
+        assert_eq!(shards[2].len(), 1);
+    }
 }

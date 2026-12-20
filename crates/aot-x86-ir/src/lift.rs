@@ -15,7 +15,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register}
 
 use crate::ir::{
     AddrExpr, AluKind, BasicBlock, BitOpKind, BlockId, CondCode, DeoptState, FenceKind,
-    FlagPhiNode, FlagTokenId, FpBinOp, FpWidth, Gpr, MemOrder, MemProvenance, MemType, PhiNode,
+    FlagPhiNode, FlagTokenId, FpBinOp, FpWidth, VecIntBinOp, VecShiftOp, Gpr, MemOrder, MemProvenance, MemType, PhiNode,
     Terminator, ValueId, VecBitOp, Width, X86Function, X86Inst, X86Op, Xmm,
 };
 
@@ -2643,19 +2643,27 @@ pub fn lift_function_with_rodata(
                 | Mnemonic::Subss
                 | Mnemonic::Mulss
                 | Mnemonic::Divss
+                | Mnemonic::Minss
+                | Mnemonic::Maxss
                 | Mnemonic::Addsd
                 | Mnemonic::Subsd
                 | Mnemonic::Mulsd
-                | Mnemonic::Divsd => {
+                | Mnemonic::Divsd
+                | Mnemonic::Minsd
+                | Mnemonic::Maxsd => {
                     let (op, fp_w) = match m {
                         Mnemonic::Addss => (FpBinOp::Add, FpWidth::F32),
                         Mnemonic::Subss => (FpBinOp::Sub, FpWidth::F32),
                         Mnemonic::Mulss => (FpBinOp::Mul, FpWidth::F32),
                         Mnemonic::Divss => (FpBinOp::Div, FpWidth::F32),
+                        Mnemonic::Minss => (FpBinOp::Min, FpWidth::F32),
+                        Mnemonic::Maxss => (FpBinOp::Max, FpWidth::F32),
                         Mnemonic::Addsd => (FpBinOp::Add, FpWidth::F64),
                         Mnemonic::Subsd => (FpBinOp::Sub, FpWidth::F64),
                         Mnemonic::Mulsd => (FpBinOp::Mul, FpWidth::F64),
                         Mnemonic::Divsd => (FpBinOp::Div, FpWidth::F64),
+                        Mnemonic::Minsd => (FpBinOp::Min, FpWidth::F64),
+                        Mnemonic::Maxsd => (FpBinOp::Max, FpWidth::F64),
                         _ => unreachable!(),
                     };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
@@ -2683,19 +2691,27 @@ pub fn lift_function_with_rodata(
                 | Mnemonic::Subps
                 | Mnemonic::Mulps
                 | Mnemonic::Divps
+                | Mnemonic::Minps
+                | Mnemonic::Maxps
                 | Mnemonic::Addpd
                 | Mnemonic::Subpd
                 | Mnemonic::Mulpd
-                | Mnemonic::Divpd => {
+                | Mnemonic::Divpd
+                | Mnemonic::Minpd
+                | Mnemonic::Maxpd => {
                     let (op, fp_w) = match m {
                         Mnemonic::Addps => (FpBinOp::Add, FpWidth::F32),
                         Mnemonic::Subps => (FpBinOp::Sub, FpWidth::F32),
                         Mnemonic::Mulps => (FpBinOp::Mul, FpWidth::F32),
                         Mnemonic::Divps => (FpBinOp::Div, FpWidth::F32),
+                        Mnemonic::Minps => (FpBinOp::Min, FpWidth::F32),
+                        Mnemonic::Maxps => (FpBinOp::Max, FpWidth::F32),
                         Mnemonic::Addpd => (FpBinOp::Add, FpWidth::F64),
                         Mnemonic::Subpd => (FpBinOp::Sub, FpWidth::F64),
                         Mnemonic::Mulpd => (FpBinOp::Mul, FpWidth::F64),
                         Mnemonic::Divpd => (FpBinOp::Div, FpWidth::F64),
+                        Mnemonic::Minpd => (FpBinOp::Min, FpWidth::F64),
+                        Mnemonic::Maxpd => (FpBinOp::Max, FpWidth::F64),
                         _ => unreachable!(),
                     };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
@@ -2921,6 +2937,237 @@ pub fn lift_function_with_rodata(
                     let (res, _) =
                         builder.emit(Some(w), false, X86Op::CvtTsd2Si { width: w, src }, rip);
                     builder.write_operand(&inst, 0, w, res.expect("cvttsd2si"))?;
+                }
+                Mnemonic::Cvttss2si => {
+                    let w = builder.operand_width(&inst, 0)?;
+                    let src = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F32)?;
+                    let (res, _) =
+                        builder.emit(Some(w), false, X86Op::CvtTss2Si { width: w, src }, rip);
+                    builder.write_operand(&inst, 0, w, res.expect("cvttss2si"))?;
+                }
+                Mnemonic::Cvtdq2ps => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for Cvtdq2ps, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(Some(Width::W128), false, X86Op::CvtDq2Ps { src }, rip);
+                    builder.write_xmm(dst_x, res.expect("cvtdq2ps"));
+                }
+                Mnemonic::Cvttps2dq => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for Cvttps2dq, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(Some(Width::W128), false, X86Op::CvtTps2Dq { src }, rip);
+                    builder.write_xmm(dst_x, res.expect("cvttps2dq"));
+                }
+                Mnemonic::Movlps | Mnemonic::Movlpd => {
+                    if inst.op_kind(0) == OpKind::Register {
+                        let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                            }
+                        })?;
+                        let dst_vec = builder.read_xmm(dst_x);
+                        let src_vec = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F64)?;
+                        let (res, _) = builder.emit(
+                            Some(Width::W128),
+                            false,
+                            X86Op::MergeScalarFp { fp_w: FpWidth::F64, dst_vec, src_vec },
+                            rip,
+                        );
+                        builder.write_xmm(dst_x, res.expect("movlps/lpd load"));
+                    } else {
+                        let src_x = decode_xmm(inst.op_register(1)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM src for {:?}, got {:?}", m, inst.op_register(1)),
+                            }
+                        })?;
+                        let (addr, prov) = builder.build_mem_addr(&inst)?;
+                        let val = builder.read_xmm(src_x);
+                        builder.emit(
+                            None,
+                            false,
+                            X86Op::StoreScalarFp {
+                                fp_w: FpWidth::F64,
+                                addr,
+                                val,
+                                prov,
+                                order: MemOrder::TsoRelease,
+                            },
+                            rip,
+                        );
+                    }
+                }
+                Mnemonic::Movhps | Mnemonic::Movhpd => {
+                    if inst.op_kind(0) == OpKind::Register {
+                        let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                            }
+                        })?;
+                        let dst_vec = builder.read_xmm(dst_x);
+                        let loaded = builder.read_xmm_or_mem_scalar_fp(&inst, 1, FpWidth::F64)?;
+                        let (res, _) = builder.emit(
+                            Some(Width::W128),
+                            false,
+                            X86Op::VecShuffle {
+                                fp_w: FpWidth::F64,
+                                lhs: dst_vec,
+                                rhs: loaded,
+                                mask: [0, 2, 0, 0],
+                                lanes: 2,
+                            },
+                            rip,
+                        );
+                        builder.write_xmm(dst_x, res.expect("movhps/hpd load"));
+                    } else {
+                        let src_x = decode_xmm(inst.op_register(1)).ok_or_else(|| {
+                            LiftError::UnsupportedOperand {
+                                rip,
+                                detail: format!("expected XMM src for {:?}, got {:?}", m, inst.op_register(1)),
+                            }
+                        })?;
+                        let (addr, prov) = builder.build_mem_addr(&inst)?;
+                        let src_vec = builder.read_xmm(src_x);
+                        let (hi, _) = builder.emit(
+                            Some(Width::W128),
+                            false,
+                            X86Op::VecShuffle {
+                                fp_w: FpWidth::F64,
+                                lhs: src_vec,
+                                rhs: src_vec,
+                                mask: [1, 1, 0, 0],
+                                lanes: 2,
+                            },
+                            rip,
+                        );
+                        builder.emit(
+                            None,
+                            false,
+                            X86Op::StoreScalarFp {
+                                fp_w: FpWidth::F64,
+                                addr,
+                                val: hi.expect("movhps/hpd extract hi"),
+                                prov,
+                                order: MemOrder::TsoRelease,
+                            },
+                            rip,
+                        );
+                    }
+                }
+                Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
+                | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq => {
+                    let (op, elem_bits) = match m {
+                        Mnemonic::Paddb => (VecIntBinOp::Add, 8u8),
+                        Mnemonic::Paddw => (VecIntBinOp::Add, 16u8),
+                        Mnemonic::Paddd => (VecIntBinOp::Add, 32u8),
+                        Mnemonic::Paddq => (VecIntBinOp::Add, 64u8),
+                        Mnemonic::Psubb => (VecIntBinOp::Sub, 8u8),
+                        Mnemonic::Psubw => (VecIntBinOp::Sub, 16u8),
+                        Mnemonic::Psubd => (VecIntBinOp::Sub, 32u8),
+                        Mnemonic::Psubq => (VecIntBinOp::Sub, 64u8),
+                        _ => unreachable!(),
+                    };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                        }
+                    })?;
+                    let lhs = builder.read_xmm(dst_x);
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecIntBin { op, elem_bits, lhs, rhs },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("vec int bin"));
+                }
+                Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq
+                | Mnemonic::Psrlw | Mnemonic::Psrld | Mnemonic::Psrlq
+                | Mnemonic::Psraw | Mnemonic::Psrad => {
+                    if inst.op_kind(1) != OpKind::Immediate8 {
+                        return Err(LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("non-imm8 shift count for {:?}", m),
+                        });
+                    }
+                    let (op, elem_bits) = match m {
+                        Mnemonic::Psllw => (VecShiftOp::Shl, 16u8),
+                        Mnemonic::Pslld => (VecShiftOp::Shl, 32u8),
+                        Mnemonic::Psllq => (VecShiftOp::Shl, 64u8),
+                        Mnemonic::Psrlw => (VecShiftOp::Lshr, 16u8),
+                        Mnemonic::Psrld => (VecShiftOp::Lshr, 32u8),
+                        Mnemonic::Psrlq => (VecShiftOp::Lshr, 64u8),
+                        Mnemonic::Psraw => (VecShiftOp::Ashr, 16u8),
+                        Mnemonic::Psrad => (VecShiftOp::Ashr, 32u8),
+                        _ => unreachable!(),
+                    };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm(dst_x);
+                    let count = inst.immediate8();
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecIntShiftImm { op, elem_bits, src, count },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("vec int shift"));
+                }
+                Mnemonic::Andn => {
+                    let w = builder.operand_width(&inst, 0)?;
+                    let src1 = builder.read_operand(&inst, 1, w)?;
+                    let src2 = builder.read_operand(&inst, 2, w)?;
+                    let (not1, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Not,
+                            width: w,
+                            lhs: src1,
+                            rhs: None,
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (res, flg) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Alu {
+                            kind: AluKind::And,
+                            width: w,
+                            lhs: not1.expect("andn not1"),
+                            rhs: Some(src2),
+                            carry_in: None,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                    builder.write_operand(&inst, 0, w, res.expect("andn res"))?;
+                    builder.cur_flags = flg.expect("andn flags");
+                }
+                Mnemonic::Ud2 => {
+                    let tv = builder.emit_const(Width::W64, rip, rip);
+                    let deopt = builder.snapshot_deopt(rip);
+                    term = Some(Terminator::Deopt { target_rip: tv, deopt });
+                    break;
                 }
                 Mnemonic::Cvtss2sd => {
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {

@@ -476,6 +476,116 @@ fn main() {
         asm_body: "movsd xmm0, [rdi]\nmovsd xmm1, [rdi + 8]\nucomisd xmm0, xmm1\nsetp al\nmovzx rax, al\nsetz bl\nmovzx rbx, bl\nsetc cl\nmovzx rcx, cl\nhlt".into(),
         ..Default::default()
     });
+    parsed_cases.push(ParsedCase {
+        name: "targeted_sse2_v24_padd_psub_pshift_movlh".into(),
+        init_reg: [("rdi".into(), 0x10000000)].into(),
+        init_mem: vec![
+            // [rdi+0..16]: 4x i32 = [10, -20, 0x7fffffff, -1]
+            (0x10000000, [10i32, -20i32, 0x7fff_ffff, -1i32].iter().flat_map(|x| x.to_le_bytes()).collect()),
+            // [rdi+16..32]: 4x i32 = [5, 3, 2, 1]
+            (0x10000010, [5i32, 3i32, 2i32, 1i32].iter().flat_map(|x| x.to_le_bytes()).collect()),
+            // [rdi+32..40]: 0x1122334455667788, [rdi+40..48]: 0x99aabbccddeeff00
+            (0x10000020, 0x1122334455667788u64.to_le_bytes().to_vec()),
+            (0x10000028, 0x99aabbccddeeff00u64.to_le_bytes().to_vec()),
+        ],
+        expect_reg: [
+            // paddd: [15, -17, -2147483647, 0] -> lane0=15, lane1=-17 (0xffffffef)
+            ("rax".into(), ((0xffff_ffefu64) << 32) | 15u64),
+            // psubd on original [10,-20,...] - [5,3,...] = [5, -23] -> psrad 2 -> [1, -6 (0xfffffffa)]
+            ("rbx".into(), ((0xffff_fffau64) << 32) | 1u64),
+            // movlps + movhps -> low=0x1122334455667788, high=0x99aabbccddeeff00 -> psrlq 8 -> low=0x0011223344556677
+            ("rcx".into(), 0x0011223344556677u64),
+            // psrlq 64 -> 0
+            ("rdx".into(), 0u64),
+            // movhps [rdi+48], xmm2 (high lane after psrlq 8 = 0x0099aabbccddeeff)
+            ("r8".into(), 0x0099aabbccddeeffu64),
+        ].into(),
+        asm_body: concat!(
+            "movdqu xmm0, [rdi]\n",
+            "movdqu xmm1, [rdi + 16]\n",
+            "movdqa xmm3, xmm0\n",
+            "paddd xmm0, xmm1\n",
+            "movq rax, xmm0\n",
+            "psubd xmm3, xmm1\n",
+            "psrad xmm3, 2\n",
+            "movq rbx, xmm3\n",
+            "movlps xmm2, [rdi + 32]\n",
+            "movhps xmm2, [rdi + 40]\n",
+            "psrlq xmm2, 8\n",
+            "movq rcx, xmm2\n",
+            "movhps [rdi + 48], xmm2\n",
+            "mov r8, [rdi + 48]\n",
+            "psrlq xmm2, 64\n",
+            "movq rdx, xmm2\n",
+            "hlt"
+        ).into(),
+        ..Default::default()
+    });
+    parsed_cases.push(ParsedCase {
+        name: "targeted_sse2_v24_minmax_cvttss2si_cvtdq".into(),
+        init_reg: [("rdi".into(), 0x10000000)].into(),
+        init_mem: vec![
+            (0x10000000, 3.5f64.to_le_bytes().to_vec()),
+            (0x10000008, (-2.25f64).to_le_bytes().to_vec()),
+            (0x10000010, f64::NAN.to_le_bytes().to_vec()),
+            (0x10000018, (-7.9f32).to_le_bytes().to_vec()),
+            (0x1000001c, f32::NAN.to_le_bytes().to_vec()),
+            // 4x i32 for cvtdq2ps -> cvttps2dq
+            (0x10000020, [10i32, -42i32, 0i32, 1000i32].iter().flat_map(|x| x.to_le_bytes()).collect()),
+        ],
+        expect_reg: [
+            // minsd(3.5, -2.25) = -2.25
+            ("rax".into(), (-2.25f64).to_bits()),
+            // minsd(NaN, 3.5) = 3.5 (x86 returns 2nd operand on NaN!)
+            ("rbx".into(), 3.5f64.to_bits()),
+            // cvttss2si(-7.9f32) -> -7 (i32 zero-extended to 64 = 0xfffffff9)
+            ("rcx".into(), 0xffff_fff9u64),
+            // cvttss2si(NaN) -> 0x80000000 (i32 indefinite)
+            ("rdx".into(), 0x8000_0000u64),
+            // cvtdq2ps + cvttps2dq roundtrip: lanes 0,1 = [10, -42]
+            ("r8".into(), (((-42i32 as u32) as u64) << 32) | 10u64),
+        ].into(),
+        asm_body: concat!(
+            "movsd xmm0, [rdi]\n",
+            "movsd xmm1, [rdi + 8]\n",
+            "minsd xmm0, xmm1\n",
+            "movq rax, xmm0\n",
+            "movsd xmm2, [rdi + 16]\n",
+            "movsd xmm3, [rdi]\n",
+            "minsd xmm2, xmm3\n",
+            "movq rbx, xmm2\n",
+            "movss xmm4, [rdi + 24]\n",
+            "cvttss2si ecx, xmm4\n",
+            "movss xmm5, [rdi + 28]\n",
+            "cvttss2si edx, xmm5\n",
+            "movdqu xmm6, [rdi + 32]\n",
+            "cvtdq2ps xmm6, xmm6\n",
+            "cvttps2dq xmm6, xmm6\n",
+            "movq r8, xmm6\n",
+            "hlt"
+        ).into(),
+        ..Default::default()
+    });
+    parsed_cases.push(ParsedCase {
+        name: "targeted_bmi1_v24_andn".into(),
+        init_reg: [
+            ("rbx".into(), 0x00ff_00ff_00ff_00ff),
+            ("rcx".into(), 0x1234_5678_9abc_def0),
+        ].into(),
+        expect_reg: [
+            ("rax".into(), (!0x00ff_00ff_00ff_00ffu64) & 0x1234_5678_9abc_def0u64),
+            ("rdx".into(), 0),
+            ("r8".into(), 1), // ZF=1 after andn rdx, rbx, rbx
+        ].into(),
+        asm_body: concat!(
+            "andn rax, rbx, rcx\n",
+            "andn rdx, rbx, rbx\n",
+            "setz r8b\n",
+            "movzx r8, r8b\n",
+            "hlt"
+        ).into(),
+        ..Default::default()
+    });
 
     struct ReadyCase {
         case: ParsedCase,
