@@ -55,6 +55,14 @@ on:
         required: false
         default: "120"
         type: string
+      tso_mode:
+        description: "TSO memory ordering mode passed to cross86_aot (--tso-mode)"
+        required: false
+        default: strict
+        type: choice
+        options:
+          - strict
+          - relaxed
 
 permissions:
   contents: read
@@ -273,18 +281,19 @@ jobs:
           MODE: ${{ matrix.mode }}
           AOT_BACKEND: ${{ matrix.backend }}
           OPT_LEVEL: ${{ matrix.opt_level }}
+          TSO_MODE: ${{ inputs.tso_mode || 'strict' }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
           START_NS=$(date +%s%N)
-          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--tso-mode=${TSO_MODE}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           END_NS=$(date +%s%N)
           COMPILE_MS=$(( (END_NS - START_NS) / 1000000 ))
           COMPILE_SEC=$(awk "BEGIN {printf \"%.3f\", $COMPILE_MS / 1000}")
           DLL_BYTES=$(stat -c%s "game/${EXE_NAME}.aot.dll")
           echo "${COMPILE_SEC}" > "game/compile_seconds_${MODE}.txt"
           echo "${DLL_BYTES}" > "game/dll_bytes_${MODE}.txt"
-          echo "Compiled (${MODE}) in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
+          echo "Compiled (${MODE}, tso=${TSO_MODE}) in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
           python3 scripts/check_arm64ec_regs.py game/*.obj
           rm -f game/*.obj game/*.rsp game/*.o
 
@@ -495,6 +504,7 @@ jobs:
           EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
           EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
           ITERATIONS: ${{ inputs.iterations || '3' }}
+          TSO_MODE: ${{ inputs.tso_mode || 'strict' }}
         run: |
           python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
           import os, re, glob, statistics, json
@@ -503,6 +513,7 @@ jobs:
           exe_name = os.environ["EXE_NAME"]
           exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
+          tso_mode = os.environ["TSO_MODE"]
           modes = ["aot-jit", "aot-llvm-O2", "aot-llvmv2-O2"]
           results = {}
 
@@ -527,7 +538,7 @@ jobs:
               json.dump(results, f, indent=2)
 
           cmd_str = f"{exe_name} {exe_args}".strip()
-          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, {iterations} iterations)\n")
+          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, tso: `{tso_mode}`, {iterations} iterations)\n")
           print("| Mode | Compile Time (s) | `.aot.dll` Size (MiB) | Min (s) | Median (s) | Mean (s) | Max (s) | Runs (s) |")
           print("|------|-----------------:|----------------------:|--------:|-----------:|---------:|--------:|----------|")
           for mode in modes:
