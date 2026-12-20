@@ -1,0 +1,619 @@
+//! Phase 2B (Tier 4): Whole-CFG TSO Delay-Set / Redundant Barrier Analysis.
+//!
+//! Computes sound inter-block TSO barrier decisions for non-atomic `TsoAcquire`
+//! loads and `TsoRelease` stores across basic-block boundaries and loop backedges
+//! (generalizing the v32 intra-block heuristics in `aot-llvm-v2`).
+//!
+//! Two-phase monotone dataflow (zero cyclic dependency, 100% sound under ARMv8-A / x86-64 TSO):
+//!
+//! 1. **Forward Must-Analysis (Store Leading Barrier Selection)**:
+//!    Tracks what shared memory operations may have occurred since the last full
+//!    inner-shareable barrier (`dmb ish`):
+//!    - `CleanAfterFullFence` (top): no shared load and no shared store since last `dmb ish`.
+//!      A non-atomic `TsoRelease` store needs **no** leading barrier (`StoreBarrier::None`)
+//!      and transitions to `StoreOnlyAfterFullFence`.
+//!    - `StoreOnlyAfterFullFence`: at least one shared store, but **no** shared load / call /
+//!      atomic since last `dmb ish`. A non-atomic `TsoRelease` store only needs a store-store
+//!      barrier (`StoreBarrier::StoreStore`, i.e., `dmb ishst`) to order Store->Store!
+//!    - `Dirty` (bottom): function entry, or a shared load / call / `stlr` / `rep` may have
+//!      executed since last `dmb ish`. A non-atomic `TsoRelease` store MUST emit a full barrier
+//!      (`StoreBarrier::Full`, i.e., `dmb ish`) to order Load->Store and Store->Store, and then
+//!      transitions to `StoreOnlyAfterFullFence`.
+//!    Meet at block entry: `Clean ⊓ StoreOnly = StoreOnly`, anything `⊓ Dirty = Dirty`.
+//!    Relaxed loads/stores (proven stack, `.rdata`, `gs:`, fresh-alloc) do NOT alter the state!
+//!
+//! 2. **Backward Must-Analysis (Load Trailing Acquire-Fence Elision)**:
+//!    Once every `TsoRelease` store's `StoreBarrier` is fixed, computes for each program point
+//!    whether **every** outgoing path is guaranteed to hit a leading `Full` (`dmb ish`) barrier
+//!    (from a `StoreBarrier::Full` store, `SeqCst` op, or `Atomic*`) *before* any shared load,
+//!    `StoreStore`/`None`/atomic store, call, `rep*`, `Ret`, or `Deopt`.
+//!    When true right after a non-atomic `TsoAcquire` load, its trailing `fence acquire`
+//!    (`dmb ishld`) is provably subsumed by the upcoming `dmb ish` and can be elided.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::ir::{BlockId, FenceKind, MemOrder, MemType, X86Function, X86Op};
+
+/// Leading barrier required before a non-atomic `MemOrder::TsoRelease` store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreBarrier {
+    /// No leading barrier needed (no shared load or store since last `dmb ish`).
+    None,
+    /// Only store-store ordering needed (`dmb ishst`, lowered post-`-O2` via `!c86.tso.st_only`).
+    StoreStore,
+    /// Full Load->Store + Store->Store barrier needed (`fence release` -> `dmb ish`).
+    Full,
+}
+
+/// Whole-CFG delay-set analysis results keyed by `(BlockId, inst_idx)`.
+#[derive(Debug, Default, Clone)]
+pub struct TsoBarrierPlan {
+    /// Leading barrier decision for every non-atomic `TsoRelease` store.
+    pub store_barriers: BTreeMap<(BlockId, usize), StoreBarrier>,
+    /// Set of non-atomic `TsoAcquire` loads whose trailing `fence acquire` (`dmb ishld`)
+    /// is provably subsumed by a guaranteed upcoming `dmb ish` on all outgoing paths.
+    pub elided_load_acquires: BTreeSet<(BlockId, usize)>,
+    /// Summary counters for diagnostics and unit tests.
+    pub stores_full: usize,
+    pub stores_store_only: usize,
+    pub stores_elided: usize,
+    pub loads_elided: usize,
+}
+
+impl TsoBarrierPlan {
+    pub fn store_barrier(&self, bb: BlockId, inst_idx: usize) -> StoreBarrier {
+        self.store_barriers
+            .get(&(bb, inst_idx))
+            .copied()
+            .unwrap_or(StoreBarrier::Full)
+    }
+
+    pub fn elide_load_acquire(&self, bb: BlockId, inst_idx: usize) -> bool {
+        self.elided_load_acquires.contains(&(bb, inst_idx))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FwdState {
+    /// Top: no shared load or store since last `dmb ish`.
+    CleanAfterFullFence,
+    /// Middle: only shared stores (no shared loads/calls) since last `dmb ish`.
+    StoreOnlyAfterFullFence,
+    /// Bottom: shared load, call, function entry, or non-full-fence op occurred.
+    Dirty,
+}
+
+impl FwdState {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (FwdState::Dirty, _) | (_, FwdState::Dirty) => FwdState::Dirty,
+            (FwdState::StoreOnlyAfterFullFence, _) | (_, FwdState::StoreOnlyAfterFullFence) => {
+                FwdState::StoreOnlyAfterFullFence
+            }
+            (FwdState::CleanAfterFullFence, FwdState::CleanAfterFullFence) => {
+                FwdState::CleanAfterFullFence
+            }
+        }
+    }
+}
+
+/// Returns `true` if `aot-llvm-v2` will lower a TSO access of `ty` as an atomic instruction
+/// (`ldarb`/`stlrb`, or `ldapur`/`stlur` when `has_rcpc_immo` is true) rather than a plain
+/// load/store + `dmb` fence.
+#[inline]
+fn lowers_to_atomic_insn(ty: MemType, has_rcpc_immo: bool) -> bool {
+    ty == MemType::I8 || (ty != MemType::V128 && has_rcpc_immo)
+}
+
+/// Runs whole-CFG forward + backward TSO delay-set analysis on `func`.
+pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
+    let mut plan = TsoBarrierPlan::default();
+    if func.blocks.is_empty() {
+        return plan;
+    }
+
+    let entry_id = func.blocks[0].id;
+    let mut preds: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+    for b in &func.blocks {
+        preds.entry(b.id).or_default();
+    }
+    for b in &func.blocks {
+        for succ in b.term.successors() {
+            preds.entry(succ).or_default().push(b.id);
+        }
+    }
+
+    // Helper: forward transfer for a single instruction.
+    let fwd_transfer = |op: &X86Op, state: FwdState| -> (FwdState, Option<StoreBarrier>) {
+        match op {
+            X86Op::Load { ty, order, .. } => match order {
+                MemOrder::Relaxed => (state, None),
+                MemOrder::TsoAcquire => (FwdState::Dirty, None),
+                MemOrder::TsoRelease | MemOrder::SeqCst => {
+                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                        (FwdState::Dirty, None)
+                    } else {
+                        // Emits `fence seq_cst; load; fence seq_cst` -> ends with full `dmb ish`.
+                        (FwdState::CleanAfterFullFence, None)
+                    }
+                }
+            },
+            X86Op::LoadScalarFp { order, .. } => match order {
+                MemOrder::Relaxed => (state, None),
+                MemOrder::TsoAcquire => (FwdState::Dirty, None),
+                MemOrder::TsoRelease | MemOrder::SeqCst => {
+                    if has_rcpc_immo { (FwdState::Dirty, None) } else { (FwdState::CleanAfterFullFence, None) }
+                }
+            },
+            X86Op::Store { ty, order, .. } => match order {
+                MemOrder::Relaxed => (state, None),
+                MemOrder::TsoRelease => {
+                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                        // `stlr`/`stlur` does not act as a full barrier for subsequent ops.
+                        (FwdState::Dirty, None)
+                    } else {
+                        let bar = match state {
+                            FwdState::CleanAfterFullFence => StoreBarrier::None,
+                            FwdState::StoreOnlyAfterFullFence => StoreBarrier::StoreStore,
+                            FwdState::Dirty => StoreBarrier::Full,
+                        };
+                        (FwdState::StoreOnlyAfterFullFence, Some(bar))
+                    }
+                }
+                MemOrder::TsoAcquire | MemOrder::SeqCst => {
+                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                        (FwdState::Dirty, None)
+                    } else {
+                        // Emits `fence seq_cst; store; fence seq_cst` -> ends with full `dmb ish`.
+                        (FwdState::CleanAfterFullFence, None)
+                    }
+                }
+            },
+            X86Op::StoreScalarFp { order, .. } => match order {
+                MemOrder::Relaxed => (state, None),
+                MemOrder::TsoRelease => {
+                    if has_rcpc_immo {
+                        (FwdState::Dirty, None)
+                    } else {
+                        let bar = match state {
+                            FwdState::CleanAfterFullFence => StoreBarrier::None,
+                            FwdState::StoreOnlyAfterFullFence => StoreBarrier::StoreStore,
+                            FwdState::Dirty => StoreBarrier::Full,
+                        };
+                        (FwdState::StoreOnlyAfterFullFence, Some(bar))
+                    }
+                }
+                MemOrder::TsoAcquire | MemOrder::SeqCst => {
+                    if has_rcpc_immo { (FwdState::Dirty, None) } else { (FwdState::CleanAfterFullFence, None) }
+                }
+            },
+            // Full barriers (`MFENCE`, `LOCK` atomics): reset to CleanAfterFullFence.
+            X86Op::Fence(FenceKind::Mfence)
+            | X86Op::AtomicCmpxchg { .. }
+            | X86Op::AtomicXadd { .. }
+            | X86Op::AtomicXchg { .. } => (FwdState::CleanAfterFullFence, None),
+            // Calls, deopts, and REP string loops may execute arbitrary shared loads/stores.
+            X86Op::CallDirect { .. }
+            | X86Op::CallExternal { .. }
+            | X86Op::DeoptExit { .. }
+            | X86Op::RepMovs { .. }
+            | X86Op::RepStos { .. }
+            | X86Op::RepScas { .. }
+            | X86Op::Div { .. }
+            | X86Op::Fence(_) => (FwdState::Dirty, None),
+            _ => (state, None),
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Forward Must-Analysis (greatest fixpoint starting at Top except entry=Dirty)
+    // -------------------------------------------------------------------------
+    let mut fwd_in: BTreeMap<BlockId, FwdState> = BTreeMap::new();
+    let mut fwd_out: BTreeMap<BlockId, FwdState> = BTreeMap::new();
+    for b in &func.blocks {
+        let init = if b.id == entry_id {
+            FwdState::Dirty
+        } else {
+            FwdState::CleanAfterFullFence
+        };
+        fwd_in.insert(b.id, init);
+        fwd_out.insert(b.id, init);
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &func.blocks {
+            let in_st = if b.id == entry_id {
+                FwdState::Dirty
+            } else {
+                let ps = preds.get(&b.id).map(Vec::as_slice).unwrap_or(&[]);
+                if ps.is_empty() {
+                    FwdState::Dirty
+                } else {
+                    ps.iter()
+                        .fold(FwdState::CleanAfterFullFence, |acc, p| {
+                            acc.meet(fwd_out[p])
+                        })
+                }
+            };
+            let mut cur = in_st;
+            for inst in &b.insts {
+                let (next, _) = fwd_transfer(&inst.op, cur);
+                cur = next;
+            }
+            if fwd_in[&b.id] != in_st {
+                fwd_in.insert(b.id, in_st);
+                changed = true;
+            }
+            if fwd_out[&b.id] != cur {
+                fwd_out.insert(b.id, cur);
+                changed = true;
+            }
+        }
+    }
+
+    // Record final StoreBarrier decisions.
+    for b in &func.blocks {
+        let mut cur = fwd_in[&b.id];
+        for (idx, inst) in b.insts.iter().enumerate() {
+            let (next, bar) = fwd_transfer(&inst.op, cur);
+            if let Some(sb) = bar {
+                plan.store_barriers.insert((b.id, idx), sb);
+                match sb {
+                    StoreBarrier::Full => plan.stores_full += 1,
+                    StoreBarrier::StoreStore => plan.stores_store_only += 1,
+                    StoreBarrier::None => plan.stores_elided += 1,
+                }
+            }
+            cur = next;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: Backward Must-Analysis (elide trailing `fence acquire` on TsoAcquire loads)
+    // -------------------------------------------------------------------------
+    // `bwd_in[B]` = true iff on ALL paths starting at entry of B, a leading `dmb ish`
+    // is guaranteed before any shared load, non-Full store, call, rep*, Ret, or Deopt.
+    let mut bwd_in: BTreeMap<BlockId, bool> = BTreeMap::new();
+    let mut bwd_out: BTreeMap<BlockId, bool> = BTreeMap::new();
+    for b in &func.blocks {
+        // Greatest fixpoint: start at `true` (optimistic) and monotonically drop to `false`
+        // whenever a path reaches Ret/Deopt/shared op without hitting a leading `dmb ish`.
+        // Note: a pure infinite loop with no shared ops has no observable reordering, and
+        // any loop with a shared load/call drops to `false` on iteration 1.
+        bwd_in.insert(b.id, true);
+        bwd_out.insert(b.id, true);
+    }
+
+    let store_barriers = &plan.store_barriers;
+    let bwd_transfer = |bb: BlockId, idx: usize, op: &X86Op, after: bool| -> bool {
+        match op {
+            X86Op::Load { ty, order, .. } => match order {
+                MemOrder::Relaxed => after,
+                MemOrder::TsoAcquire => false,
+                MemOrder::TsoRelease | MemOrder::SeqCst => {
+                    // Non-atomic SeqCst load emits a LEADING `fence seq_cst` (`dmb ish`).
+                    !lowers_to_atomic_insn(*ty, has_rcpc_immo)
+                }
+            },
+            X86Op::LoadScalarFp { order, .. } => match order {
+                MemOrder::Relaxed => after,
+                MemOrder::TsoAcquire => false,
+                MemOrder::TsoRelease | MemOrder::SeqCst => !has_rcpc_immo,
+            },
+            X86Op::Store { ty, order, .. } => match order {
+                MemOrder::Relaxed => after,
+                MemOrder::TsoRelease => {
+                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                        false
+                    } else {
+                        store_barriers.get(&(bb, idx)).copied().unwrap_or(StoreBarrier::Full) == StoreBarrier::Full
+                    }
+                }
+                MemOrder::TsoAcquire | MemOrder::SeqCst => {
+                    !lowers_to_atomic_insn(*ty, has_rcpc_immo)
+                }
+            },
+            X86Op::StoreScalarFp { order, .. } => match order {
+                MemOrder::Relaxed => after,
+                MemOrder::TsoRelease => !has_rcpc_immo && store_barriers.get(&(bb, idx)).copied().unwrap_or(StoreBarrier::Full) == StoreBarrier::Full,
+                MemOrder::TsoAcquire | MemOrder::SeqCst => !has_rcpc_immo,
+            },
+            // Atomics emit full seq_cst barriers (`dmb ish` / `casal` / `ldaddal` / `swpal`).
+            // Note: `casal`/`ldaddal` acquire-release atomics also order prior loads before
+            // the atomic's store component, so conservatively `false` unless explicit `dmb ish`;
+            // keeping `false` here is extra safe and costs virtually nothing.
+            X86Op::Fence(FenceKind::Mfence) => true,
+            X86Op::AtomicCmpxchg { .. }
+            | X86Op::AtomicXadd { .. }
+            | X86Op::AtomicXchg { .. } => false,
+            X86Op::CallDirect { .. }
+            | X86Op::CallExternal { .. }
+            | X86Op::DeoptExit { .. }
+            | X86Op::RepMovs { .. }
+            | X86Op::RepStos { .. }
+            | X86Op::RepScas { .. }
+            | X86Op::Div { .. }
+            | X86Op::Fence(_) => false,
+            _ => after,
+        }
+    };
+
+    let mut bwd_changed = true;
+    while bwd_changed {
+        bwd_changed = false;
+        for b in func.blocks.iter().rev() {
+            let succs = b.term.successors();
+            let out_val = if succs.is_empty() {
+                false
+            } else {
+                succs.iter().all(|s| bwd_in[s])
+            };
+            let mut cur = out_val;
+            for (idx, inst) in b.insts.iter().enumerate().rev() {
+                cur = bwd_transfer(b.id, idx, &inst.op, cur);
+            }
+            if bwd_out[&b.id] != out_val {
+                bwd_out.insert(b.id, out_val);
+                bwd_changed = true;
+            }
+            if bwd_in[&b.id] != cur {
+                bwd_in.insert(b.id, cur);
+                bwd_changed = true;
+            }
+        }
+    }
+
+    // Collect elided trailing `fence acquire` loads.
+    for b in &func.blocks {
+        let mut cur = bwd_out[&b.id];
+        for (idx, inst) in b.insts.iter().enumerate().rev() {
+            let is_non_atomic_tso_load = match &inst.op {
+                X86Op::Load { ty, order, .. } => {
+                    *order == MemOrder::TsoAcquire && !lowers_to_atomic_insn(*ty, has_rcpc_immo)
+                }
+                X86Op::LoadScalarFp { order, .. } => *order == MemOrder::TsoAcquire && !has_rcpc_immo,
+                _ => false,
+            };
+            if is_non_atomic_tso_load && cur {
+                plan.elided_load_acquires.insert((b.id, idx));
+                plan.loads_elided += 1;
+            }
+            cur = bwd_transfer(b.id, idx, &inst.op, cur);
+        }
+    }
+
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{
+        AddrExpr, BasicBlock, BlockId, Gpr, MemOrder, MemProvenance, MemType, Terminator, Width,
+        X86Inst,
+    };
+
+    #[test]
+    fn test_cross_bb_diamond_store_downgrade_and_load_acquire_elision() {
+        // BB0: r0 = load [p] (TsoAcquire)
+        //      cond_branch -> BB1 / BB2
+        // BB1: store [q] = r0 (TsoRelease -> Full) -> jump BB3
+        // BB2: store [r] = r0 (TsoRelease -> Full) -> jump BB3
+        // BB3: store [s] = r0 (TsoRelease -> StoreStore across BOTH predecessors!) -> ret
+        let mut f = X86Function::new("diamond_delay_set", 0x1000);
+        let v_rsp = f.alloc_value();
+        let v_p = f.alloc_value();
+        let v_cond = f.alloc_value();
+        let v_r0 = f.alloc_value();
+
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x1000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![X86Inst {
+                dst: Some(v_r0),
+                dst_width: Some(Width::W64),
+                flag_def: None,
+                guest_rip: 0x1000,
+                op: X86Op::Load {
+                    ty: MemType::I64,
+                    addr: AddrExpr::base_disp(v_p, 0),
+                    prov: MemProvenance::HeapOrGlobal,
+                    order: MemOrder::TsoAcquire,
+                },
+            }],
+            term: Terminator::CondBranch {
+                cond: v_cond,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            },
+        });
+        for (bb_id, disp) in [(BlockId(1), 8), (BlockId(2), 16)] {
+            f.blocks.push(BasicBlock {
+                id: bb_id,
+                guest_rip: 0x1010 + disp as u64,
+                phis: vec![],
+                flag_phis: vec![],
+                insts: vec![X86Inst {
+                    dst: None,
+                    dst_width: None,
+                    flag_def: None,
+                    guest_rip: 0x1010 + disp as u64,
+                    op: X86Op::Store {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_p, disp),
+                        val: v_r0,
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoRelease,
+                    },
+                }],
+                term: Terminator::Jump(BlockId(3)),
+            });
+        }
+        f.blocks.push(BasicBlock {
+            id: BlockId(3),
+            guest_rip: 0x1030,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![X86Inst {
+                dst: None,
+                dst_width: None,
+                flag_def: None,
+                guest_rip: 0x1030,
+                op: X86Op::Store {
+                    ty: MemType::I64,
+                    addr: AddrExpr::base_disp(v_p, 24),
+                    val: v_r0,
+                    prov: MemProvenance::HeapOrGlobal,
+                    order: MemOrder::TsoRelease,
+                },
+            }],
+            term: Terminator::Ret {
+                ret_val: Some(v_r0),
+                rsp_out: v_rsp,
+                out_gprs: vec![(Gpr::Rax, v_r0)],
+                out_xmms: vec![],
+            },
+        });
+
+        let plan = analyze(&f, false);
+        // BB1 and BB2 stores must be Full (ordered after BB0's load).
+        assert_eq!(plan.store_barrier(BlockId(1), 0), StoreBarrier::Full);
+        assert_eq!(plan.store_barrier(BlockId(2), 0), StoreBarrier::Full);
+        // BB3's store is preceded by Full on BOTH arms -> downgraded to StoreStore across CFG!
+        assert_eq!(plan.store_barrier(BlockId(3), 0), StoreBarrier::StoreStore);
+        // BB0's load hits Full on BOTH outgoing arms -> trailing `fence acquire` elided across CFG!
+        assert!(plan.elide_load_acquire(BlockId(0), 0));
+    }
+
+    #[test]
+    fn test_mp_load_load_never_elides_acquire() {
+        // Consumer in MP: r1 = load [flag]; r2 = load [data]; ret
+        let mut f = X86Function::new("mp_consumer", 0x2000);
+        let v_rsp = f.alloc_value();
+        let v_p = f.alloc_value();
+        let v_flag = f.alloc_value();
+        let v_data = f.alloc_value();
+
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x2000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                X86Inst {
+                    dst: Some(v_flag),
+                    dst_width: Some(Width::W64),
+                    flag_def: None,
+                    guest_rip: 0x2000,
+                    op: X86Op::Load {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_p, 0),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                },
+                X86Inst {
+                    dst: Some(v_data),
+                    dst_width: Some(Width::W64),
+                    flag_def: None,
+                    guest_rip: 0x2004,
+                    op: X86Op::Load {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_p, 8),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                },
+            ],
+            term: Terminator::Ret {
+                ret_val: Some(v_data),
+                rsp_out: v_rsp,
+                out_gprs: vec![(Gpr::Rax, v_data)],
+                out_xmms: vec![],
+            },
+        });
+
+        let plan = analyze(&f, false);
+        // Neither load may elide its trailing `fence acquire`!
+        assert!(!plan.elide_load_acquire(BlockId(0), 0));
+        assert!(!plan.elide_load_acquire(BlockId(0), 1));
+    }
+
+    #[test]
+    fn test_loop_backedge_store_only_downgrades_to_store_store() {
+        // BB0 (preheader): store [p] = 1 (Full -> StoreOnly) -> jump BB1
+        // BB1 (loop):      store [p + 8] = 2 (StoreStore via preheader + backedge!) -> branch BB1/BB2
+        // BB2 (exit):      ret
+        let mut f = X86Function::new("store_only_loop", 0x3000);
+        let v_rsp = f.alloc_value();
+        let v_p = f.alloc_value();
+        let v_val = f.alloc_value();
+        let v_cond = f.alloc_value();
+
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x3000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![X86Inst {
+                dst: None,
+                dst_width: None,
+                flag_def: None,
+                guest_rip: 0x3000,
+                op: X86Op::Store {
+                    ty: MemType::I64,
+                    addr: AddrExpr::base_disp(v_p, 0),
+                    val: v_val,
+                    prov: MemProvenance::HeapOrGlobal,
+                    order: MemOrder::TsoRelease,
+                },
+            }],
+            term: Terminator::Jump(BlockId(1)),
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(1),
+            guest_rip: 0x3010,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![X86Inst {
+                dst: None,
+                dst_width: None,
+                flag_def: None,
+                guest_rip: 0x3010,
+                op: X86Op::Store {
+                    ty: MemType::I64,
+                    addr: AddrExpr::base_disp(v_p, 8),
+                    val: v_val,
+                    prov: MemProvenance::HeapOrGlobal,
+                    order: MemOrder::TsoRelease,
+                },
+            }],
+            term: Terminator::CondBranch {
+                cond: v_cond,
+                then_bb: BlockId(1),
+                else_bb: BlockId(2),
+            },
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(2),
+            guest_rip: 0x3020,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Ret {
+                ret_val: None,
+                rsp_out: v_rsp,
+                out_gprs: vec![],
+                out_xmms: vec![],
+            },
+        });
+
+        let plan = analyze(&f, false);
+        assert_eq!(plan.store_barrier(BlockId(0), 0), StoreBarrier::Full);
+        assert_eq!(plan.store_barrier(BlockId(1), 0), StoreBarrier::StoreStore);
+    }
+}

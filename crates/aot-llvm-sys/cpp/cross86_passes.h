@@ -29,4 +29,15 @@ struct Cross86CtxLowerPass : public llvm::PassInfoMixin<Cross86CtxLowerPass> {
     llvm::PreservedAnalyses run(llvm::Function& F, llvm::FunctionAnalysisManager& AM);
 };
 
+// Phase 2B (Tier 4): Post-O2 late TSO barrier lowering & redundant fence cleanup.
+// 1. Collapses adjacent/subsumed fences exposed by -O2 inlining/DCE/SimplifyCFG,
+//    and downgrades post-inline `fence release` to store-store when only stores
+//    intervene since the prior full fence.
+// 2. Lowers `fence release, !c86.tso.st_only` to `@llvm.aarch64.dmb(i32 10)`
+//    (`dmb ishst`) AFTER -O2 so mid-end MemorySSA/GVN/LICM/DSE are not paralyzed
+//    by opaque target intrinsics.
+struct Cross86PostO2TsoLowerPass : public llvm::PassInfoMixin<Cross86PostO2TsoLowerPass> {
+    llvm::PreservedAnalyses run(llvm::Function& F, llvm::FunctionAnalysisManager& AM);
+};
+
 } // namespace cross86

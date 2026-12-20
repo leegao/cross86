@@ -2,9 +2,11 @@
 
 pub mod addr_fold;
 pub mod dead_flags;
+pub mod fresh_alloc_provenance;
 pub mod phi_simplify;
 pub mod rdata_provenance;
 pub mod stack_provenance;
+pub mod tso_delay_set;
 pub mod tso_relax;
 pub mod win64_flag_clobber;
 
@@ -25,10 +27,31 @@ pub fn run_pipeline_with_context(
     callee_no_escape: &BTreeMap<u64, u16>,
     rdata_ranges: &[(u64, u64)],
 ) {
+    run_pipeline_with_full_context(
+        func,
+        tso_cfg,
+        callee_no_escape,
+        rdata_ranges,
+        &fresh_alloc_provenance::AllocatorSet::default(),
+    );
+}
+
+/// Runs the pre-LLVM pipeline with full Phase 2A context:
+/// - `callee_no_escape` bitmasks (Tier 2 interprocedural non-escape),
+/// - `rdata_ranges` (Tier 3 `.rdata` pointer-chasing),
+/// - `allocators` (Tier 2 flow-sensitive fresh-allocation provenance).
+pub fn run_pipeline_with_full_context(
+    func: &mut X86Function,
+    tso_cfg: &tso_relax::TsoConfig,
+    callee_no_escape: &BTreeMap<u64, u16>,
+    rdata_ranges: &[(u64, u64)],
+    allocators: &fresh_alloc_provenance::AllocatorSet,
+) {
     win64_flag_clobber::run(func);
     dead_flags::run(func);
     addr_fold::run(func);
     stack_provenance::run_with_callees(func, callee_no_escape);
+    fresh_alloc_provenance::run(func, allocators, callee_no_escape);
     rdata_provenance::run(func, rdata_ranges);
     tso_relax::run(func, tso_cfg);
 }

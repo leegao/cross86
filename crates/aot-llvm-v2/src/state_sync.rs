@@ -24,6 +24,7 @@ use crate::V2FastCallee;
 /// straight through to `CallResultGpr`/`CallResultXmm` (Unknown #131).
 #[derive(Debug, Default)]
 pub(crate) struct StateSyncCalls {
+    pub caller_span: (u64, u64),
     pub from_state_calls: BTreeSet<ValueId>,
     pub fast_gpr_pass: BTreeMap<ValueId, [Option<ValueId>; 16]>,
     pub fast_xmm_pass: BTreeMap<ValueId, [Option<ValueId>; 16]>,
@@ -32,13 +33,18 @@ pub(crate) struct StateSyncCalls {
 impl StateSyncCalls {
     pub(crate) fn build(func: &X86Function, v2_fast_callees: &BTreeMap<u64, V2FastCallee>) -> Self {
         let mut calls = Self::default();
+        calls.caller_span = crate::fast_abi::function_guest_page_span(func);
         for b in &func.blocks {
             for inst in &b.insts {
                 match &inst.op {
                     X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
                         if let Some(tok) = inst.dst {
                             if let Some(callee) = v2_fast_callees.get(target_va) {
-                                if !callee.clobbers_state {
+                                let cross_page = !crate::fast_abi::is_same_guest_page_span(
+                                    calls.caller_span,
+                                    callee.guest_page_span(),
+                                );
+                                if !callee.clobbers_state && !cross_page {
                                     calls.record_fast_passthrough(tok, callee, in_gprs, in_xmms);
                                 }
                             } else {
@@ -153,7 +159,11 @@ impl StateSync {
             }
             X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
                 if let Some(callee) = v2_fast_callees.get(target_va) {
-                    if callee.clobbers_state {
+                    let cross_page = !crate::fast_abi::is_same_guest_page_span(
+                        calls.caller_span,
+                        callee.guest_page_span(),
+                    );
+                    if callee.clobbers_state || cross_page {
                         self.clear();
                     } else if let Some(tok) = dst {
                         calls.record_fast_passthrough(tok, callee, in_gprs, in_xmms);
@@ -678,8 +688,8 @@ mod tests {
             0x2000,
             V2FastCallee {
                 sym: "ro_state_callee".to_string(),
-                guest_page_start: 0x2,
-                guest_page_end: 0x2,
+                guest_page_start: 0x1,
+                guest_page_end: 0x1,
                 needs_state: true,
                 clobbers_state: false,
                 entry_gprs: vec![Gpr::Rsp],
@@ -690,10 +700,18 @@ mod tests {
             },
         );
         let map = compute_block_entry_sync(&f, true, &callees);
-        // Rbx passed through untouched across a readonly-state _v2fast call stays synced.
+        // Same-page readonly-state _v2fast call: Rbx passed through untouched stays synced.
         assert_eq!(map[&BlockId(1)].get_gpr(Gpr::Rbx), Some(v_rbx_post));
         // Rax was modified by the callee (in out_gprs), so %state[Rax] still holds pre-call v_rax, NOT v_rax_post.
         assert_eq!(map[&BlockId(1)].get_gpr(Gpr::Rax), Some(v_rax));
         assert_ne!(map[&BlockId(1)].get_gpr(Gpr::Rax), Some(v_rax_post));
+
+        // Unknown #133C: cross-page _v2fast call has a cold @__c86_ext_call fallback,
+        // which clobbers %state, so entry sync at BlockId(1) must be cleared.
+        callees.get_mut(&0x2000).unwrap().guest_page_start = 0x2;
+        callees.get_mut(&0x2000).unwrap().guest_page_end = 0x2;
+        let map_cross = compute_block_entry_sync(&f, true, &callees);
+        assert_eq!(map_cross[&BlockId(1)].get_gpr(Gpr::Rbx), None);
+        assert_eq!(map_cross[&BlockId(1)].get_gpr(Gpr::Rax), None);
     }
 }

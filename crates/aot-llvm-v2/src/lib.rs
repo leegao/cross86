@@ -159,6 +159,7 @@ fn llvm_int_ty(w: Width) -> &'static str {
 /// memory. In that case, a preceding `fence acquire` (`dmb ishld`) with zero intervening memory
 /// operations is strictly subsumed by the immediately following `dmb ish` and can be safely omitted
 /// (Unknown #127).
+#[allow(dead_code)]
 fn next_mem_op_emits_leading_full_fence(
     rest: &[aot_x86_ir::X86Inst],
     opts: &EmitOptions,
@@ -786,6 +787,7 @@ fn emit_ir_impl(
         }
     }
 
+    let caller_page_span = fast_abi::function_guest_page_span(func);
     let mut uses_gs = false;
     let mut rip_rel_count: usize = 0;
     for b in &func.blocks {
@@ -795,7 +797,15 @@ fn emit_ir_impl(
                     rip_rel_count += 1;
                 }
                 X86Op::CallDirect { target_va, .. } => {
-                    if !v2_fast_callees.contains_key(target_va) {
+                    if let Some(callee) = v2_fast_callees.get(target_va) {
+                        let cross_page = !fast_abi::is_same_guest_page_span(
+                            caller_page_span,
+                            callee.guest_page_span(),
+                        );
+                        if cross_page && !opts.allow_cross_page_v2_inlining {
+                            rip_rel_count += 2;
+                        }
+                    } else {
                         rip_rel_count += 2;
                     }
                 }
@@ -876,7 +886,6 @@ fn emit_ir_impl(
         }
     }
 
-    let caller_page_span = fast_abi::function_guest_page_span(func);
     let mut cold_deopt_blocks: Vec<String> = Vec::new();
     let has_state_ptr = match mode {
         EmitMode::GuestContext { .. } => true,
@@ -884,8 +893,30 @@ fn emit_ir_impl(
         EmitMode::StandaloneSsa => false,
     };
 
+    // Track EntryGpr/EntryXmm ValueIds omitted from V2FastInner's signature so the cold
+    // Unknown #133C SMC slow path never overwrites untouched %state slots with dummy 0.
+    let mut omitted_v2_entry_vals: BTreeSet<ValueId> = BTreeSet::new();
+    if let EmitMode::V2FastInner { sig } = mode {
+        for b in &func.blocks {
+            for inst in &b.insts {
+                if let Some(dst) = inst.dst {
+                    match &inst.op {
+                        X86Op::EntryGpr(g) if !sig.entry_gprs.contains(g) => {
+                            omitted_v2_entry_vals.insert(dst);
+                        }
+                        X86Op::EntryXmm(x) if !sig.entry_xmms.contains(x) => {
+                            omitted_v2_entry_vals.insert(dst);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     // Precompute each block's LLVM exit label so PHI nodes match predecessors even
-    // when inline `X86Op::Div` or unaligned-safe atomics split a block (Unknown #88/#92).
+    // when inline `X86Op::Div`, unaligned-safe atomics, EH invokes, or Unknown #133C
+    // cross-page SMC guards split a block (Unknown #88/#92/#133C).
     let block_exit_labels: BTreeMap<BlockId, String> = func
         .blocks
         .iter()
@@ -905,7 +936,27 @@ fn emit_ir_impl(
                     } else {
                         0
                     };
-                    base + eh_split
+                    let smc_split = if eh_split == 0 && has_state_ptr && !opts.allow_cross_page_v2_inlining {
+                        if let X86Op::CallDirect { target_va, .. } = &i.op {
+                            if let Some(callee) = v2_fast_callees.get(target_va) {
+                                if !fast_abi::is_same_guest_page_span(
+                                    caller_page_span,
+                                    callee.guest_page_span(),
+                                ) {
+                                    1
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    base + eh_split + smc_split
                 })
                 .sum();
             let lbl = if n_splits == 0 {
@@ -998,6 +1049,7 @@ fn emit_ir_impl(
         }
     }
 
+    let tso_plan = aot_x86_ir::passes::tso_delay_set::analyze(func, opts.features.contains("+rcpc-immo"));
     for b in &func.blocks {
         let mut cur_sync = block_entry_sync.get(&b.id).cloned().unwrap_or_default();
         let mut local_split_idx = 0usize;
@@ -1061,32 +1113,7 @@ fn emit_ir_impl(
             );
         }
 
-        // Unknown #132B: Track whether a full `dmb ish` has been emitted in this BB
-        // since the last non-relaxed load/call/atomic/BB-split. Consecutive TsoRelease
-        // stores only require store-store ordering (`dmb ishst`, llvm.aarch64.dmb(10)).
-        let mut has_full_fence_since_shared_load = false;
         for (inst_idx, inst) in b.insts.iter().enumerate() {
-            let resets_store_barrier = match &inst.op {
-                X86Op::Load { order, .. } | X86Op::LoadScalarFp { order, .. } => {
-                    *order != MemOrder::Relaxed
-                }
-                X86Op::CallDirect { .. }
-                | X86Op::CallExternal { .. }
-                | X86Op::AtomicCmpxchg { .. }
-                | X86Op::AtomicXadd { .. }
-                | X86Op::AtomicXchg { .. }
-                | X86Op::RepMovs { .. }
-                | X86Op::RepStos { .. }
-                | X86Op::RepScas { .. }
-                | X86Op::Div { .. } => true,
-                X86Op::Fence(k) => *k != FenceKind::Mfence,
-                _ => false,
-            };
-            if resets_store_barrier {
-                has_full_fence_since_shared_load = false;
-            } else if matches!(&inst.op, X86Op::Fence(FenceKind::Mfence)) {
-                has_full_fence_since_shared_load = true;
-            }
             match &inst.op {
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
@@ -1666,7 +1693,7 @@ fn emit_ir_impl(
                                         "  {} = load {lty}, ptr {ptr}, align 1",
                                         val_name(dst)
                                     );
-                                    if !next_mem_op_emits_leading_full_fence(&b.insts[inst_idx + 1..], opts) {
+                                    if !tso_plan.elide_load_acquire(b.id, inst_idx) {
                                         let _ = writeln!(em.ir, "  fence acquire");
                                     }
                                 }
@@ -1716,20 +1743,21 @@ fn emit_ir_impl(
                                     em.ir,
                                     "  store atomic {lty} {v}, ptr {ptr} release, align {align}"
                                 );
-                                has_full_fence_since_shared_load = false;
-                            } else if has_full_fence_since_shared_load {
-                                // Unknown #132B: A full `dmb ish` has already ordered all prior
-                                // shared loads; only store-store ordering (`dmb ishst`) is needed.
-                                em.needed_intrinsics
-                                    .insert("declare void @llvm.aarch64.dmb(i32)".to_string());
-                                let _ = writeln!(em.ir, "  call void @llvm.aarch64.dmb(i32 10)");
-                                let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                             } else {
-                                // Unknown #106 / #123: ARM64 stlr faults (SIGBUS) on unaligned multi-byte
-                                // addresses. fence release + align-1 store lowers to dmb ish + str (unaligned-safe).
-                                let _ = writeln!(em.ir, "  fence release");
+                                match tso_plan.store_barrier(b.id, inst_idx) {
+                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::None => {}
+                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::StoreStore => {
+                                        // Phase 2B (Tier 4): emit standard LLVM fence with `!c86.tso.st_only !99`
+                                        // so mid-end -O2 is not paralyzed; lowered post-O2 to `dmb ishst`.
+                                        let _ = writeln!(em.ir, "  fence release, !c86.tso.st_only !99");
+                                    }
+                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::Full => {
+                                        // Unknown #106 / #123: ARM64 stlr faults (SIGBUS) on unaligned multi-byte
+                                        // addresses. fence release + align-1 store lowers to dmb ish + str (unaligned-safe).
+                                        let _ = writeln!(em.ir, "  fence release");
+                                    }
+                                }
                                 let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
-                                has_full_fence_since_shared_load = true;
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
@@ -1740,12 +1768,10 @@ fn emit_ir_impl(
                                     em.ir,
                                     "  store atomic {lty} {v}, ptr {ptr} seq_cst, align {align}"
                                 );
-                                has_full_fence_since_shared_load = false;
                             } else {
                                 let _ = writeln!(em.ir, "  fence seq_cst");
                                 let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                                 let _ = writeln!(em.ir, "  fence seq_cst");
-                                has_full_fence_since_shared_load = true;
                             }
                         }
                     }
@@ -2403,7 +2429,7 @@ fn emit_ir_impl(
                                     let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
                                 } else {
                                     let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
-                                    if !next_mem_op_emits_leading_full_fence(&b.insts[inst_idx + 1..], opts) {
+                                    if !tso_plan.elide_load_acquire(b.id, inst_idx) {
                                         let _ = writeln!(em.ir, "  fence acquire");
                                     }
                                 }
@@ -2450,16 +2476,17 @@ fn emit_ir_impl(
                                 let raw = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
                                 let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
-                                has_full_fence_since_shared_load = false;
-                            } else if has_full_fence_since_shared_load {
-                                em.needed_intrinsics
-                                    .insert("declare void @llvm.aarch64.dmb(i32)".to_string());
-                                let _ = writeln!(em.ir, "  call void @llvm.aarch64.dmb(i32 10)");
-                                let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
                             } else {
-                                let _ = writeln!(em.ir, "  fence release");
+                                match tso_plan.store_barrier(b.id, inst_idx) {
+                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::None => {}
+                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::StoreStore => {
+                                        let _ = writeln!(em.ir, "  fence release, !c86.tso.st_only !99");
+                                    }
+                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::Full => {
+                                        let _ = writeln!(em.ir, "  fence release");
+                                    }
+                                }
                                 let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
-                                has_full_fence_since_shared_load = true;
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
@@ -3140,17 +3167,47 @@ fn emit_ir_impl(
                             caller_page_span,
                             callee.guest_page_span(),
                         );
-                        let call_attrs = if cross_page && !opts.allow_cross_page_v2_inlining {
-                            " noinline"
-                        } else {
-                            ""
-                        };
-                        if let Some(eh) = &opts.eh_spec {
-                            if let Some(site) = eh.find_site(inst.guest_rip) {
-                                local_split_idx += 1;
-                                let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
-                                let eh_tag = format!("{}_{local_split_idx}", b.id.0);
-                                let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
+                        let guard_smc = cross_page && !opts.allow_cross_page_v2_inlining;
+                        let call_attrs = if guard_smc { " noinline" } else { "" };
+                        let eh_site = opts.eh_spec.as_ref().and_then(|eh| eh.find_site(inst.guest_rip).map(|s| (eh, s)));
+                        if guard_smc && has_state_ptr {
+                            // Unknown #133C: guard cross-page _v2fast calls with a lightweight
+                            // runtime `smc_epoch == 0` check (MiniGuestState slot 23 = offset 0xb8).
+                            // When SMC invalidates any page in this module, `smc_epoch` becomes >0
+                            // and in-flight callers divert cleanly to `@__c86_ext_call` -> JIT.
+                            em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
+                            local_split_idx += 1;
+                            let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                            let smc_tag = format!("{}_{local_split_idx}", b.id.0);
+                            let chk_lbl = format!("smc_chk_{smc_tag}");
+                            let fast_lbl = format!("smc_fast_{smc_tag}");
+                            let slow_lbl = format!("smc_slow_{smc_tag}");
+                            let slow_ret_lbl = format!("smc_slow_ret_{smc_tag}");
+
+                            let smc_slot = em.next_tmp();
+                            let smc_ptr_i = em.next_tmp();
+                            let smc_has = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {smc_slot} = getelementptr inbounds i64, ptr %state, i64 23");
+                            let _ = writeln!(em.ir, "  {smc_ptr_i} = load i64, ptr {smc_slot}, align 8");
+                            let _ = writeln!(em.ir, "  {smc_has} = icmp ne i64 {smc_ptr_i}, 0");
+                            let _ = writeln!(em.ir, "  br i1 {smc_has}, label %{chk_lbl}, label %{fast_lbl}");
+
+                            let _ = writeln!(em.ir, "{chk_lbl}:");
+                            let smc_p = em.next_tmp();
+                            let smc_val = em.next_tmp();
+                            let smc_ok = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {smc_p} = inttoptr i64 {smc_ptr_i} to ptr");
+                            let _ = writeln!(em.ir, "  {smc_val} = load atomic i64, ptr {smc_p} monotonic, align 8");
+                            let _ = writeln!(em.ir, "  {smc_ok} = icmp eq i64 {smc_val}, 0");
+                            let _ = writeln!(em.ir, "  br i1 {smc_ok}, label %{fast_lbl}, label %{slow_lbl}");
+
+                            let res_fast = em.next_tmp();
+                            let res_slow = em.next_tmp();
+                            let lpad_lbl_opt = eh_site.map(|_| format!("eh_lpad_{}_s_{local_split_idx}", b.id.0));
+
+                            // Fast path: direct _v2fast call
+                            let _ = writeln!(em.ir, "{fast_lbl}:");
+                            if let Some(lpad_lbl) = &lpad_lbl_opt {
                                 if rty == "void" {
                                     let _ = writeln!(
                                         em.ir,
@@ -3160,11 +3217,116 @@ fn emit_ir_impl(
                                 } else {
                                     let _ = writeln!(
                                         em.ir,
-                                        "  {res_var} = invoke fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs} to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        "  {res_fast} = invoke fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs} to label %{cont_lbl} unwind label %{lpad_lbl}",
                                         cargs.join(", ")
                                     );
                                 }
-                                let _ = writeln!(em.ir, "{cont_lbl}:");
+                            } else {
+                                if rty == "void" {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  call fastcc void @\"{callee_ir_sym}\"({}){call_attrs}",
+                                        cargs.join(", ")
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {res_fast} = call fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs}",
+                                        cargs.join(", ")
+                                    );
+                                }
+                                let _ = writeln!(em.ir, "  br label %{cont_lbl}");
+                            }
+
+                            // Cold slow path: spill live args to %state and call @__c86_ext_call
+                            let _ = writeln!(em.ir, "{slow_lbl}:");
+                            let ra_v = em.emit_rip_va(*next_rip);
+                            let ra_p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
+                            let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
+                            for &(g, v) in in_gprs {
+                                if g != Gpr::Rsp && (omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v)) {
+                                    continue;
+                                }
+                                let slot = g as u8;
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                if g == Gpr::Rsp {
+                                    let _ = writeln!(em.ir, "  store i64 {rsp_call}, ptr {p}, align 8");
+                                } else {
+                                    let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                                }
+                            }
+                            for &(x, v) in in_xmms {
+                                if omitted_v2_entry_vals.contains(&v) || cur_sync.get_xmm(x) == Some(v) {
+                                    continue;
+                                }
+                                let slot = 12 + (x.0 as usize);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                            }
+                            let tgt = em.emit_rip_va(*target_va);
+                            let slow_pred_lbl = if let Some(lpad_lbl) = &lpad_lbl_opt {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  invoke void @__c86_ext_call(i64 {tgt}, ptr %state) to label %{slow_ret_lbl} unwind label %{lpad_lbl}"
+                                );
+                                let _ = writeln!(em.ir, "{slow_ret_lbl}:");
+                                &slow_ret_lbl
+                            } else {
+                                let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
+                                &slow_lbl
+                            };
+                            // Pack @__c86_ext_call outputs from %state into `rty`
+                            let n_outs = callee.out_gprs.len() + callee.out_xmms.len();
+                            if n_outs == 1 {
+                                if let Some(&og) = callee.out_gprs.first() {
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", og as u8);
+                                    let _ = writeln!(em.ir, "  {res_slow} = load i64, ptr {p}, align 8");
+                                } else if let Some(&ox) = callee.out_xmms.first() {
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + ox.0 as usize);
+                                    let _ = writeln!(em.ir, "  {res_slow} = load <2 x i64>, ptr {p}, align 16");
+                                }
+                            } else if n_outs > 1 {
+                                let mut acc = "undef".to_string();
+                                let mut fidx = 0usize;
+                                for &og in &callee.out_gprs {
+                                    let p = em.next_tmp();
+                                    let v = em.next_tmp();
+                                    let next_acc = if fidx + 1 == n_outs { res_slow.clone() } else { em.next_tmp() };
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", og as u8);
+                                    let _ = writeln!(em.ir, "  {v} = load i64, ptr {p}, align 8");
+                                    let _ = writeln!(em.ir, "  {next_acc} = insertvalue {rty} {acc}, i64 {v}, {fidx}");
+                                    acc = next_acc;
+                                    fidx += 1;
+                                }
+                                for &ox in &callee.out_xmms {
+                                    let p = em.next_tmp();
+                                    let v = em.next_tmp();
+                                    let next_acc = if fidx + 1 == n_outs { res_slow.clone() } else { em.next_tmp() };
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + ox.0 as usize);
+                                    let _ = writeln!(em.ir, "  {v} = load <2 x i64>, ptr {p}, align 16");
+                                    let _ = writeln!(em.ir, "  {next_acc} = insertvalue {rty} {acc}, <2 x i64> {v}, {fidx}");
+                                    acc = next_acc;
+                                    fidx += 1;
+                                }
+                            }
+                            let _ = writeln!(em.ir, "  br label %{cont_lbl}");
+
+                            let _ = writeln!(em.ir, "{cont_lbl}:");
+                            if rty != "void" {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = phi {rty} [ {res_fast}, %{fast_lbl} ], [ {res_slow}, %{slow_pred_lbl} ]"
+                                );
+                            }
+
+                            if let Some((eh, site)) = eh_site {
+                                let eh_tag = format!("{}_{local_split_idx}", b.id.0);
+                                let lpad_lbl = lpad_lbl_opt.as_ref().unwrap();
                                 let mut lp = String::new();
                                 let _ = writeln!(lp, "{lpad_lbl}:");
                                 if eh.personality.uses_win_funclet() {
@@ -3189,19 +3351,50 @@ fn emit_ir_impl(
                                     }
                                 }
                                 cold_deopt_blocks.push(lp);
-                            } else if rty == "void" {
+                            }
+                        } else if let Some((eh, site)) = eh_site {
+                            local_split_idx += 1;
+                            let cont_lbl = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                            let eh_tag = format!("{}_{local_split_idx}", b.id.0);
+                            let lpad_lbl = format!("eh_lpad_{}_s_{local_split_idx}", b.id.0);
+                            if rty == "void" {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  call fastcc void @\"{callee_ir_sym}\"({}){call_attrs}",
+                                    "  invoke fastcc void @\"{callee_ir_sym}\"({}){call_attrs} to label %{cont_lbl} unwind label %{lpad_lbl}",
                                     cargs.join(", ")
                                 );
                             } else {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs}",
+                                    "  {res_var} = invoke fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs} to label %{cont_lbl} unwind label %{lpad_lbl}",
                                     cargs.join(", ")
                                 );
                             }
+                            let _ = writeln!(em.ir, "{cont_lbl}:");
+                            let mut lp = String::new();
+                            let _ = writeln!(lp, "{lpad_lbl}:");
+                            if eh.personality.uses_win_funclet() {
+                                let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
+                            } else {
+                                let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
+                                let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
+                                if site.landing_pad_va != 0 && has_state_ptr {
+                                    em.needs_deopt_decl = true;
+                                    let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
+                                    let _ = writeln!(lp, "  %eh_sel_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 1");
+                                    let _ = writeln!(lp, "  %eh_exc64_{eh_tag} = ptrtoint ptr %eh_exc_{eh_tag} to i64");
+                                    let _ = writeln!(lp, "  %eh_sel64_{eh_tag} = zext i32 %eh_sel_{eh_tag} to i64");
+                                    let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
+                                    let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
+                                    let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
+                                    let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                    let _ = writeln!(lp, "  unreachable");
+                                } else {
+                                    let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
+                                }
+                            }
+                            cold_deopt_blocks.push(lp);
                         } else if rty == "void" {
                             let _ = writeln!(
                                 em.ir,
@@ -4252,12 +4445,12 @@ WITH_EH:
 {ir}"
         );
         assert!(
-            ir.contains("call void @llvm.aarch64.dmb(i32 10)"),
+            ir.contains("fence release, !c86.tso.st_only !99"),
             "expected consecutive TsoRelease store to emit dmb ishst intrinsic:
 {ir}"
         );
         assert_eq!(
-            ir.matches("fence release").count(),
+            ir.matches("  fence release\n").count(),
             2,
             "expected exactly 2 full fence release (store #1 and store #3 after load):
 {ir}"
@@ -4304,11 +4497,17 @@ WITH_EH:
 
         assert!(!same_call_line.contains("noinline"), "same-page _v2 call should remain inlineable: {same_call_line}");
         assert!(cross_call_line.contains("noinline"), "cross-page _v2 call MUST carry noinline (Unknown #133A): {cross_call_line}");
+        // Unknown #133C: cross-page call must emit smc_epoch == 0 guard with cold @__c86_ext_call fallback;
+        // same-page call must NOT emit the smc_epoch guard.
+        assert!(!ir_same.contains("smc_chk_"), "same-page _v2 call should not emit smc_epoch guard");
+        assert!(ir_cross.contains("smc_chk_"), "cross-page _v2 call MUST emit smc_epoch guard (Unknown #133C)");
+        assert!(ir_cross.contains("call void @__c86_ext_call"), "cross-page _v2 call MUST emit cold @__c86_ext_call fallback (Unknown #133C)");
 
         // Verify both Android-2020 and Android-2024 feature sets compile cleanly through LLVM 21
         // with zero forbidden ARM64EC registers.
         let mut full_ir = String::new();
         full_ir.push_str("target triple = \"arm64ec-pc-windows-msvc\"\n");
+        full_ir.push_str("declare void @__c86_ext_call(i64, ptr)\n");
         let (ir_callee, _, _) = emit_guest_context_function_ir_with_callees(&callee_cross, "callee_cross", &opts, true, &fast_map).unwrap();
         full_ir.push_str(&ir_callee);
         full_ir.push_str(&ir_cross);
@@ -4321,6 +4520,8 @@ WITH_EH:
             assert_zero_forbidden_ec_regs(&disasm);
             // Because cross-page call is noinline, caller_cross must keep a `bl` call to callee_cross_v2!
             assert!(disasm.contains("\tbl\t"), "cross-page noinline call was unexpectedly inlined for {feats}:\n{disasm}");
+            // Unknown #133C: smc_epoch != 0 branch must be present in disassembly.
+            assert!(disasm.contains("cbnz") || disasm.contains("cbz"), "cross-page smc_epoch guard missing branch for {feats}:\n{disasm}");
         }
     }
 }

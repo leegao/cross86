@@ -1,3 +1,4 @@
+#include "llvm/IR/IntrinsicsAArch64.h"
 #include "cross86_passes.h"
 
 #include <unordered_map>
@@ -458,6 +459,133 @@ PreservedAnalyses Cross86CtxLowerPass::run(Function& F, FunctionAnalysisManager&
     }
 
     return PreservedAnalyses::none();
+}
+
+
+PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisManager& /*AM*/) {
+    if (F.isDeclaration()) {
+        return PreservedAnalyses::all();
+    }
+
+    LLVMContext& Ctx = F.getContext();
+    unsigned StOnlyMDKind = Ctx.getMDKindID("c86.tso.st_only");
+    MDNode* EmptyMD = MDNode::get(Ctx, {});
+    bool Changed = false;
+
+    SmallVector<FenceInst*, 16> ToErase;
+    SmallVector<FenceInst*, 16> StOnlyFences;
+
+    for (BasicBlock& BB : F) {
+        FenceInst* Pending = nullptr;
+        bool PendingIsFull = false;
+        bool PendingIsAcq = false;
+        bool PendingIsStOnly = false;
+        bool SawLoad = false;
+        bool SawStore = false;
+        bool SawCallOrAtomic = false;
+
+        for (Instruction& I : BB) {
+            if (auto* FI = dyn_cast<FenceInst>(&I)) {
+                bool IsStOnly = (FI->getMetadata(StOnlyMDKind) != nullptr);
+                AtomicOrdering Ord = FI->getOrdering();
+                bool IsAcq = (Ord == AtomicOrdering::Acquire) && !IsStOnly;
+                bool IsFull = !IsStOnly && !IsAcq;
+
+                if (Pending != nullptr) {
+                    if (!SawLoad && !SawStore && !SawCallOrAtomic) {
+                        // Back-to-back fences with no intervening memory operations.
+                        if (PendingIsFull) {
+                            if (Ord == AtomicOrdering::SequentiallyConsistent &&
+                                Pending->getOrdering() != AtomicOrdering::SequentiallyConsistent) {
+                                ToErase.push_back(Pending);
+                                Pending = FI;
+                                PendingIsFull = true;
+                                PendingIsAcq = false;
+                                PendingIsStOnly = false;
+                            } else {
+                                ToErase.push_back(FI);
+                            }
+                            Changed = true;
+                            continue;
+                        } else if (IsFull) {
+                            // Full fence subsumes preceding acquire or st_only fence.
+                            ToErase.push_back(Pending);
+                            Pending = FI;
+                            PendingIsFull = true;
+                            PendingIsAcq = false;
+                            PendingIsStOnly = false;
+                            Changed = true;
+                            continue;
+                        } else if ((PendingIsAcq && IsAcq) || (PendingIsStOnly && IsStOnly)) {
+                            ToErase.push_back(FI);
+                            Changed = true;
+                            continue;
+                        }
+                    } else if (PendingIsFull && IsFull &&
+                               Ord == AtomicOrdering::Release &&
+                               !SawLoad && !SawCallOrAtomic && SawStore) {
+                        // Post-inlining win: a prior full `dmb ish` already ordered all earlier
+                        // loads, and only non-atomic stores occurred since -> downgrade to `dmb ishst`.
+                        FI->setMetadata(StOnlyMDKind, EmptyMD);
+                        IsStOnly = true;
+                        IsFull = false;
+                        Changed = true;
+                    }
+                }
+
+                Pending = FI;
+                PendingIsFull = IsFull;
+                PendingIsAcq = IsAcq;
+                PendingIsStOnly = IsStOnly;
+                SawLoad = false;
+                SawStore = false;
+                SawCallOrAtomic = false;
+            } else if (auto* LI = dyn_cast<LoadInst>(&I)) {
+                if (LI->hasMetadata(LLVMContext::MD_invariant_load)) {
+                    continue;
+                }
+                SawLoad = true;
+                if (LI->isAtomic()) {
+                    SawCallOrAtomic = true;
+                }
+            } else if (auto* SI = dyn_cast<StoreInst>(&I)) {
+                SawStore = true;
+                if (SI->isAtomic()) {
+                    SawCallOrAtomic = true;
+                }
+            } else if (I.mayReadOrWriteMemory()) {
+                SawCallOrAtomic = true;
+            }
+        }
+    }
+
+    for (FenceInst* FI : ToErase) {
+        FI->eraseFromParent();
+    }
+
+    // Collect remaining `!c86.tso.st_only` fences and lower them to `@llvm.aarch64.dmb(i32 10)` (`dmb ishst`).
+    for (BasicBlock& BB : F) {
+        for (Instruction& I : BB) {
+            if (auto* FI = dyn_cast<FenceInst>(&I)) {
+                if (FI->getMetadata(StOnlyMDKind) != nullptr) {
+                    StOnlyFences.push_back(FI);
+                }
+            }
+        }
+    }
+
+    if (!StOnlyFences.empty()) {
+        Function* DmbFn = Intrinsic::getOrInsertDeclaration(F.getParent(), Intrinsic::aarch64_dmb);
+        Type* I32Ty = Type::getInt32Ty(Ctx);
+        Value* IshSt = ConstantInt::get(I32Ty, 10); // ARM64 `dmb ishst`
+        for (FenceInst* FI : StOnlyFences) {
+            CallInst::Create(DmbFn, {IshSt}, "", FI->getIterator());
+            FI->eraseFromParent();
+        }
+        Changed = true;
+    }
+
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 
 } // namespace cross86

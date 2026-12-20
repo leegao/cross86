@@ -73,6 +73,7 @@ impl Default for TsoConfig {
 pub struct TsoRelaxStats {
     pub relaxed_layer1_vol_meta: usize,
     pub relaxed_layer2_stack: usize,
+    pub relaxed_layer2_fresh_alloc: usize,
     pub relaxed_layer3_rdata: usize,
     pub relaxed_layer4_gs: usize,
     pub relaxed_layer5_hw_tso: usize,
@@ -122,6 +123,11 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
             {
                 *order = MemOrder::Relaxed;
                 stats.relaxed_layer2_stack += 1;
+            } else if cfg.max_layer >= 2
+                && matches!(prov, MemProvenance::FreshAlloc { escapes: false })
+            {
+                *order = MemOrder::Relaxed;
+                stats.relaxed_layer2_fresh_alloc += 1;
             } else if cfg.max_layer >= 3
                 && !is_store
                 && matches!(prov, MemProvenance::ImmutableRdata { .. })

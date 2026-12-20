@@ -649,6 +649,37 @@ fn run() -> Result<(), String> {
     };
     let mut v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
     let mut v2_callee_no_escape: BTreeMap<u64, u16> = BTreeMap::new();
+    let v2_allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet = {
+        let mut set = aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default();
+        let alloc_iat_rvas = pe.import_iat_rvas_matching(
+            aot_x86_ir::passes::fresh_alloc_provenance::is_known_fresh_allocator_import,
+        );
+        for &rva in &alloc_iat_rvas {
+            set.iat_vas.insert(pe.image_base + rva as u64);
+        }
+        if !alloc_iat_rvas.is_empty() {
+            for f in &funcs {
+                let rva = f.root_rva;
+                if let Some(b6) = pe.read_bytes_rva(rva, 6) {
+                    if b6[0] == 0xff && b6[1] == 0x25 {
+                        let disp = i32::from_le_bytes([b6[2], b6[3], b6[4], b6[5]]) as i64;
+                        let target_rva = (rva as i64 + 6 + disp) as u32;
+                        if alloc_iat_rvas.contains(&target_rva) {
+                            set.thunk_vas.insert(pe.image_base + rva as u64);
+                        }
+                    }
+                }
+            }
+        }
+        if !set.is_empty() {
+            eprintln!(
+                "[v2] Phase 2A fresh-alloc discovery: {} IAT slot(s), {} thunk(s)",
+                set.iat_vas.len(),
+                set.thunk_vas.len(),
+            );
+        }
+        set
+    };
     let mut v2_sharded_allowed_rvas: Option<BTreeSet<u32>> = None;
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
@@ -691,11 +722,12 @@ fn run() -> Result<(), String> {
                 &v2_rodata_slices,
             ) {
               Ok(mut v2_fn) => {
-                aot_x86_ir::passes::run_pipeline_with_context(
+                aot_x86_ir::passes::run_pipeline_with_full_context(
                     &mut v2_fn,
                     v2_tso_cfg,
                     &BTreeMap::new(),
                     &v2_lift_cfg.rdata_ranges,
+                    &v2_allocators,
                 );
                 allowed_rvas.insert(root_rva);
                 let has_normal_ret = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Ret { .. }));
@@ -816,11 +848,12 @@ fn run() -> Result<(), String> {
             let sym = format!("c86_aot_fn_{root_rva:08x}");
             match aot_x86_ir::lift::lift_function_with_rodata(&sym, guest_va, bytes, v2_lift_cfg, &v2_rodata_slices) {
                 Ok(mut v2_fn) => {
-                    aot_x86_ir::passes::run_pipeline_with_context(
+                    aot_x86_ir::passes::run_pipeline_with_full_context(
                         &mut v2_fn,
                         v2_tso_cfg,
                         &BTreeMap::new(),
                         &v2_lift_cfg.rdata_ranges,
+                        &v2_allocators,
                     );
                     v2_lifted_fns.push((root_rva, guest_va, sym, v2_fn));
                 }
@@ -864,6 +897,7 @@ fn run() -> Result<(), String> {
             if !no_esc.is_empty() {
                 for (_, _, _, v2_fn) in &mut v2_lifted_fns {
                     aot_x86_ir::passes::stack_provenance::run_with_callees(v2_fn, &no_esc);
+                    aot_x86_ir::passes::fresh_alloc_provenance::run(v2_fn, &v2_allocators, &no_esc);
                     aot_x86_ir::passes::tso_relax::run(v2_fn, v2_tso_cfg);
                 }
             }
@@ -1128,6 +1162,7 @@ fn run() -> Result<(), String> {
         v2_emit_opts: v2_emit_opts_opt.as_ref(),
         v2_fast_callees: &v2_fast_callees,
         v2_callee_no_escape: &v2_callee_no_escape,
+        v2_allocators: &v2_allocators,
         v2_sharded_allowed_rvas: v2_sharded_allowed_rvas.as_ref(),
         fast_specs: &fast_specs,
         fast_callees: &fast_callees,
@@ -1679,6 +1714,7 @@ struct ShardCompileContext<'a> {
     v2_emit_opts: Option<&'a aot_llvm_v2::EmitOptions>,
     v2_fast_callees: &'a BTreeMap<u64, aot_llvm_v2::V2FastCallee>,
     v2_callee_no_escape: &'a BTreeMap<u64, u16>,
+    v2_allocators: &'a aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet,
     v2_sharded_allowed_rvas: Option<&'a BTreeSet<u32>>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
     fast_callees: &'a BTreeMap<u64, (String, aot_cfg::FastAbiSpec)>,
@@ -1888,11 +1924,12 @@ fn compile_shard(
                             lcfg,
                             ctx.v2_rodata_slices,
                         ) {
-                            aot_x86_ir::passes::run_pipeline_with_context(
+                            aot_x86_ir::passes::run_pipeline_with_full_context(
                                 &mut v2_fn,
                                 tcfg,
                                 ctx.v2_callee_no_escape,
                                 &lcfg.rdata_ranges,
+                                ctx.v2_allocators,
                             );
                             if let Ok((fn_ir, intrs, needs_deopt)) =
                                 aot_llvm_v2::emit_guest_context_function_ir_with_callees(
@@ -2189,7 +2226,7 @@ fn compile_shard(
             }
             ir.push_str(&ext_decls);
             emit_llvm_declarations_with(&mut ir, true, true);
-            if ir.contains("!invariant.load !99") {
+            if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") {
                 let _ = writeln!(ir, "!99 = !{{}}");
             }
             if ir.contains("@llvm.aarch64.dmb") {
@@ -2236,7 +2273,7 @@ fn compile_shard(
             ctx.v2_direct_call_edges,
         );
         emit_llvm_declarations_with(&mut ir, !ctx.v2_deopt, !emit_ext_call_stub);
-        if ir.contains("!invariant.load !99") {
+        if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") {
             let _ = writeln!(ir, "!99 = !{{}}");
         }
         if ir.contains("@llvm.aarch64.dmb") {

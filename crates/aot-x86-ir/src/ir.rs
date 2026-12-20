@@ -321,6 +321,9 @@ impl AddrExpr {
 pub enum MemProvenance {
     /// Proven local guest stack frame (`[rsp + off]`); `escapes == false` permits `Relaxed`.
     GuestStackFrame { offset: Option<i32>, escapes: bool },
+    /// Proven fresh heap allocation (`malloc`/`calloc`/`HeapAlloc` etc.) before escape;
+    /// `escapes == false` permits `Relaxed` for pre-publication initialization accesses (Phase 2A).
+    FreshAlloc { escapes: bool },
     /// Immutable read-only PE section (`.rdata`, jump tables, constant pools).
     ImmutableRdata { section_rva: u32 },
     /// Thread-local Win64 TEB access (`gs:[off]`).

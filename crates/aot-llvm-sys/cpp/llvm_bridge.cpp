@@ -201,7 +201,7 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
         }
     }
 
-    if (run_cross86_passes || opt_level > 0) {
+    if (true) { // Always run post-O2 TSO barrier lowering
         llvm::LoopAnalysisManager lam;
         llvm::FunctionAnalysisManager fam;
         llvm::CGSCCAnalysisManager cgam;
@@ -236,6 +236,11 @@ extern "C" C86LlvmResult c86_llvm_compile_ir_ex(
             else if (opt_level == 4) ol = llvm::OptimizationLevel::Os;
             else if (opt_level >= 5) ol = llvm::OptimizationLevel::Oz;
             mpm.addPass(pb.buildPerModuleDefaultPipeline(ol));
+        }
+        {
+            llvm::FunctionPassManager post_tso_fpm;
+            post_tso_fpm.addPass(cross86::Cross86PostO2TsoLowerPass());
+            mpm.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(post_tso_fpm)));
         }
         mpm.run(*mod, mam);
 

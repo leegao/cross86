@@ -1244,6 +1244,16 @@ pub fn build_v2_fast_callees_from_summaries(
                     if active.contains(&tva) {
                         if needs_state[&tva] { ns = true; }
                         if clobbers_state[&tva] { cs = true; }
+                        let ts = &summaries[&tva];
+                        if !is_same_guest_page_span(
+                            (s.guest_page_start, s.guest_page_end),
+                            (ts.guest_page_start, ts.guest_page_end),
+                        ) {
+                            // Unknown #133C: cross-page _v2fast calls emit a lightweight
+                            // runtime smc_epoch guard with a cold @__c86_ext_call fallback.
+                            ns = true;
+                            cs = true;
+                        }
                     }
                 }
                 if ns && !needs_state[&va] {

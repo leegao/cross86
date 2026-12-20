@@ -400,6 +400,7 @@ pub const fn is_inherently_relaxable(prov: MemProvenance) -> bool {
     matches!(
         prov,
         MemProvenance::GuestStackFrame { escapes: false, .. }
+            | MemProvenance::FreshAlloc { escapes: false }
             | MemProvenance::ImmutableRdata { .. }
             | MemProvenance::ThreadLocalGs
     )
