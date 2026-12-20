@@ -111,60 +111,93 @@ pub fn run(func: &mut X86Function) -> usize {
         }
     }
 
-    // 3. Escape detection: does any stack-derived value escape to a call or memory store value?
+    // 3. Flow-sensitive escape detection (Unknown #127):
+    //    Compute forward reachability of stack-pointer escape instructions from entry.
+    //    Before ANY escape instruction is reachable (e.g. function prologue register saves
+    //    and pre-call local variable initialization), slots strictly inside this function's
+    //    newly allocated frame (`offset < 0`) are provably thread-private (`escapes = false`).
+    //    Once an escape is reachable (including across loop back-edges), all subsequent
+    //    stack accesses conservatively get `escapes = true`.
+    let is_escape_inst = |op: &X86Op| -> bool {
+        match op {
+            X86Op::Store { val, .. } => stack_ptrs.contains_key(val),
+            X86Op::CallDirect { in_gprs, .. } => in_gprs
+                .iter()
+                .any(|(g, a)| !matches!(g, Gpr::Rsp | Gpr::Rbp) && stack_ptrs.contains_key(a)),
+            X86Op::CallExternal { target, deopt, .. } => {
+                stack_ptrs.contains_key(target)
+                    || deopt.live_gprs.iter().any(|&(gpr, v)| {
+                        matches!(gpr, Gpr::Rcx | Gpr::Rdx | Gpr::R8 | Gpr::R9 | Gpr::Rax)
+                            && stack_ptrs.contains_key(&v)
+                    })
+            }
+            _ => false,
+        }
+    };
+
+    let n_blocks = func.blocks.len();
+    let mut id_to_idx: BTreeMap<crate::ir::BlockId, usize> = BTreeMap::new();
+    for (idx, b) in func.blocks.iter().enumerate() {
+        id_to_idx.insert(b.id, idx);
+    }
+    let mut block_has_escape = vec![false; n_blocks];
     let mut frame_escapes = false;
-    for b in &func.blocks {
-        for inst in &b.insts {
-            match &inst.op {
-                X86Op::Store { val, .. } => {
-                    if stack_ptrs.contains_key(val) {
-                        frame_escapes = true;
-                    }
+    for (idx, b) in func.blocks.iter().enumerate() {
+        if b.insts.iter().any(|i| is_escape_inst(&i.op)) {
+            block_has_escape[idx] = true;
+            frame_escapes = true;
+        }
+    }
+
+    let mut escaped_in = vec![false; n_blocks];
+    let mut escaped_out = block_has_escape.clone();
+    if frame_escapes {
+        let mut flow_changed = true;
+        while flow_changed {
+            flow_changed = false;
+            for (idx, b) in func.blocks.iter().enumerate() {
+                if !escaped_out[idx] {
+                    continue;
                 }
-                X86Op::CallDirect { in_gprs, .. } => {
-                    // Win64 RSP is always live across calls, but passing a stack-slot address
-                    // (e.g. `lea rcx, [rsp+0x20]`) as an argument allows the callee to alias
-                    // our local frame or publish it to another thread.
-                    if in_gprs.iter().any(|(g, a)| !matches!(g, Gpr::Rsp | Gpr::Rbp) && stack_ptrs.contains_key(a)) {
-                        frame_escapes = true;
-                    }
-                }
-                X86Op::CallExternal { target, .. } => {
-                    if stack_ptrs.contains_key(target) {
-                        frame_escapes = true;
-                    }
-                    // External Win32 calls can inspect stack slots if any pointer was passed;
-                    // conservative: any Lea of stack slot passed in deopt live_gprs (other than Rsp)
-                    // marks the frame escaping.
-                    // Under Win64 ABI, external/indirect calls receive pointer arguments in
-                    // RCX/RDX/R8/R9 (or RAX for varargs/chkstk, or stack memory caught by Store).
-                    // Callee-saved frame pointers (RBP, RBX, etc.) live across the call in
-                    // `deopt.live_gprs` do not escape the stack frame.
-                    if let X86Op::CallExternal { deopt, .. } = &inst.op {
-                        for &(gpr, v) in &deopt.live_gprs {
-                            if matches!(gpr, Gpr::Rcx | Gpr::Rdx | Gpr::R8 | Gpr::R9 | Gpr::Rax)
-                                && stack_ptrs.contains_key(&v)
-                            {
-                                frame_escapes = true;
+                let succs = b.term.successors();
+                for s in succs {
+                    if let Some(&s_idx) = id_to_idx.get(&s) {
+                        if !escaped_in[s_idx] {
+                            escaped_in[s_idx] = true;
+                            if !escaped_out[s_idx] {
+                                escaped_out[s_idx] = true;
                             }
+                            flow_changed = true;
                         }
                     }
                 }
-                _ => {}
             }
         }
     }
 
     // 4. Tag stack-derived Load/Store instructions.
     let mut tagged = 0;
-    for b in &mut func.blocks {
+    for (idx, b) in func.blocks.iter_mut().enumerate() {
+        let mut cur_escaped = escaped_in[idx];
         for inst in &mut b.insts {
+            let inst_escapes = is_escape_inst(&inst.op);
             let (addr, prov) = match &mut inst.op {
-                X86Op::Load { addr, prov, .. } | X86Op::Store { addr, prov, .. } | X86Op::LoadScalarFp { addr, prov, .. } | X86Op::StoreScalarFp { addr, prov, .. } => (addr, prov),
-                _ => continue,
+                X86Op::Load { addr, prov, .. }
+                | X86Op::Store { addr, prov, .. }
+                | X86Op::LoadScalarFp { addr, prov, .. }
+                | X86Op::StoreScalarFp { addr, prov, .. } => (addr, prov),
+                _ => {
+                    if inst_escapes {
+                        cur_escaped = true;
+                    }
+                    continue;
+                }
             };
             if addr.seg_gs {
                 *prov = MemProvenance::ThreadLocalGs;
+                if inst_escapes {
+                    cur_escaped = true;
+                }
                 continue;
             }
             if let Some(base) = addr.base {
@@ -178,12 +211,26 @@ pub fn run(func: &mut X86Function) -> usize {
                                 .and_then(|s| i32::try_from(s).ok())
                         })
                     };
+                    // A local frame slot (`final_off < 0`) accessed strictly before any
+                    // stack-pointer escape is reachable is provably thread-private.
+                    // Caller stack slots (`>= 0`) or unknown offsets (`None`) remain
+                    // governed by `frame_escapes` when `cur_escaped` or conservative.
+                    let slot_escapes = if !frame_escapes {
+                        false
+                    } else if !cur_escaped && matches!(final_off, Some(off) if off < 0) {
+                        false
+                    } else {
+                        true
+                    };
                     *prov = MemProvenance::GuestStackFrame {
                         offset: final_off,
-                        escapes: frame_escapes,
+                        escapes: slot_escapes,
                     };
                     tagged += 1;
                 }
+            }
+            if inst_escapes {
+                cur_escaped = true;
             }
         }
     }

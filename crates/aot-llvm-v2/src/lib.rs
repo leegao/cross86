@@ -256,6 +256,10 @@ struct Emitter {
     needed_intrinsics: BTreeSet<String>,
     needs_deopt_decl: bool,
     call_sources: BTreeMap<ValueId, CallResultSource>,
+    /// When `Some(base)`, `%rip_anchor = asm("", "=r,0")(%image_slide + base)`
+    /// is hoisted once in `bb0` so RIP-relative addresses and call return
+    /// addresses use small deltas instead of repeating 33-bit PE VAs (Unknown #127).
+    rip_anchor_base: Option<u64>,
 }
 
 impl Emitter {
@@ -268,6 +272,23 @@ impl Emitter {
             needed_intrinsics: BTreeSet::new(),
             needs_deopt_decl: false,
             call_sources: BTreeMap::new(),
+            rip_anchor_base: None,
+        }
+    }
+
+    fn emit_rip_va(&mut self, va: u64) -> String {
+        if let Some(anchor_base) = self.rip_anchor_base {
+            let delta = (va as i64).wrapping_sub(anchor_base as i64);
+            if delta == 0 {
+                return "%rip_anchor".to_string();
+            }
+            let t = self.next_tmp();
+            let _ = writeln!(self.ir, "  {t} = add i64 %rip_anchor, {delta}");
+            t
+        } else {
+            let t = self.next_tmp();
+            let _ = writeln!(self.ir, "  {t} = add i64 %image_slide, {}", va as i64);
+            t
         }
     }
 
@@ -281,10 +302,16 @@ impl Emitter {
         // Compute 64-bit integer address: base + index*scale + disp (plus %gs_base if seg_gs)
         let mut cur: Option<String> = None;
 
+        let mut effective_disp = addr.disp;
         if addr.seg_gs {
             cur = Some("%gs_base".to_string());
         } else if addr.rip_rel {
-            cur = Some("%image_slide".to_string());
+            if let Some(anchor_base) = self.rip_anchor_base {
+                cur = Some("%rip_anchor".to_string());
+                effective_disp = addr.disp.wrapping_sub(anchor_base as i64);
+            } else {
+                cur = Some("%image_slide".to_string());
+            }
         }
 
         if let Some(b) = addr.base {
@@ -321,7 +348,7 @@ impl Emitter {
             };
         }
 
-        let int_addr = match (cur, addr.disp) {
+        let int_addr = match (cur, effective_disp) {
             (None, d) => {
                 let t = self.next_tmp();
                 let _ = writeln!(self.ir, "  {t} = add i64 0, {d}");
@@ -732,16 +759,16 @@ fn emit_ir_impl(
     }
 
     let mut uses_gs = false;
-    let mut uses_rip_rel = false;
+    let mut rip_rel_count: usize = 0;
     for b in &func.blocks {
         for inst in &b.insts {
             match &inst.op {
                 X86Op::CallExternal { .. } => {
-                    uses_rip_rel = true;
+                    rip_rel_count += 1;
                 }
                 X86Op::CallDirect { target_va, .. } => {
                     if !v2_fast_callees.contains_key(target_va) {
-                        uses_rip_rel = true;
+                        rip_rel_count += 2;
                     }
                 }
                 X86Op::Load { addr, .. }
@@ -752,11 +779,18 @@ fn emit_ir_impl(
                 | X86Op::AtomicCmpxchg { addr, .. }
                 | X86Op::AtomicXadd { addr, .. } => {
                     if addr.seg_gs { uses_gs = true; }
-                    if addr.rip_rel { uses_rip_rel = true; }
+                    if addr.rip_rel { rip_rel_count += 1; }
                 }
                 _ => {}
             }
         }
+    }
+    let uses_rip_rel = rip_rel_count > 0;
+    if rip_rel_count >= 2 && func.entry_rip >= 0x1_0000 {
+        // Anchor to the 4 KB page containing `func.entry_rip` so all intra-function
+        // call return addresses fit in a single 12-bit AArch64 `add` immediate, and
+        // same-image RIP-relative data accesses drop their upper 32-bit `movk`.
+        em.rip_anchor_base = Some(func.entry_rip & !0xFFF);
     }
 
     match mode {
@@ -964,6 +998,12 @@ fn emit_ir_impl(
             if uses_rip_rel {
                 let _ = writeln!(em.ir, "  %p_sl = getelementptr inbounds i64, ptr %state, i64 21");
                 let _ = writeln!(em.ir, "  %image_slide = load i64, ptr %p_sl, align 8");
+            }
+        }
+        if b.id == BlockId(0) {
+            if let Some(anchor_base) = em.rip_anchor_base {
+                let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
+                let _ = writeln!(em.ir, "  %rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)");
             }
         }
 
@@ -2876,9 +2916,8 @@ fn emit_ir_impl(
                         );
                     } else if has_state_ptr {
                         em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
-                        let ra_v = em.next_tmp();
+                        let ra_v = em.emit_rip_va(*next_rip);
                         let ra_p = em.next_tmp();
-                        let _ = writeln!(em.ir, "  {ra_v} = add i64 %image_slide, {}", *next_rip as i64);
                         let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                         let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                         for &(g, v) in in_gprs {
@@ -2903,8 +2942,7 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
                             let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
                         }
-                        let tgt = em.next_tmp();
-                        let _ = writeln!(em.ir, "  {tgt} = add i64 %image_slide, {}", *target_va as i64);
+                        let tgt = em.emit_rip_va(*target_va);
                         if let Some(eh) = &opts.eh_spec {
                             if let Some(site) = eh.find_site(inst.guest_rip) {
                                 local_split_idx += 1;
@@ -2960,10 +2998,9 @@ fn emit_ir_impl(
                     em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
                     let rsp_pre = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rsp).map(|(_, v)| *v).unwrap();
                     let rsp_call = em.next_tmp();
-                    let ra_v = em.next_tmp();
-                    let ra_p = em.next_tmp();
                     let _ = writeln!(em.ir, "  {rsp_call} = sub i64 {}, 8", val_name(rsp_pre));
-                    let _ = writeln!(em.ir, "  {ra_v} = add i64 %image_slide, {}", *next_rip as i64);
+                    let ra_v = em.emit_rip_va(*next_rip);
+                    let ra_p = em.next_tmp();
                     let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                     let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                     for &(g, v) in &deopt.live_gprs {

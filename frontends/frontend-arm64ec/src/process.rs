@@ -384,6 +384,13 @@ fn platform_process_config(is_wine: bool) -> ProcessConfig {
             runtime_capabilities: backend_aarch64::RuntimeCapabilities {
                 callret_guard_pages: true,
                 interrupt_polling: true,
+                // Unknown #126: Under Wine Hangover 11.16 ARM64EC, NtContinueNative
+                // clobbers volatile q0 (guest XMM0) when resuming from a SIGBUS
+                // alignment fault on unaligned stlr/ldar (e.g. ZSTD_createDCtx's
+                // movq $0, 0x75fc(%rax) between pxor %xmm0,%xmm0 and movups %xmm0, 0x75e8(%rax)).
+                // Keep dynamic unaligned TSO patching enabled on native Windows,
+                // and emit unaligned-safe barriered TSO stores/loads under Wine.
+                dynamic_unaligned_tso_patches: !is_wine,
                 ..backend_aarch64::RuntimeCapabilities::default()
             },
             guest_abi: backend_aarch64::GuestAbiOptions {
