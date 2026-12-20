@@ -1,9 +1,10 @@
-name: AOT Benchmark (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2)
+name: AOT Benchmark (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2 vs aot-llvmv2-O2-android2020)
 
 # Benchmarks a Windows test .exe when compiled and executed under:
 #   - aot-jit (`--backend=aot-jit`)
 #   - aot-llvm-O2 (`--backend=llvm --opt=2`)
 #   - aot-llvmv2-O2 (`--backend=v2 --opt=2`)
+#   - aot-llvmv2-O2-android2020 (`--backend=v2 --opt=2 --target-profile=android-2020`)
 #
 # All modes are executed sequentially on the same `ubuntu-24.04-arm` runner
 # to eliminate cross-runner variance, and a side-by-side comparison table
@@ -201,12 +202,19 @@ jobs:
           - mode: aot-jit
             backend: aot-jit
             opt_level: 2
+            target_profile: generic
           - mode: aot-llvm-O2
             backend: llvm
             opt_level: 2
+            target_profile: generic
           - mode: aot-llvmv2-O2
             backend: v2
             opt_level: 2
+            target_profile: generic
+          - mode: aot-llvmv2-O2-android2020
+            backend: v2
+            opt_level: 2
+            target_profile: android-2020
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -281,19 +289,20 @@ jobs:
           MODE: ${{ matrix.mode }}
           AOT_BACKEND: ${{ matrix.backend }}
           OPT_LEVEL: ${{ matrix.opt_level }}
+          TARGET_PROFILE: ${{ matrix.target_profile }}
           TSO_MODE: ${{ inputs.tso_mode || 'strict' }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
           START_NS=$(date +%s%N)
-          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--tso-mode=${TSO_MODE}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--target-profile=${TARGET_PROFILE}" "--tso-mode=${TSO_MODE}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           END_NS=$(date +%s%N)
           COMPILE_MS=$(( (END_NS - START_NS) / 1000000 ))
           COMPILE_SEC=$(awk "BEGIN {printf \"%.3f\", $COMPILE_MS / 1000}")
           DLL_BYTES=$(stat -c%s "game/${EXE_NAME}.aot.dll")
           echo "${COMPILE_SEC}" > "game/compile_seconds_${MODE}.txt"
           echo "${DLL_BYTES}" > "game/dll_bytes_${MODE}.txt"
-          echo "Compiled (${MODE}, tso=${TSO_MODE}) in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
+          echo "Compiled (${MODE}, profile=${TARGET_PROFILE}, tso=${TSO_MODE}) in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
           python3 scripts/check_arm64ec_regs.py game/*.obj
           rm -f game/*.obj game/*.rsp game/*.o
 
@@ -309,7 +318,7 @@ jobs:
           retention-days: 7
 
   benchmark:
-    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2)
+    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2 vs aot-llvmv2-O2-android2020)
     needs: [build-aot-compiler, aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
@@ -377,6 +386,12 @@ jobs:
           name: benchmark-aot-aot-llvmv2-O2
           path: aot_artifacts/aot-llvmv2-O2
 
+      - name: Download aot-llvmv2-O2-android2020 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: benchmark-aot-aot-llvmv2-O2-android2020
+          path: aot_artifacts/aot-llvmv2-O2-android2020
+
       - name: Fetch and unpack DroidDeck-Proton 11-11.9
         run: |
           PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
@@ -434,7 +449,7 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run benchmarks (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2)
+      - name: Run benchmarks (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2 vs aot-llvmv2-O2-android2020)
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -506,6 +521,7 @@ jobs:
           run_mode "aot-jit"
           run_mode "aot-llvm-O2"
           run_mode "aot-llvmv2-O2"
+          run_mode "aot-llvmv2-O2-android2020"
 
           kill "$XVFB_PID" 2>/dev/null || true
 
@@ -525,7 +541,7 @@ jobs:
           exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
           tso_mode = os.environ["TSO_MODE"]
-          modes = ["aot-jit", "aot-llvm-O2", "aot-llvmv2-O2"]
+          modes = ["aot-jit", "aot-llvm-O2", "aot-llvmv2-O2", "aot-llvmv2-O2-android2020"]
           results = {}
 
           for mode in modes:
@@ -563,12 +579,15 @@ jobs:
           jit_med = results["aot-jit"]["median"]
           llvm_med = results["aot-llvm-O2"]["median"]
           llvmv2_med = results["aot-llvmv2-O2"]["median"]
+          android2020_med = results["aot-llvmv2-O2-android2020"]["median"]
           print("")
           if llvm_med > 0:
               print(f"**Median runtime ratio (`aot-jit` / `aot-llvm-O2`):** `{jit_med / llvm_med:.3f}x`")
               print(f"**Median runtime ratio (`aot-llvmv2-O2` / `aot-llvm-O2`):** `{llvmv2_med / llvm_med:.3f}x`")
+              print(f"**Median runtime ratio (`aot-llvmv2-O2-android2020` / `aot-llvm-O2`):** `{android2020_med / llvm_med:.3f}x`")
           if llvmv2_med > 0:
               print(f"**Median runtime ratio (`aot-jit` / `aot-llvmv2-O2`):** `{jit_med / llvmv2_med:.3f}x`")
+              print(f"**Median runtime ratio (`aot-llvmv2-O2-android2020` / `aot-llvmv2-O2`):** `{android2020_med / llvmv2_med:.3f}x`")
 
           # Unknown #120 fix: for time-bounded benchmarks like `zstd -b3 -i2` (which always
           # run for fixed wall-clock seconds per phase), parse internal throughput metrics

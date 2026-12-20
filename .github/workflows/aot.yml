@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       backend:
-        description: AOT compiler backend (both = llvm + aot-jit, aot-jit = fast aarch64-codegen, llvm = LLVM 21)
+        description: AOT compiler backend (both = llvm(v2) + aot-jit, aot-jit = fast aarch64-codegen, llvm = LLVM 21 v2 backend)
         required: false
         default: both
         type: choice
@@ -213,7 +213,11 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
-          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          CLI_BACKEND="$AOT_BACKEND"
+          if [[ "$AOT_BACKEND" == "llvm" ]]; then
+            CLI_BACKEND="v2"
+          fi
+          ./cross86_aot --keep-objs "--backend=${CLI_BACKEND}" "--opt=${OPT_LEVEL}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           ls -lh "game/${EXE_NAME}.aot.dll"
           python3 scripts/check_arm64ec_regs.py game/*.obj
           rm -f game/*.obj game/*.rsp game/*.o
