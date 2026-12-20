@@ -28,6 +28,10 @@ pub struct V2FastCallee {
     pub entry_xmms: Vec<Xmm>,
     pub out_gprs: Vec<Gpr>,
     pub out_xmms: Vec<Xmm>,
+    /// Phase 2A Tier 2: bitmask of `Gpr` parameters (`1u16 << (gpr as u8)`) proven
+    /// never to escape (stored to memory, passed to an escaping/external call, or
+    /// returned in a different register) anywhere inside this callee or its transitive callees.
+    pub no_escape_gprs: u16,
 }
 
 /// Compute the inclusive 4 KiB guest page range `(min_page, max_page)` covered by `func`.
@@ -155,6 +159,12 @@ pub struct FnSummary {
     /// `CallDirect` targets whose `CallResultGpr(_, g)` can reach `Ret.out_gprs` for `g`.
     ret_gpr_call_deps: Vec<(Gpr, u64)>,
     ret_xmm_call_deps: Vec<(Xmm, u64)>,
+    /// Phase 2A Tier 2: bitmask of `EntryGpr(g)` values that locally escape inside this function.
+    local_escape_gprs: u16,
+    /// Phase 2A Tier 2: `(callee_va, callee_gpr, caller_entry_gpr_mask)` edges where passing
+    /// `caller_entry_gpr_mask` in `callee_gpr` causes those caller GPRs to escape iff `callee_gpr`
+    /// escapes in `callee_va`.
+    call_escape_deps: Vec<(u64, Gpr, u16)>,
 }
 
 enum DefKind<'a> {
@@ -682,6 +692,163 @@ fn find_saved_callee_slots(
     (saved_gpr_slots, saved_xmm_slots, prologue_bb_idx, gpr_save_insts, xmm_save_insts)
 }
 
+
+/// Phase 2A Tier 2: Sound intraprocedural taint/escape summary for `EntryGpr(g)`.
+///
+/// Returns `(local_escape_gprs, call_escape_deps)` where:
+/// - bit `g as u8` in `local_escape_gprs` is 1 iff a value derived from `EntryGpr(g)`
+///   may be stored into memory, passed to an external call, exposed to a deopt exit,
+///   or returned to the caller in a modified/different register.
+/// - `(target_va, callee_gpr, caller_mask)` in `call_escape_deps` records that `caller_mask`
+///   flows into `callee_gpr` at a `CallDirect` to `target_va`.
+fn compute_local_gpr_escapes(
+    func: &X86Function,
+    defs: &HashMap<ValueId, DefKind<'_>>,
+    call_in_gprs: &HashMap<ValueId, &[(Gpr, ValueId)]>,
+    saved_gpr_slots: &HashMap<i32, Gpr>,
+) -> (u16, Vec<(u64, Gpr, u16)>) {
+    let mut taint: HashMap<ValueId, u16> = HashMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                let mut m = 0u16;
+                for &(_, iv) in &phi.incoming {
+                    if let Some(&tm) = taint.get(&iv) {
+                        m |= tm;
+                    }
+                }
+                if m != 0 && taint.get(&phi.dst).copied().unwrap_or(0) != m {
+                    let prev = taint.get(&phi.dst).copied().unwrap_or(0);
+                    if (prev | m) != prev {
+                        taint.insert(phi.dst, prev | m);
+                        changed = true;
+                    }
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                let m = match &inst.op {
+                    X86Op::EntryGpr(g) => 1u16 << (*g as u8),
+                    X86Op::Copy(_, src) => taint.get(src).copied().unwrap_or(0),
+                    X86Op::Lea(addr) => {
+                        let bm = addr.base.and_then(|v| taint.get(&v).copied()).unwrap_or(0);
+                        let im = addr.index.and_then(|(v, _)| taint.get(&v).copied()).unwrap_or(0);
+                        bm | im
+                    }
+                    X86Op::Alu { lhs, rhs, .. } => {
+                        let lm = taint.get(lhs).copied().unwrap_or(0);
+                        let rm = rhs.and_then(|v| taint.get(&v).copied()).unwrap_or(0);
+                        lm | rm
+                    }
+                    X86Op::Select { true_val, false_val, .. } => {
+                        taint.get(true_val).copied().unwrap_or(0)
+                            | taint.get(false_val).copied().unwrap_or(0)
+                    }
+                    X86Op::CallResultGpr { call_id, .. } => {
+                        // Conservatively propagate taint from all non-RSP/RBP call args.
+                        call_in_gprs.get(call_id).map_or(0, |args| {
+                            args.iter()
+                                .filter(|&&(g, _)| !matches!(g, Gpr::Rsp | Gpr::Rbp))
+                                .fold(0u16, |acc, &(_, v)| acc | taint.get(&v).copied().unwrap_or(0))
+                        })
+                    }
+                    _ => 0,
+                };
+                if m != 0 {
+                    let prev = taint.get(&dst).copied().unwrap_or(0);
+                    if (prev | m) != prev {
+                        taint.insert(dst, prev | m);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let get_t = |v: &ValueId| taint.get(v).copied().unwrap_or(0);
+    let mut local_escape_gprs = 0u16;
+    let mut call_escape_deps: Vec<(u64, Gpr, u16)> = Vec::new();
+
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match &inst.op {
+                X86Op::Store { val, .. } => {
+                    // Only the stored value escapes; dereferencing `addr` does not publish the pointer.
+                    local_escape_gprs |= get_t(val);
+                }
+                X86Op::AtomicCmpxchg { expected, desired, .. } => {
+                    local_escape_gprs |= get_t(expected) | get_t(desired);
+                }
+                X86Op::AtomicXadd { delta: val, .. }
+                | X86Op::AtomicXchg { val, .. }
+                | X86Op::RepStos { val, .. } => {
+                    local_escape_gprs |= get_t(val);
+                }
+                X86Op::CallExternal { target, deopt, .. } => {
+                    local_escape_gprs |= get_t(target);
+                    for &(g, v) in &deopt.live_gprs {
+                        if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                            local_escape_gprs |= get_t(&v);
+                        }
+                    }
+                }
+                X86Op::CallDirect { target_va, in_gprs, .. } => {
+                    for &(cg, v) in in_gprs {
+                        if !matches!(cg, Gpr::Rsp | Gpr::Rbp) {
+                            let m = get_t(&v);
+                            if m != 0 {
+                                call_escape_deps.push((*target_va, cg, m));
+                            }
+                        }
+                    }
+                }
+                X86Op::DeoptExit { deopt, .. } => {
+                    for &(g, v) in &deopt.live_gprs {
+                        if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                            local_escape_gprs |= get_t(&v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        match &b.term {
+            Terminator::Ret { out_gprs, .. } => {
+                for &(out_g, v) in out_gprs {
+                    if matches!(out_g, Gpr::Rsp | Gpr::Rbp) {
+                        continue;
+                    }
+                    // Unchanged passthrough or proven prologue callee-saved restore does not escape.
+                    let unchanged = trace_direct_entry_gpr(v, defs) == Some(out_g)
+                        || matches!(
+                            defs.get(&v),
+                            Some(DefKind::Inst(X86Op::Load {
+                                ty: MemType::I64,
+                                prov: MemProvenance::GuestStackFrame { offset: Some(off), .. },
+                                ..
+                            })) if saved_gpr_slots.get(off) == Some(&out_g)
+                        );
+                    if !unchanged {
+                        local_escape_gprs |= get_t(&v);
+                    }
+                }
+            }
+            Terminator::Deopt { deopt, .. } => {
+                for &(g, v) in &deopt.live_gprs {
+                    if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                        local_escape_gprs |= get_t(&v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (local_escape_gprs, call_escape_deps)
+}
+
 /// Extracts compact `FnSummary` metadata from a lifted `X86Function` so the full IR can be dropped immediately.
 pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String>) -> Option<FnSummary> {
     let sym = sym.into();
@@ -967,6 +1134,8 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
         }
     }
 
+    let (local_escape_gprs, call_escape_deps) =
+        compute_local_gpr_escapes(func, &defs, &call_in_gprs, &saved_gpr_slots);
     let (guest_page_start, guest_page_end) = function_guest_page_span(func);
     Some(FnSummary {
         sym,
@@ -985,6 +1154,8 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
         all_entry_xmms,
         ret_gpr_call_deps,
         ret_xmm_call_deps,
+        local_escape_gprs,
+        call_escape_deps,
     })
 }
 
@@ -1017,6 +1188,7 @@ pub fn build_v2_fast_callees_from_summaries(
         let mut mod_xmms: BTreeMap<u64, BTreeSet<Xmm>> = BTreeMap::new();
         let mut need_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
         let mut need_xmms: BTreeMap<u64, BTreeSet<Xmm>> = BTreeMap::new();
+        let mut escape_gprs: BTreeMap<u64, u16> = BTreeMap::new();
 
         for &va in &active {
             let s = &summaries[&va];
@@ -1026,6 +1198,7 @@ pub fn build_v2_fast_callees_from_summaries(
             let mut mx = s.local_mod_xmms.clone();
             let mut ng = s.local_need_gprs.clone();
             let mut nx = s.local_need_xmms.clone();
+            let mut eg = s.local_escape_gprs;
             for &tva in &s.direct_callees {
                 if !active.contains(&tva) {
                     // Fallback to `@__c86_ext_call`: needs & clobbers `%state` and all entry regs.
@@ -1043,6 +1216,11 @@ pub fn build_v2_fast_callees_from_summaries(
                             mx.insert(x);
                         }
                     }
+                    for &(dep_va, _, caller_mask) in &s.call_escape_deps {
+                        if dep_va == tva {
+                            eg |= caller_mask;
+                        }
+                    }
                 }
             }
             needs_state.insert(va, ns);
@@ -1051,6 +1229,7 @@ pub fn build_v2_fast_callees_from_summaries(
             mod_xmms.insert(va, mx);
             need_gprs.insert(va, ng);
             need_xmms.insert(va, nx);
+            escape_gprs.insert(va, eg);
         }
 
         let mut changed = true;
@@ -1125,6 +1304,18 @@ pub fn build_v2_fast_callees_from_summaries(
                     need_xmms.get_mut(&va).unwrap().extend(add_nx);
                     changed = true;
                 }
+                // Propagate escape_gprs from callees (Phase 2A Tier 2)
+                let mut add_eg = 0u16;
+                for &(tva, cg, caller_mask) in &s.call_escape_deps {
+                    if active.contains(&tva) && (escape_gprs[&tva] & (1u16 << (cg as u8))) != 0 {
+                        add_eg |= caller_mask;
+                    }
+                }
+                let cur_eg = escape_gprs[&va];
+                if (cur_eg | add_eg) != cur_eg {
+                    escape_gprs.insert(va, cur_eg | add_eg);
+                    changed = true;
+                }
             }
         }
 
@@ -1156,6 +1347,7 @@ pub fn build_v2_fast_callees_from_summaries(
                         entry_xmms: need_xmms[&va].iter().copied().collect(),
                         out_gprs: mod_gprs[&va].iter().copied().collect(),
                         out_xmms: mod_xmms[&va].iter().copied().collect(),
+                        no_escape_gprs: !escape_gprs[&va],
                     },
                 );
             }
@@ -1210,5 +1402,36 @@ mod tests {
         assert!(!is_same_guest_page_span((0x140001, 0x140001), (0x140002, 0x140002)));
         // Callee starts on caller's page but spills into next page -> cross-page!
         assert!(!is_same_guest_page_span((0x140001, 0x140001), (0x140001, 0x140002)));
+    }
+
+    #[test]
+    fn test_phase2a_tier2_fast_abi_no_escape_gprs_fixpoint() {
+        // Leaf helper A (0x140002000): mov eax, [rcx]; add eax, [rdx]; ret
+        // Dereferences RCX and RDX without storing them -> both RCX and RDX are no-escape!
+        let leaf_ok: &[u8] = &[
+            0x8b, 0x01,       // mov eax, [rcx]
+            0x03, 0x02,       // add eax, [rdx]
+            0xc3,             // ret
+        ];
+        // Leaf helper B (0x140002100): mov [rdx], rcx; ret
+        // Stores RCX into [RDX] -> RCX escapes, RDX does NOT escape!
+        let leaf_esc: &[u8] = &[
+            0x48, 0x89, 0x0a, // mov [rdx], rcx
+            0xc3,             // ret
+        ];
+        let mut fa = lift_function("leaf_ok", 0x140002000, leaf_ok, &LiftConfig::default()).unwrap();
+        let mut fb = lift_function("leaf_esc", 0x140002100, leaf_esc, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut fa, &TsoConfig::default());
+        run_default_pipeline(&mut fb, &TsoConfig::default());
+        let map = build_v2_fast_callees(&[
+            (0x140002000, "leaf_ok", &fa),
+            (0x140002100, "leaf_esc", &fb),
+        ]);
+        let sa = &map[&0x140002000];
+        let sb = &map[&0x140002100];
+        assert_ne!(sa.no_escape_gprs & (1u16 << (Gpr::Rcx as u8)), 0, "leaf_ok RCX must be no-escape");
+        assert_ne!(sa.no_escape_gprs & (1u16 << (Gpr::Rdx as u8)), 0, "leaf_ok RDX must be no-escape");
+        assert_eq!(sb.no_escape_gprs & (1u16 << (Gpr::Rcx as u8)), 0, "leaf_esc RCX must be marked escaping");
+        assert_ne!(sb.no_escape_gprs & (1u16 << (Gpr::Rdx as u8)), 0, "leaf_esc RDX (store dest only) must be no-escape");
     }
 }

@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use aarch64_ir::{
-    MemoryId, MemoryOperand, Opcode, StringCompareAccess, StringRepeat, StringScanAccess, Type,
-    ValueId,
+    ElementSize, MemoryId, MemoryOperand, Opcode, StringCompareAccess, StringRepeat,
+    StringScanAccess, Type, ValueId, VectorElementMemory,
 };
 
 use crate::ctx::LlvmEmitCtx;
@@ -98,6 +98,47 @@ pub(crate) fn try_lower_memory(
                             let r64 = ctx.zext_from(&val_t, mem_bits);
                             ctx.store_res(iid, i as u16, &r64);
                         }
+                    }
+
+                    Opcode::LoadVectorElement => {
+                        // LoadVectorElement(vector, base, index) -> (value)
+                        let elem = VectorElementMemory::decode(aux)
+                            .ok_or_else(|| format!("bad VectorElementMemory {aux:#x}"))?;
+                        let lane = elem.lane();
+                        let (n, w) = match lane.element() {
+                            ElementSize::I8 => (16u32, 8u32),
+                            ElementSize::I16 => (8, 16),
+                            ElementSize::I32 => (4, 32),
+                            ElementSize::I64 => (2, 64),
+                        };
+                        let idx = lane.index();
+                        let mem_bytes = w / 8;
+                        let mem_aux = elem.address().encode();
+                        let is_relaxed = is_relaxed_mem_access(ctx, mem_aux);
+                        let is_imm_rdata = ctx.is_immutable_rdata_addr(&ops[1..], mem_aux, mem_bytes as i64)
+                            || ctx.is_immutable_load_ip(iid);
+                        let addr = ctx.compute_mem_addr(&ops[1..], mem_aux, mem_bytes as i64);
+                        let ptr_t = ctx.next_tmp();
+                        writeln!(ctx.ir, "  {ptr_t} = inttoptr i64 {addr} to ptr").unwrap();
+                        let val_t = ctx.next_tmp();
+                        if is_relaxed {
+                            writeln!(ctx.ir, "  {val_t} = load i{w}, ptr {ptr_t}, align 1").unwrap();
+                        } else if is_imm_rdata {
+                            writeln!(ctx.ir, "  {val_t} = load i{w}, ptr {ptr_t}, align 1, !cross86.immutable_rdata !1").unwrap();
+                        } else if w == 8 {
+                            writeln!(ctx.ir, "  {val_t} = load atomic i8, ptr {ptr_t} acquire, align 1").unwrap();
+                        } else {
+                            writeln!(ctx.ir, "  {val_t} = load i{w}, ptr {ptr_t}, align 1").unwrap();
+                            writeln!(ctx.ir, "  fence acquire").unwrap();
+                        }
+                        let base_vec = ctx.load_vec(ops[0]);
+                        let bc = ctx.next_tmp();
+                        let ins = ctx.next_tmp();
+                        let out = ctx.next_tmp();
+                        writeln!(ctx.ir, "  {bc} = bitcast <2 x i64> {base_vec} to <{n} x i{w}>").unwrap();
+                        writeln!(ctx.ir, "  {ins} = insertelement <{n} x i{w}> {bc}, i{w} {val_t}, i32 {idx}").unwrap();
+                        writeln!(ctx.ir, "  {out} = bitcast <{n} x i{w}> {ins} to <2 x i64>").unwrap();
+                        ctx.store_vec_res(iid, 0, &out);
                     }
 
                     Opcode::StoreMem => {

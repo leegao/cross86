@@ -2167,8 +2167,8 @@ pub fn lift_function_with_rodata(
                     builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
                 }
                 Mnemonic::Movsd
-                    if inst.op_kind(0) == OpKind::Memory
-                        && inst.op_kind(1) == OpKind::Memory
+                    if inst.op_kind(0) != OpKind::Register
+                        && inst.op_kind(1) != OpKind::Register
                         && !inst.has_rep_prefix() =>
                 {
                     if !df_known_zero {
@@ -2313,10 +2313,16 @@ pub fn lift_function_with_rodata(
                     builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
                     builder.cur_gpr.insert(Gpr::Rcx, zero);
                 }
-                Mnemonic::Movsb if inst.has_rep_prefix() => {
+                Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsq if inst.has_rep_prefix() => {
                     if !df_known_zero {
                         return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
                     }
+                    let (elem_w, shift) = match m {
+                        Mnemonic::Movsb => (Width::W8, 0u64),
+                        Mnemonic::Movsw => (Width::W16, 1u64),
+                        Mnemonic::Movsq => (Width::W64, 3u64),
+                        _ => unreachable!(),
+                    };
                     let dst = builder.read_gpr_full(Gpr::Rdi);
                     let src_v = builder.read_gpr_full(Gpr::Rsi);
                     let cnt = builder.read_gpr_full(Gpr::Rcx);
@@ -2324,7 +2330,7 @@ pub fn lift_function_with_rodata(
                         None,
                         false,
                         X86Op::RepMovs {
-                            elem_w: Width::W8,
+                            elem_w,
                             dst,
                             src: src_v,
                             count: cnt,
@@ -2332,6 +2338,27 @@ pub fn lift_function_with_rodata(
                         },
                         rip,
                     );
+                    let bytes_cnt = if shift == 0 {
+                        cnt
+                    } else {
+                        let sh = builder.emit_const(Width::W64, shift, rip);
+                        builder
+                            .emit(
+                                Some(Width::W64),
+                                false,
+                                X86Op::Alu {
+                                    kind: AluKind::Shl,
+                                    width: Width::W64,
+                                    lhs: cnt,
+                                    rhs: Some(sh),
+                                    carry_in: None,
+                                    flag_needed: false,
+                                },
+                                rip,
+                            )
+                            .0
+                            .unwrap()
+                    };
                     let (new_rdi, _) = builder.emit(
                         Some(Width::W64),
                         false,
@@ -2339,7 +2366,7 @@ pub fn lift_function_with_rodata(
                             kind: AluKind::Add,
                             width: Width::W64,
                             lhs: dst,
-                            rhs: Some(cnt),
+                            rhs: Some(bytes_cnt),
                             carry_in: None,
                             flag_needed: false,
                         },
@@ -2352,7 +2379,81 @@ pub fn lift_function_with_rodata(
                             kind: AluKind::Add,
                             width: Width::W64,
                             lhs: src_v,
-                            rhs: Some(cnt),
+                            rhs: Some(bytes_cnt),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let zero = builder.emit_const(Width::W64, 0, rip);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rsi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rsi, new_rsi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, zero);
+                }
+                Mnemonic::Movsd
+                    if inst.op_kind(0) != OpKind::Register
+                        && inst.op_kind(1) != OpKind::Register
+                        && inst.has_rep_prefix() =>
+                {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let src_v = builder.read_gpr_full(Gpr::Rsi);
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::RepMovs {
+                            elem_w: Width::W32,
+                            dst,
+                            src: src_v,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let sh2 = builder.emit_const(Width::W64, 2, rip);
+                    let bytes_cnt = builder
+                        .emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::Alu {
+                                kind: AluKind::Shl,
+                                width: Width::W64,
+                                lhs: cnt,
+                                rhs: Some(sh2),
+                                carry_in: None,
+                                flag_needed: false,
+                            },
+                            rip,
+                        )
+                        .0
+                        .unwrap();
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: Some(bytes_cnt),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let (new_rsi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: src_v,
+                            rhs: Some(bytes_cnt),
                             carry_in: None,
                             flag_needed: false,
                         },
@@ -4315,5 +4416,28 @@ mod tests {
         verify_function(&func).expect("verify x87 diamond");
         let has_merge_phi = func.blocks.iter().any(|b| !b.phis.is_empty());
         assert!(has_merge_phi, "expected cross-BB x87 SSA phi at merge block");
+    }
+
+    #[test]
+    fn test_unknown134_rep_movsq_movsd_movsw_lift() {
+        // rep movsq; rep movsd; rep movsw; ret
+        let code: &[u8] = &[
+            0xf3, 0x48, 0xa5,       // rep movsq
+            0xf3, 0xa5,             // rep movsd
+            0x66, 0xf3, 0xa5,       // rep movsw
+            0xc3,                   // ret
+        ];
+        let func = lift_function("rep_movs_all", 0x140010000, code, &LiftConfig::default())
+            .expect("rep movsq/d/w must lift cleanly");
+        let widths: Vec<Width> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|i| match i.op {
+                X86Op::RepMovs { elem_w, df_zero: true, .. } => Some(elem_w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widths, vec![Width::W64, Width::W32, Width::W16]);
     }
 }

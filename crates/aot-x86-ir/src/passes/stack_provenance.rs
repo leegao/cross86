@@ -17,6 +17,16 @@ use crate::ir::{AluKind, Gpr, MemProvenance, ValueId, X86Function, X86Op};
 
 /// Returns the number of memory ops tagged as `GuestStackFrame`.
 pub fn run(func: &mut X86Function) -> usize {
+    run_with_callees(func, &BTreeMap::new())
+}
+
+/// Phase 2A Tier 2: Stack provenance & escape analysis using interprocedural
+/// `callee_no_escape` bitmasks (`target_va -> u16` where bit `gpr as u8 == 1`
+/// proves the callee never escapes `EntryGpr(gpr)`).
+pub fn run_with_callees(
+    func: &mut X86Function,
+    callee_no_escape: &BTreeMap<u64, u16>,
+) -> usize {
     // 1. Collect integer constants and pre-call RSP values for constant-offset RSP arithmetic.
     let mut consts: BTreeMap<ValueId, i64> = BTreeMap::new();
     let mut call_pre_rsp: BTreeMap<ValueId, ValueId> = BTreeMap::new();
@@ -208,9 +218,14 @@ pub fn run(func: &mut X86Function) -> usize {
     let is_escape_inst = |op: &X86Op| -> bool {
         match op {
             X86Op::Store { val, .. } => stack_ptrs.contains_key(val),
-            X86Op::CallDirect { in_gprs, .. } => in_gprs
-                .iter()
-                .any(|(g, a)| !matches!(g, Gpr::Rsp | Gpr::Rbp) && stack_ptrs.contains_key(a)),
+            X86Op::CallDirect { target_va, in_gprs, .. } => {
+                let no_esc_mask = callee_no_escape.get(target_va).copied().unwrap_or(0);
+                in_gprs.iter().any(|(g, a)| {
+                    !matches!(g, Gpr::Rsp | Gpr::Rbp)
+                        && (no_esc_mask & (1u16 << (*g as u8))) == 0
+                        && stack_ptrs.contains_key(a)
+                })
+            }
             X86Op::CallExternal { target, deopt, .. } => {
                 stack_ptrs.contains_key(target)
                     || deopt.live_gprs.iter().any(|&(gpr, v)| {
@@ -290,9 +305,12 @@ pub fn run(func: &mut X86Function) -> usize {
             for inst in &b.insts {
                 match &inst.op {
                     X86Op::Store { val, .. } => record_escaped_val(val),
-                    X86Op::CallDirect { in_gprs, .. } => {
+                    X86Op::CallDirect { target_va, in_gprs, .. } => {
+                        let no_esc_mask = callee_no_escape.get(target_va).copied().unwrap_or(0);
                         for (g, a) in in_gprs {
-                            if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                            if !matches!(g, Gpr::Rsp | Gpr::Rbp)
+                                && (no_esc_mask & (1u16 << (*g as u8))) == 0
+                            {
                                 record_escaped_val(a);
                             }
                         }
@@ -608,5 +626,55 @@ mod tests {
             vec![(Some(8), false), (Some(-8), false)],
             "Win64 home-space [rsp+8] and prologue callee-saved restore [rsp-8] must be non-escaped when max_escaped_off == -24"
         );
+    }
+
+    #[test]
+    fn test_phase2a_tier2_no_escape_callee_keeps_stack_private() {
+        // sub rsp, 0x28
+        // lea rcx, [rsp+0x20]
+        // call 0x140020250  (rel32 from 0x14002020e = 0x42)
+        // mov eax, [rsp+0x20]
+        // add rsp, 0x28
+        // ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+            0x48, 0x8d, 0x4c, 0x24, 0x20,       // lea rcx, [rsp+0x20]
+            0xe8, 0x42, 0x00, 0x00, 0x00,       // call +0x42 -> 0x140020250
+            0x8b, 0x44, 0x24, 0x20,             // mov eax, [rsp+0x20]
+            0x48, 0x83, 0xc4, 0x28,             // add rsp, 0x28
+            0xc3,                               // ret
+        ];
+        let mut lcfg = crate::lift::LiftConfig::default();
+        lcfg.known_callees.insert(0x140020250);
+
+        // Without no_escape info -> conservatively escaped!
+        let mut f_esc = crate::lift::lift_function("caller_esc", 0x140020200, code, &lcfg).unwrap();
+        run(&mut f_esc);
+        let load_esc = f_esc
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.op {
+                X86Op::Load { prov: MemProvenance::GuestStackFrame { escapes, .. }, .. } => Some(escapes),
+                _ => None,
+            })
+            .unwrap();
+        assert!(load_esc, "without callee summary, passing stack ptr must mark escapes=true");
+
+        // With RCX proven non-escaping -> stays escapes=false!
+        let mut f_noesc = crate::lift::lift_function("caller_noesc", 0x140020200, code, &lcfg).unwrap();
+        let mut no_esc = BTreeMap::new();
+        no_esc.insert(0x140020250u64, 1u16 << (Gpr::Rcx as u8));
+        run_with_callees(&mut f_noesc, &no_esc);
+        let load_noesc = f_noesc
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find_map(|i| match i.op {
+                X86Op::Load { prov: MemProvenance::GuestStackFrame { escapes, .. }, .. } => Some(escapes),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!load_noesc, "with RCX proven no-escape, caller stack load must keep escapes=false");
     }
 }

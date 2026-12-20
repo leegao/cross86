@@ -686,6 +686,7 @@ mod tests {
                 entry_xmms: vec![],
                 out_gprs: vec![Gpr::Rax],
                 out_xmms: vec![],
+                no_escape_gprs: 0,
             },
         );
         let map = compute_block_entry_sync(&f, true, &callees);

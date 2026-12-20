@@ -297,3 +297,126 @@ qloop:
 done:
   ret void
 }"#;
+
+pub(crate) const REP_MOVSW_HELPER_IR: &str = r#"define internal fastcc void @__c86_v2_rep_movsw(i64 %dst, i64 %src, i64 %cnt) nounwind uwtable "no-builtins" {
+entry:
+  %z = icmp eq i64 %cnt, 0
+  %same = icmp eq i64 %dst, %src
+  %skip = or i1 %z, %same
+  br i1 %skip, label %done, label %wloop
+wloop:
+  %wd = phi i64 [ %dst, %entry ], [ %wd_next, %wloop ]
+  %ws = phi i64 [ %src, %entry ], [ %ws_next, %wloop ]
+  %wrem = phi i64 [ %cnt, %entry ], [ %wrem_next, %wloop ]
+  %wsp = inttoptr i64 %ws to ptr
+  %wdp = inttoptr i64 %wd to ptr
+  %wv = load i16, ptr %wsp, align 1
+  store i16 %wv, ptr %wdp, align 1
+  %wd_next = add i64 %wd, 2
+  %ws_next = add i64 %ws, 2
+  %wrem_next = sub nuw i64 %wrem, 1
+  %wcont = icmp ne i64 %wrem_next, 0
+  br i1 %wcont, label %wloop, label %done
+done:
+  ret void
+}"#;
+
+pub(crate) const REP_MOVSD_HELPER_IR: &str = r#"define internal fastcc void @__c86_v2_rep_movsd(i64 %dst, i64 %src, i64 %cnt) nounwind uwtable "no-builtins" {
+entry:
+  %z = icmp eq i64 %cnt, 0
+  %same = icmp eq i64 %dst, %src
+  %skip = or i1 %z, %same
+  br i1 %skip, label %done, label %chk
+chk:
+  %le = icmp ule i64 %dst, %src
+  %diff = sub i64 %dst, %src
+  %ge16 = icmp uge i64 %diff, 16
+  %fast_ok = or i1 %le, %ge16
+  %has_q = icmp uge i64 %cnt, 4
+  %do_q = and i1 %fast_ok, %has_q
+  br i1 %do_q, label %qloop, label %tail_chk
+qloop:
+  %qd = phi i64 [ %dst, %chk ], [ %qd_next, %qloop ]
+  %qs = phi i64 [ %src, %chk ], [ %qs_next, %qloop ]
+  %qrem = phi i64 [ %cnt, %chk ], [ %qrem_next, %qloop ]
+  %qsp = inttoptr i64 %qs to ptr
+  %qdp = inttoptr i64 %qd to ptr
+  %qv = load <2 x i64>, ptr %qsp, align 1
+  store <2 x i64> %qv, ptr %qdp, align 1
+  %qd_next = add i64 %qd, 16
+  %qs_next = add i64 %qs, 16
+  %qrem_next = sub nuw i64 %qrem, 4
+  %qcont = icmp uge i64 %qrem_next, 4
+  br i1 %qcont, label %qloop, label %tail_chk
+tail_chk:
+  %td0 = phi i64 [ %dst, %chk ], [ %qd_next, %qloop ]
+  %ts0 = phi i64 [ %src, %chk ], [ %qs_next, %qloop ]
+  %trem0 = phi i64 [ %cnt, %chk ], [ %qrem_next, %qloop ]
+  %tz = icmp eq i64 %trem0, 0
+  br i1 %tz, label %done, label %dloop
+dloop:
+  %dd = phi i64 [ %td0, %tail_chk ], [ %dd_next, %dloop ]
+  %ds = phi i64 [ %ts0, %tail_chk ], [ %ds_next, %dloop ]
+  %drem = phi i64 [ %trem0, %tail_chk ], [ %drem_next, %dloop ]
+  %dsp = inttoptr i64 %ds to ptr
+  %ddp = inttoptr i64 %dd to ptr
+  %dv = load i32, ptr %dsp, align 1
+  store i32 %dv, ptr %ddp, align 1
+  %dd_next = add i64 %dd, 4
+  %ds_next = add i64 %ds, 4
+  %drem_next = sub nuw i64 %drem, 1
+  %dcont = icmp ne i64 %drem_next, 0
+  br i1 %dcont, label %dloop, label %done
+done:
+  ret void
+}"#;
+
+pub(crate) const REP_MOVSQ_HELPER_IR: &str = r#"define internal fastcc void @__c86_v2_rep_movsq(i64 %dst, i64 %src, i64 %cnt) nounwind uwtable "no-builtins" {
+entry:
+  %z = icmp eq i64 %cnt, 0
+  %same = icmp eq i64 %dst, %src
+  %skip = or i1 %z, %same
+  br i1 %skip, label %done, label %chk
+chk:
+  %le = icmp ule i64 %dst, %src
+  %diff = sub i64 %dst, %src
+  %ge16 = icmp uge i64 %diff, 16
+  %fast_ok = or i1 %le, %ge16
+  %has_q = icmp uge i64 %cnt, 2
+  %do_q = and i1 %fast_ok, %has_q
+  br i1 %do_q, label %vloop, label %tail_chk
+vloop:
+  %vd = phi i64 [ %dst, %chk ], [ %vd_next, %vloop ]
+  %vs = phi i64 [ %src, %chk ], [ %vs_next, %vloop ]
+  %vrem = phi i64 [ %cnt, %chk ], [ %vrem_next, %vloop ]
+  %vsp = inttoptr i64 %vs to ptr
+  %vdp = inttoptr i64 %vd to ptr
+  %vv = load <2 x i64>, ptr %vsp, align 1
+  store <2 x i64> %vv, ptr %vdp, align 1
+  %vd_next = add i64 %vd, 16
+  %vs_next = add i64 %vs, 16
+  %vrem_next = sub nuw i64 %vrem, 2
+  %vcont = icmp uge i64 %vrem_next, 2
+  br i1 %vcont, label %vloop, label %tail_chk
+tail_chk:
+  %td0 = phi i64 [ %dst, %chk ], [ %vd_next, %vloop ]
+  %ts0 = phi i64 [ %src, %chk ], [ %vs_next, %vloop ]
+  %trem0 = phi i64 [ %cnt, %chk ], [ %vrem_next, %vloop ]
+  %tz = icmp eq i64 %trem0, 0
+  br i1 %tz, label %done, label %qloop
+qloop:
+  %qd = phi i64 [ %td0, %tail_chk ], [ %qd_next, %qloop ]
+  %qs = phi i64 [ %ts0, %tail_chk ], [ %qs_next, %qloop ]
+  %qrem = phi i64 [ %trem0, %tail_chk ], [ %qrem_next, %qloop ]
+  %qsp = inttoptr i64 %qs to ptr
+  %qdp = inttoptr i64 %qd to ptr
+  %qv = load i64, ptr %qsp, align 1
+  store i64 %qv, ptr %qdp, align 1
+  %qd_next = add i64 %qd, 8
+  %qs_next = add i64 %qs, 8
+  %qrem_next = sub nuw i64 %qrem, 1
+  %qcont = icmp ne i64 %qrem_next, 0
+  br i1 %qcont, label %qloop, label %done
+done:
+  ret void
+}"#;

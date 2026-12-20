@@ -18,7 +18,7 @@ mod string_helpers;
 
 pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, summarize_v2_fast_callee, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
-use string_helpers::{REP_MOVSB_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
+use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -3068,11 +3068,20 @@ fn emit_ir_impl(
                         val_name(*count)
                     );
                 }
-                X86Op::RepMovs { elem_w: Width::W8, dst, src, count, df_zero: true } => {
-                    em.needed_intrinsics.insert(REP_MOVSB_HELPER_IR.to_string());
+                X86Op::RepMovs { elem_w, dst, src, count, df_zero: true } => {
+                    let (helper_ir, helper_name) = match elem_w {
+                        Width::W8 => (REP_MOVSB_HELPER_IR, "@__c86_v2_rep_movsb"),
+                        Width::W16 => (REP_MOVSW_HELPER_IR, "@__c86_v2_rep_movsw"),
+                        Width::W32 => (REP_MOVSD_HELPER_IR, "@__c86_v2_rep_movsd"),
+                        Width::W64 => (REP_MOVSQ_HELPER_IR, "@__c86_v2_rep_movsq"),
+                        other => {
+                            return Err(EmitError::UnsupportedOp(format!("RepMovs({other:?})")));
+                        }
+                    };
+                    em.needed_intrinsics.insert(helper_ir.to_string());
                     let _ = writeln!(
                         em.ir,
-                        "  call fastcc void @__c86_v2_rep_movsb(i64 {}, i64 {}, i64 {})",
+                        "  call fastcc void {helper_name}(i64 {}, i64 {}, i64 {})",
                         val_name(*dst),
                         val_name(*src),
                         val_name(*count)
