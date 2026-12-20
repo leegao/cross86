@@ -237,3 +237,52 @@ pub fn run(func: &mut X86Function) -> usize {
 
     tagged
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{MemProvenance, X86Op};
+
+    #[test]
+    fn test_unknown127_flow_sensitive_pre_escape() {
+        // Real x86-64 prologue saving rbx to [rsp - 8] BEFORE escaping [rsp - 24] to [rcx],
+        // followed by a post-escape store to [rsp - 24]:
+        let code: &[u8] = &[
+            0x53,                   // push rbx             -> [rsp - 8] (pre-escape!)
+            0x48, 0x83, 0xec, 0x10, // sub rsp, 0x10
+            0x48, 0x8d, 0x04, 0x24, // lea rax, [rsp]       -> [rsp_entry - 24]
+            0x48, 0x89, 0x01,       // mov [rcx], rax       -> escapes!
+            0x48, 0x89, 0x1c, 0x24, // mov [rsp], rbx       -> [rsp_entry - 24] (post-escape!)
+            0x48, 0x83, 0xc4, 0x10, // add rsp, 0x10
+            0x5b,                   // pop rbx
+            0xc3,                   // ret
+        ];
+        let mut func = crate::lift::lift_function(
+            "pre_escape_test",
+            0x140020000,
+            code,
+            &crate::lift::LiftConfig::default(),
+        )
+        .expect("lift pre_escape_test");
+        let tagged = run(&mut func);
+        assert!(tagged >= 2, "expected >= 2 stack accesses tagged, got {tagged}");
+
+        let stack_stores: Vec<(Option<i32>, bool)> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|inst| match inst.op {
+                X86Op::Store {
+                    prov: MemProvenance::GuestStackFrame { offset, escapes },
+                    ..
+                } => Some((offset, escapes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stack_stores,
+            vec![(Some(-8), false), (Some(-24), true)],
+            "pre-escape prologue push must have escapes=false; post-escape store must have escapes=true"
+        );
+    }
+}

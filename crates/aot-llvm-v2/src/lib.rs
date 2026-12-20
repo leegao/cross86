@@ -3865,4 +3865,39 @@ NO_EH:
 WITH_EH:
 {dis_eh}");
     }
+
+    #[test]
+    fn test_unknown127_rip_anchor_hoisting_emits_page_anchor_and_zero_forbidden_regs() {
+        // Two RIP-relative loads in a high-VA PE function (>= 0x140000000):
+        //   mov rax, [rip + 0x2000]
+        //   add rax, [rip + 0x2008]
+        //   ret
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x05, 0x00, 0x20, 0x00, 0x00,
+            0x48, 0x03, 0x05, 0x01, 0x20, 0x00, 0x00,
+            0xc3,
+        ];
+        let mut func = aot_x86_ir::lift::lift_function(
+            "rip_anchor_probe",
+            0x1400210c0,
+            code,
+            &aot_x86_ir::lift::LiftConfig::default(),
+        )
+        .expect("lift rip_anchor_probe");
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "rip_anchor_probe", &opts, false)
+            .expect("emit rip_anchor_probe");
+        assert!(
+            ir.contains("%rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)"),
+            "expected %rip_anchor hoisting in IR:\n{ir}"
+        );
+        assert!(
+            ir.contains("add i64 %rip_anchor,"),
+            "expected %rip_anchor-relative address arithmetic in IR:\n{ir}"
+        );
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile rip_anchor_probe");
+        let dis = disassemble_coff(&obj, "rip_anchor_probe");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
 }

@@ -1073,6 +1073,7 @@ fn probe_and_register_module(guest_rip: u64) {
 /// Atomically invalidate any `.c86meta` entries overlapping `range` across ALL loaded AOT modules
 /// and bump each affected module's `smc_epoch` so in-flight direct AOT->AOT `BL` guards bail out (M3.3b/c).
 pub fn invalidate_range(range: Option<(u64, u64)>) {
+    clear_direct_ec_cache();
     let count = AOT_MODULE_COUNT.load(Ordering::Acquire);
     for i in 0..count {
         let ptr = AOT_MODULES[i].load(Ordering::Acquire);
@@ -1824,6 +1825,110 @@ fn safe_read_guest_u64(addr: u64) -> Option<u64> {
     is_readable_guest_range(addr, 8).then(|| unsafe { (addr as *const u64).read_unaligned() })
 }
 
+/// Fast-path stack read using the thread's TEB `[StackLimit, StackBase]` bounds
+/// (2 memory loads, 0 `NtQueryVirtualMemory` syscalls). Falls back to
+/// `safe_read_guest_u64` if `addr` is outside the primary thread stack.
+#[inline]
+fn fast_read_stack_u64(addr: u64) -> Option<u64> {
+    if addr >= 0x1_0000 {
+        let teb = current_teb();
+        if !teb.is_null() {
+            unsafe {
+                let stack_base = teb.add(0x08).cast::<u64>().read();
+                let stack_limit = teb.add(0x10).cast::<u64>().read();
+                if addr >= stack_limit && addr.checked_add(8).is_some_and(|e| e <= stack_base) {
+                    return Some((addr as *const u64).read_unaligned());
+                }
+            }
+        }
+    }
+    safe_read_guest_u64(addr)
+}
+
+/// Lock-free 256-entry seqlock cache for `resolve_direct_ec_target` (Unknown #129).
+/// Eliminates 3-4 `NtQueryVirtualMemory` wineserver IPC syscalls per `@__c86_ext_call`.
+/// `val == 0`: empty, `val == 1`: known non-EC target, else `ec_addr | (pending_rbx_home_write as u64)`.
+const DIRECT_EC_CACHE_SIZE: usize = 256;
+
+struct DirectEcCacheSlot {
+    seq: AtomicU64,
+    key: AtomicU64,
+    val: AtomicU64,
+}
+
+impl DirectEcCacheSlot {
+    const fn empty() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            key: AtomicU64::new(0),
+            val: AtomicU64::new(0),
+        }
+    }
+}
+
+static DIRECT_EC_CACHE: [DirectEcCacheSlot; DIRECT_EC_CACHE_SIZE] = {
+    const EMPTY: DirectEcCacheSlot = DirectEcCacheSlot::empty();
+    [EMPTY; DIRECT_EC_CACHE_SIZE]
+};
+
+#[inline]
+fn direct_ec_cache_idx(rip: u64) -> usize {
+    let h = rip.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    ((h >> 56) as usize) & (DIRECT_EC_CACHE_SIZE - 1)
+}
+
+fn direct_ec_cache_lookup(target_rip: u64) -> Option<u64> {
+    let slot = &DIRECT_EC_CACHE[direct_ec_cache_idx(target_rip)];
+    let s1 = slot.seq.load(Ordering::Acquire);
+    if (s1 & 1) != 0 {
+        return None;
+    }
+    let k = slot.key.load(Ordering::Relaxed);
+    let v = slot.val.load(Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Acquire);
+    if slot.seq.load(Ordering::Relaxed) != s1 {
+        return None;
+    }
+    if k == target_rip && v != 0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn direct_ec_cache_store(target_rip: u64, val: u64) {
+    let slot = &DIRECT_EC_CACHE[direct_ec_cache_idx(target_rip)];
+    let s1 = slot.seq.load(Ordering::Relaxed);
+    if (s1 & 1) != 0 {
+        return;
+    }
+    if slot
+        .seq
+        .compare_exchange(s1, s1.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        slot.key.store(target_rip, Ordering::Relaxed);
+        slot.val.store(val, Ordering::Relaxed);
+        slot.seq.store(s1.wrapping_add(2), Ordering::Release);
+    }
+}
+
+fn clear_direct_ec_cache() {
+    for slot in &DIRECT_EC_CACHE {
+        let s1 = slot.seq.load(Ordering::Relaxed);
+        if (s1 & 1) == 0
+            && slot
+                .seq
+                .compare_exchange(s1, s1.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        {
+            slot.key.store(0, Ordering::Relaxed);
+            slot.val.store(0, Ordering::Relaxed);
+            slot.seq.store(s1.wrapping_add(2), Ordering::Release);
+        }
+    }
+}
+
 fn safe_read_guest_bytes<const N: usize>(addr: u64) -> Option<[u8; N]> {
     if !is_readable_guest_range(addr, N) {
         return None;
@@ -1980,6 +2085,21 @@ fn has_valid_ientry_thunk(ec_addr: u64) -> bool {
 }
 
 fn resolve_direct_ec_target(target_rip: u64, st: &mut MiniGuestState) -> Option<u64> {
+    if let Some(cached) = direct_ec_cache_lookup(target_rip) {
+        if cached == 1 {
+            return None;
+        }
+        let pending_rbx_home_write = (cached & 1) != 0;
+        let ec_addr = cached & !1;
+        if pending_rbx_home_write && st.gpr[4] >= 0x1_0000 {
+            if let Some(slot) = st.gpr[4].checked_add(0x20) {
+                if fast_read_stack_u64(slot).is_some() {
+                    unsafe { (slot as *mut u64).write_unaligned(st.gpr[3]) };
+                }
+            }
+        }
+        return Some(ec_addr);
+    }
     let mut cur = target_rip;
     let mut pending_rbx_home_write = false;
     for _ in 0..3 {
@@ -1988,11 +2108,13 @@ fn resolve_direct_ec_target(target_rip: u64, st: &mut MiniGuestState) -> Option<
             crate::abi::CodeTarget::Arm64Ec(_)
         ) {
             if !has_valid_ientry_thunk(cur) {
+                direct_ec_cache_store(target_rip, 1);
                 return None;
             }
+            direct_ec_cache_store(target_rip, (cur & !1) | (pending_rbx_home_write as u64));
             if pending_rbx_home_write && st.gpr[4] >= 0x1_0000 {
                 if let Some(slot) = st.gpr[4].checked_add(0x20) {
-                    if is_readable_guest_range(slot, 8) {
+                    if fast_read_stack_u64(slot).is_some() {
                         unsafe { (slot as *mut u64).write_unaligned(st.gpr[3]) };
                     }
                 }
@@ -2021,6 +2143,7 @@ fn resolve_direct_ec_target(target_rip: u64, st: &mut MiniGuestState) -> Option<
         }
         break;
     }
+    direct_ec_cache_store(target_rip, 1);
     None
 }
 
@@ -2031,7 +2154,7 @@ pub(crate) fn call_arm64ec_direct_from_context(
     if !has_valid_ientry_thunk(ec_addr) {
         return Err(());
     }
-    let popped_rip = safe_read_guest_u64(context.gpr[4]).ok_or(())?;
+    let popped_rip = fast_read_stack_u64(context.gpr[4]).ok_or(())?;
     let mut tmp = MiniGuestState {
         gpr: [0; 16],
         nzcv: 0,
@@ -2071,9 +2194,80 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
         strict_abort("Phase 3.6 ext_call bridge entered with null MiniGuestState");
     }
     let st = unsafe { &mut *st_ptr };
-    if let Some(ec_target) = resolve_direct_ec_target(target_rip, st) {
-        unsafe { cross86_aot_call_arm64ec(ec_target, st_ptr) };
-        return 0;
+    let orig_call_rsp = st.gpr[4];
+    let orig_return_rip = fast_read_stack_u64(orig_call_rsp);
+    let mut resume_target_rip = target_rip;
+    let mut aot_fast_ran = false;
+
+    // Unknown #129 fast path: AOT-to-AOT direct dispatch (0 syscalls, 0 GuestContext copies).
+    // Preserves `st.next_rip` (required for V2Shape callers whose normal return leaves
+    // `st.next_rip` untouched), `st.image_slide`, `st.smc_epoch_ptr`, and `orig_call_rsp` /
+    // `orig_return_rip` (in case the callee tail-calls or deopts with a modified guest RSP).
+    if let Some(return_rip) = orig_return_rip {
+        if let LookupResult::Hit {
+            target,
+            image_slide,
+            smc_epoch_ptr,
+        } = lookup_aot_fn(target_rip)
+        {
+            if let Some((_, _, thread_ptr)) = find_active_deopt_anchor() {
+                if !thread_ptr.is_null() {
+                    let frame_sp = &orig_call_rsp as *const u64 as u64;
+                    if let Some((anchor_guard, thunk_sp_ptr)) =
+                        unsafe { DeoptAnchorGuard::push(thread_ptr, frame_sp, st_ptr) }
+                    {
+                        aot_fast_ran = true;
+                        let saved_slide = st.image_slide;
+                        let saved_smc = st.smc_epoch_ptr;
+                        let saved_next = st.next_rip;
+                        st.image_slide = image_slide;
+                        st.smc_epoch_ptr = smc_epoch_ptr;
+                        st.next_rip = if matches!(target, DispatchTarget::V2Shape { .. }) {
+                            return_rip
+                        } else {
+                            0
+                        };
+                        let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if is_aot_profile() {
+                            prof_inc(&PROF_HIT_RIP, &PROF_HIT_CNT, target_rip);
+                            if hits % 25_000 == 0 {
+                                dump_aot_profile("periodic");
+                            }
+                        }
+                        match target {
+                            DispatchTarget::V1Direct(fn_ptr) => unsafe {
+                                jit_to_aot_thunk(fn_ptr, st_ptr, thunk_sp_ptr);
+                            },
+                            DispatchTarget::V2Shape { trampoline, body_fn } => unsafe {
+                                jit_to_aot_shape_thunk(trampoline, st_ptr, body_fn, thunk_sp_ptr);
+                            },
+                        }
+                        drop(anchor_guard);
+                        let callee_next_rip = st.next_rip;
+                        st.image_slide = saved_slide;
+                        st.smc_epoch_ptr = saved_smc;
+                        st.next_rip = saved_next;
+                        if callee_next_rip == return_rip
+                            && st.gpr[4] == orig_call_rsp.wrapping_add(8)
+                        {
+                            return 0;
+                        }
+                        if callee_next_rip != 0
+                            && !(callee_next_rip == target_rip && st.gpr[4] == orig_call_rsp)
+                        {
+                            resume_target_rip = callee_next_rip;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !aot_fast_ran {
+        if let Some(ec_target) = resolve_direct_ec_target(target_rip, st) {
+            unsafe { cross86_aot_call_arm64ec(ec_target, st_ptr) };
+            return 0;
+        }
     }
 
     let Some((outer_state_ptr, thunk_sp, thread_ptr)) = find_active_deopt_anchor() else {
@@ -2083,8 +2277,8 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
         strict_abort("Phase 3.6 ext_call bridge observed null anchor state/thread/thunk_sp");
     }
 
-    let call_rsp = st.gpr[4];
-    let Some(return_rip) = safe_read_guest_u64(call_rsp) else {
+    let call_rsp = orig_call_rsp;
+    let Some(return_rip) = orig_return_rip else {
         let ts = unsafe { &mut *thread_ptr };
         sync_mini_to_guest(st, &mut ts.context, target_rip);
         let outer = unsafe { &mut *outer_state_ptr };
@@ -2100,7 +2294,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
 
     let expected_rsp = call_rsp.wrapping_add(8);
     let ts = unsafe { &mut *thread_ptr };
-    sync_mini_to_guest(st, &mut ts.context, target_rip);
+    sync_mini_to_guest(st, &mut ts.context, resume_target_rip);
     let _ret_guard = unsafe { ExtCallReturnGuard::enter(thread_ptr, return_rip) };
     match ts.run_jit_call_until(return_rip, expected_rsp) {
         Ok(()) => {
