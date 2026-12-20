@@ -2421,7 +2421,9 @@ pub fn lift_function_with_rodata(
                     builder.cur_gpr.insert(Gpr::Rcx, rem);
                 }
                 Mnemonic::Call => {
-                    df_known_zero = false;
+                    if has_std {
+                        df_known_zero = false;
+                    }
                     let next_rip = inst.next_ip();
                     let in_gprs: Vec<(Gpr, ValueId)> = Gpr::ALL
                         .iter()
@@ -2833,11 +2835,15 @@ pub fn lift_function_with_rodata(
                 | Mnemonic::Pand
                 | Mnemonic::Orps
                 | Mnemonic::Orpd
-                | Mnemonic::Por => {
+                | Mnemonic::Por
+                | Mnemonic::Andnps
+                | Mnemonic::Andnpd
+                | Mnemonic::Pandn => {
                     let op = match m {
                         Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => VecBitOp::Xor,
                         Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Pand => VecBitOp::And,
                         Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Por => VecBitOp::Or,
+                        Mnemonic::Andnps | Mnemonic::Andnpd | Mnemonic::Pandn => VecBitOp::AndNot,
                         _ => unreachable!(),
                     };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
@@ -3164,7 +3170,8 @@ pub fn lift_function_with_rodata(
                 | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq
                 | Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd
                 | Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd
-                | Mnemonic::Pmuludq => {
+                | Mnemonic::Pmuludq
+                | Mnemonic::Psubusb => {
                     let (op, elem_bits) = match m {
                         Mnemonic::Paddb => (VecIntBinOp::Add, 8u8),
                         Mnemonic::Paddw => (VecIntBinOp::Add, 16u8),
@@ -3181,6 +3188,7 @@ pub fn lift_function_with_rodata(
                         Mnemonic::Pcmpeqw => (VecIntBinOp::CmpEq, 16u8),
                         Mnemonic::Pcmpeqd => (VecIntBinOp::CmpEq, 32u8),
                         Mnemonic::Pmuludq => (VecIntBinOp::MulUdq, 64u8),
+                        Mnemonic::Psubusb => (VecIntBinOp::SubUsat, 8u8),
                         _ => unreachable!(),
                     };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
@@ -3234,6 +3242,116 @@ pub fn lift_function_with_rodata(
                         rip,
                     );
                     builder.write_xmm(dst_x, res.expect("vec int shift"));
+                }
+                Mnemonic::Packuswb => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for Packuswb, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let lhs = builder.read_xmm(dst_x);
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecPackUsWb { lhs, rhs },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("packuswb"));
+                }
+                Mnemonic::Psrldq | Mnemonic::Pslldq => {
+                    if inst.op_kind(1) != OpKind::Immediate8 {
+                        return Err(LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("non-imm8 shift count for {:?}", m),
+                        });
+                    }
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm(dst_x);
+                    let bytes = inst.immediate8();
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecByteShift {
+                            left: m == Mnemonic::Pslldq,
+                            src,
+                            bytes,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("vec byte shift"));
+                }
+                Mnemonic::Punpcklbw | Mnemonic::Punpcklwd | Mnemonic::Punpckhbw | Mnemonic::Punpckhwd => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                        }
+                    })?;
+                    let lhs = builder.read_xmm(dst_x);
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (elem_bits, high) = match m {
+                        Mnemonic::Punpcklbw => (8u8, false),
+                        Mnemonic::Punpcklwd => (16u8, false),
+                        Mnemonic::Punpckhbw => (8u8, true),
+                        Mnemonic::Punpckhwd => (16u8, true),
+                        _ => unreachable!(),
+                    };
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecUnpack { elem_bits, high, lhs, rhs },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("vec unpack"));
+                }
+                Mnemonic::Pshuflw | Mnemonic::Pshufhw => {
+                    if inst.op_kind(2) != OpKind::Immediate8 {
+                        return Err(LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("non-imm8 shuffle mask for {:?}", m),
+                        });
+                    }
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for {:?}, got {:?}", m, inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let imm8 = inst.immediate8();
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::VecShuffle16 {
+                            high: m == Mnemonic::Pshufhw,
+                            src,
+                            imm8,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("vec shuffle16"));
+                }
+                Mnemonic::Rorx => {
+                    let w = builder.operand_width(&inst, 0)?;
+                    if !matches!(w, Width::W32 | Width::W64) || inst.op_kind(2) != OpKind::Immediate8 {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let src = builder.read_operand(&inst, 1, w)?;
+                    let imm = inst.immediate8();
+                    let (res, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::Rorx { width: w, src, imm },
+                        rip,
+                    );
+                    builder.write_operand(&inst, 0, w, res.expect("rorx"))?;
                 }
                 Mnemonic::Andn => {
                     let w = builder.operand_width(&inst, 0)?;

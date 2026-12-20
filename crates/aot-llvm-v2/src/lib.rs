@@ -161,6 +161,14 @@ fn next_mem_op_emits_leading_full_fence(
     let has_rcpc = opts.features.contains("+rcpc-immo");
     for next in rest {
         match &next.op {
+            // Unknown #132A: Thread-private MemOrder::Relaxed accesses (proven non-escaping
+            // stack frame, ImmutableRdata, ThreadLocalGs, NonVolatile) have zero inter-thread
+            // visibility, so delaying `dmb ishld` past them to an immediately following `dmb ish`
+            // is sound under x86-64 TSO.
+            X86Op::Store { order: MemOrder::Relaxed, .. }
+            | X86Op::StoreScalarFp { order: MemOrder::Relaxed, .. }
+            | X86Op::Load { order: MemOrder::Relaxed, .. }
+            | X86Op::LoadScalarFp { order: MemOrder::Relaxed, .. } => continue,
             X86Op::Store { ty, order, .. } => {
                 let allow_atomic = *ty == MemType::I8 || (*ty != MemType::V128 && has_rcpc);
                 return !allow_atomic
@@ -179,13 +187,16 @@ fn next_mem_op_emits_leading_full_fence(
                 return !has_rcpc
                     && matches!(order, MemOrder::TsoRelease | MemOrder::SeqCst);
             }
-            X86Op::Fence(_) => return true,
-            X86Op::AtomicCmpxchg { .. }
+            X86Op::Fence(FenceKind::Mfence) => return true,
+            X86Op::Fence(_)
+            | X86Op::AtomicCmpxchg { .. }
             | X86Op::AtomicXadd { .. } | X86Op::AtomicXchg { .. }
             | X86Op::CallDirect { .. }
             | X86Op::CallExternal { .. }
             | X86Op::RepMovs { .. }
-            | X86Op::RepStos { .. } => return false,
+            | X86Op::RepStos { .. }
+            | X86Op::RepScas { .. }
+            | X86Op::Div { .. } => return false,
             _ => continue,
         }
     }
@@ -1044,7 +1055,32 @@ fn emit_ir_impl(
             );
         }
 
+        // Unknown #132B: Track whether a full `dmb ish` has been emitted in this BB
+        // since the last non-relaxed load/call/atomic/BB-split. Consecutive TsoRelease
+        // stores only require store-store ordering (`dmb ishst`, llvm.aarch64.dmb(10)).
+        let mut has_full_fence_since_shared_load = false;
         for (inst_idx, inst) in b.insts.iter().enumerate() {
+            let resets_store_barrier = match &inst.op {
+                X86Op::Load { order, .. } | X86Op::LoadScalarFp { order, .. } => {
+                    *order != MemOrder::Relaxed
+                }
+                X86Op::CallDirect { .. }
+                | X86Op::CallExternal { .. }
+                | X86Op::AtomicCmpxchg { .. }
+                | X86Op::AtomicXadd { .. }
+                | X86Op::AtomicXchg { .. }
+                | X86Op::RepMovs { .. }
+                | X86Op::RepStos { .. }
+                | X86Op::RepScas { .. }
+                | X86Op::Div { .. } => true,
+                X86Op::Fence(k) => *k != FenceKind::Mfence,
+                _ => false,
+            };
+            if resets_store_barrier {
+                has_full_fence_since_shared_load = false;
+            } else if matches!(&inst.op, X86Op::Fence(FenceKind::Mfence)) {
+                has_full_fence_since_shared_load = true;
+            }
             match &inst.op {
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
@@ -1674,11 +1710,20 @@ fn emit_ir_impl(
                                     em.ir,
                                     "  store atomic {lty} {v}, ptr {ptr} release, align {align}"
                                 );
+                                has_full_fence_since_shared_load = false;
+                            } else if has_full_fence_since_shared_load {
+                                // Unknown #132B: A full `dmb ish` has already ordered all prior
+                                // shared loads; only store-store ordering (`dmb ishst`) is needed.
+                                em.needed_intrinsics
+                                    .insert("declare void @llvm.aarch64.dmb(i32)".to_string());
+                                let _ = writeln!(em.ir, "  call void @llvm.aarch64.dmb(i32 10)");
+                                let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                             } else {
                                 // Unknown #106 / #123: ARM64 stlr faults (SIGBUS) on unaligned multi-byte
                                 // addresses. fence release + align-1 store lowers to dmb ish + str (unaligned-safe).
                                 let _ = writeln!(em.ir, "  fence release");
                                 let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
+                                has_full_fence_since_shared_load = true;
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
@@ -1689,10 +1734,12 @@ fn emit_ir_impl(
                                     em.ir,
                                     "  store atomic {lty} {v}, ptr {ptr} seq_cst, align {align}"
                                 );
+                                has_full_fence_since_shared_load = false;
                             } else {
                                 let _ = writeln!(em.ir, "  fence seq_cst");
                                 let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                                 let _ = writeln!(em.ir, "  fence seq_cst");
+                                has_full_fence_since_shared_load = true;
                             }
                         }
                     }
@@ -2291,18 +2338,34 @@ fn emit_ir_impl(
                 }
                 X86Op::VecBitwise { op, lhs, rhs } => {
                     if let Some(dst) = inst.dst {
-                        let bop = match op {
-                            VecBitOp::Xor => "xor",
-                            VecBitOp::And => "and",
-                            VecBitOp::Or => "or",
-                        };
-                        let _ = writeln!(
-                            em.ir,
-                            "  {} = {bop} <2 x i64> {}, {}",
-                            val_name(dst),
-                            val_name(*lhs),
-                            val_name(*rhs)
-                        );
+                        if matches!(op, VecBitOp::AndNot) {
+                            let inv = em.next_tmp();
+                            let _ = writeln!(
+                                em.ir,
+                                "  {inv} = xor <2 x i64> {}, <i64 -1, i64 -1>",
+                                val_name(*lhs)
+                            );
+                            let _ = writeln!(
+                                em.ir,
+                                "  {} = and <2 x i64> {inv}, {}",
+                                val_name(dst),
+                                val_name(*rhs)
+                            );
+                        } else {
+                            let bop = match op {
+                                VecBitOp::Xor => "xor",
+                                VecBitOp::And => "and",
+                                VecBitOp::Or => "or",
+                                VecBitOp::AndNot => unreachable!(),
+                            };
+                            let _ = writeln!(
+                                em.ir,
+                                "  {} = {bop} <2 x i64> {}, {}",
+                                val_name(dst),
+                                val_name(*lhs),
+                                val_name(*rhs)
+                            );
+                        }
                     }
                 }
                 X86Op::LoadScalarFp {
@@ -2334,7 +2397,9 @@ fn emit_ir_impl(
                                     let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
                                 } else {
                                     let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
-                                    let _ = writeln!(em.ir, "  fence acquire");
+                                    if !next_mem_op_emits_leading_full_fence(&b.insts[inst_idx + 1..], opts) {
+                                        let _ = writeln!(em.ir, "  fence acquire");
+                                    }
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
@@ -2379,9 +2444,16 @@ fn emit_ir_impl(
                                 let raw = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
                                 let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
+                                has_full_fence_since_shared_load = false;
+                            } else if has_full_fence_since_shared_load {
+                                em.needed_intrinsics
+                                    .insert("declare void @llvm.aarch64.dmb(i32)".to_string());
+                                let _ = writeln!(em.ir, "  call void @llvm.aarch64.dmb(i32 10)");
+                                let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
                             } else {
                                 let _ = writeln!(em.ir, "  fence release");
                                 let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                                has_full_fence_since_shared_load = true;
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
@@ -2729,6 +2801,16 @@ fn emit_ir_impl(
                                     let _ = writeln!(em.ir, "  {} = bitcast {vty} {mask} to <2 x i64>", val_name(dst));
                                 }
                             }
+                            aot_x86_ir::VecIntBinOp::SubUsat => {
+                                em.needed_intrinsics.insert("declare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)".to_string());
+                                let lv = em.next_tmp();
+                                let rv = em.next_tmp();
+                                let res = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to <16 x i8>", val_name(*lhs));
+                                let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to <16 x i8>", val_name(*rhs));
+                                let _ = writeln!(em.ir, "  {res} = call <16 x i8> @llvm.usub.sat.v16i8(<16 x i8> {lv}, <16 x i8> {rv})");
+                                let _ = writeln!(em.ir, "  {} = bitcast <16 x i8> {res} to <2 x i64>", val_name(dst));
+                            }
                             aot_x86_ir::VecIntBinOp::MulUdq => {
                                 let ml = em.next_tmp();
                                 let mr = em.next_tmp();
@@ -2767,6 +2849,118 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  {res} = {sop} {vty} {sv}, {splat_str}", );
                                 let _ = writeln!(em.ir, "  {} = bitcast {vty} {res} to <2 x i64>", val_name(dst));
                             }
+                        }
+                    }
+                }
+                X86Op::VecPackUsWb { lhs, rhs } => {
+                    if let Some(dst) = inst.dst {
+                        em.needed_intrinsics.insert("declare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)".to_string());
+                        em.needed_intrinsics.insert("declare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)".to_string());
+                        let l16 = em.next_tmp();
+                        let r16 = em.next_tmp();
+                        let l0 = em.next_tmp();
+                        let l1 = em.next_tmp();
+                        let r0 = em.next_tmp();
+                        let r1 = em.next_tmp();
+                        let l8 = em.next_tmp();
+                        let r8 = em.next_tmp();
+                        let comb = em.next_tmp();
+                        let c255 = "<i16 255, i16 255, i16 255, i16 255, i16 255, i16 255, i16 255, i16 255>";
+                        let _ = writeln!(em.ir, "  {l16} = bitcast <2 x i64> {} to <8 x i16>", val_name(*lhs));
+                        let _ = writeln!(em.ir, "  {r16} = bitcast <2 x i64> {} to <8 x i16>", val_name(*rhs));
+                        let _ = writeln!(em.ir, "  {l0} = call <8 x i16> @llvm.smax.v8i16(<8 x i16> {l16}, <8 x i16> zeroinitializer)");
+                        let _ = writeln!(em.ir, "  {l1} = call <8 x i16> @llvm.smin.v8i16(<8 x i16> {l0}, <8 x i16> {c255})");
+                        let _ = writeln!(em.ir, "  {r0} = call <8 x i16> @llvm.smax.v8i16(<8 x i16> {r16}, <8 x i16> zeroinitializer)");
+                        let _ = writeln!(em.ir, "  {r1} = call <8 x i16> @llvm.smin.v8i16(<8 x i16> {r0}, <8 x i16> {c255})");
+                        let _ = writeln!(em.ir, "  {l8} = trunc <8 x i16> {l1} to <8 x i8>");
+                        let _ = writeln!(em.ir, "  {r8} = trunc <8 x i16> {r1} to <8 x i8>");
+                        let _ = writeln!(em.ir, "  {comb} = shufflevector <8 x i8> {l8}, <8 x i8> {r8}, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>");
+                        let _ = writeln!(em.ir, "  {} = bitcast <16 x i8> {comb} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::VecByteShift { left, src, bytes } => {
+                    if let Some(dst) = inst.dst {
+                        if *bytes >= 16 {
+                            let _ = writeln!(em.ir, "  {} = add <2 x i64> zeroinitializer, zeroinitializer", val_name(dst));
+                        } else if *bytes == 0 {
+                            let _ = writeln!(em.ir, "  {} = add <2 x i64> {}, zeroinitializer", val_name(dst), val_name(*src));
+                        } else {
+                            let sv = em.next_tmp();
+                            let sh = em.next_tmp();
+                            let b = *bytes as usize;
+                            let mask: Vec<String> = (0..16usize)
+                                .map(|i| {
+                                    let idx = if *left {
+                                        if i >= b { i - b } else { 16 }
+                                    } else {
+                                        if i + b < 16 { i + b } else { 16 }
+                                    };
+                                    format!("i32 {idx}")
+                                })
+                                .collect();
+                            let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to <16 x i8>", val_name(*src));
+                            let _ = writeln!(em.ir, "  {sh} = shufflevector <16 x i8> {sv}, <16 x i8> zeroinitializer, <16 x i32> <{}>", mask.join(", "));
+                            let _ = writeln!(em.ir, "  {} = bitcast <16 x i8> {sh} to <2 x i64>", val_name(dst));
+                        }
+                    }
+                }
+                X86Op::VecUnpack { elem_bits, high, lhs, rhs } => {
+                    if let Some(dst) = inst.dst {
+                        let (lanes, vty) = match *elem_bits {
+                            8 => (16usize, "<16 x i8>"),
+                            16 => (8usize, "<8 x i16>"),
+                            _ => return Err(EmitError::UnsupportedOp(format!("VecUnpack elem_bits={elem_bits}"))),
+                        };
+                        let half = lanes / 2;
+                        let base = if *high { half } else { 0 };
+                        let mut mask = Vec::with_capacity(lanes);
+                        for i in 0..half {
+                            mask.push(format!("i32 {}", base + i));
+                            mask.push(format!("i32 {}", lanes + base + i));
+                        }
+                        let lv = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let sh = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(*lhs));
+                        let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(*rhs));
+                        let _ = writeln!(em.ir, "  {sh} = shufflevector {vty} {lv}, {vty} {rv}, <{lanes} x i32> <{}>", mask.join(", "));
+                        let _ = writeln!(em.ir, "  {} = bitcast {vty} {sh} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::VecShuffle16 { high, src, imm8 } => {
+                    if let Some(dst) = inst.dst {
+                        let mut mask = Vec::with_capacity(8);
+                        for k in 0..8usize {
+                            let idx = if !*high {
+                                if k < 4 { ((imm8 >> (2 * k)) & 3) as usize } else { k }
+                            } else {
+                                if k < 4 { k } else { 4 + (((imm8 >> (2 * (k - 4))) & 3) as usize) }
+                            };
+                            mask.push(format!("i32 {idx}"));
+                        }
+                        let sv = em.next_tmp();
+                        let sh = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to <8 x i16>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {sh} = shufflevector <8 x i16> {sv}, <8 x i16> poison, <8 x i32> <{}>", mask.join(", "));
+                        let _ = writeln!(em.ir, "  {} = bitcast <8 x i16> {sh} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::Rorx { width, src, imm } => {
+                    if let Some(dst) = inst.dst {
+                        let (ty, mask_bits) = match width {
+                            Width::W32 => ("i32", 31u8),
+                            Width::W64 => ("i64", 63u8),
+                            _ => return Err(EmitError::UnsupportedOp(format!("Rorx width={width:?}"))),
+                        };
+                        let eff = imm & mask_bits;
+                        if eff == 0 {
+                            let _ = writeln!(em.ir, "  {} = add {ty} {}, 0", val_name(dst), val_name(*src));
+                        } else {
+                            let intr = format!("llvm.fshr.{ty}");
+                            em.needed_intrinsics
+                                .insert(format!("declare {ty} @{intr}({ty}, {ty}, {ty})"));
+                            let sv = val_name(*src);
+                            let _ = writeln!(em.ir, "  {} = call {ty} @{intr}({ty} {sv}, {ty} {sv}, {ty} {eff})", val_name(dst));
                         }
                     }
                 }
@@ -3990,6 +4184,59 @@ WITH_EH:
         );
         let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile rip_anchor_probe");
         let dis = disassemble_coff(&obj, "rip_anchor_probe");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn test_unknown132_tso_skip_relaxed_and_consecutive_dmb_ishst() {
+        // Sequence:
+        //   mov rax, [rcx]       ; TsoAcquire load -> fence acquire omitted because next shared op is TsoRelease store!
+        //   mov [rsp-8], rax     ; Relaxed stack store (thread-private!)
+        //   mov [rdx], rax       ; TsoRelease store #1 -> fence release (dmb ish)
+        //   mov [rdx+8], r8      ; TsoRelease store #2 -> llvm.aarch64.dmb(10) (dmb ishst)!
+        //   mov r9, [rcx+8]      ; TsoAcquire load -> resets store barrier state!
+        //   mov [rdx+16], r9     ; TsoRelease store #3 -> fence release (dmb ish) again!
+        //   ret
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x01,             // mov rax, [rcx]
+            0x48, 0x89, 0x44, 0x24, 0xf8, // mov [rsp-8], rax
+            0x48, 0x89, 0x02,             // mov [rdx], rax
+            0x4c, 0x89, 0x42, 0x08,       // mov [rdx+8], r8
+            0x4c, 0x8b, 0x49, 0x08,       // mov r9, [rcx+8]
+            0x4c, 0x89, 0x4a, 0x10,       // mov [rdx+16], r9
+            0xc3,                         // ret
+        ];
+        let mut func = aot_x86_ir::lift::lift_function(
+            "tso_u132_probe",
+            0x140022000,
+            code,
+            &aot_x86_ir::lift::LiftConfig::default(),
+        )
+        .expect("lift tso_u132_probe");
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "tso_u132_probe", &opts, false)
+            .expect("emit tso_u132_probe");
+        assert!(
+            !ir.contains("fence acquire"),
+            "expected both TsoAcquire fence acquires omitted before TsoRelease stores:
+{ir}"
+        );
+        assert!(
+            ir.contains("call void @llvm.aarch64.dmb(i32 10)"),
+            "expected consecutive TsoRelease store to emit dmb ishst intrinsic:
+{ir}"
+        );
+        assert_eq!(
+            ir.matches("fence release").count(),
+            2,
+            "expected exactly 2 full fence release (store #1 and store #3 after load):
+{ir}"
+        );
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile tso_u132_probe");
+        let dis = disassemble_coff(&obj, "tso_u132_probe");
+        assert!(dis.contains("dmb	ishst"), "expected dmb ishst in disassembly:
+{dis}");
         assert_zero_forbidden_ec_regs(&dis);
     }
 }

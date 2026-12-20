@@ -771,19 +771,49 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
             .iter()
             .map(|(_, va, sym, f)| (*va, sym.as_str(), f))
             .collect();
-        let v2_fast_map = aot_llvm_v2::build_v2_fast_callees(&fn_refs);
+        let mut v2_fast_map = aot_llvm_v2::build_v2_fast_callees(&fn_refs);
+        let mut failed_vas: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         for (_root_rva, guest_va, sym, x86_fn) in &v2_fns {
-            if let Ok((ir_text, intrs, _needs_deopt)) =
-                aot_llvm_v2::emit_guest_context_function_ir_with_callees(
-                    x86_fn,
-                    sym,
-                    &v2_emit_opts,
-                    true,
-                    &v2_fast_map,
-                )
-            {
-                v2_intrinsics.extend(intrs);
-                v2_lifted_ir.insert(*guest_va, ir_text);
+            match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                x86_fn,
+                sym,
+                &v2_emit_opts,
+                true,
+                &v2_fast_map,
+            ) {
+                Ok((ir_text, intrs, _needs_deopt)) => {
+                    v2_intrinsics.extend(intrs);
+                    v2_lifted_ir.insert(*guest_va, ir_text);
+                }
+                Err(_) => {
+                    failed_vas.insert(*guest_va);
+                }
+            }
+        }
+        // Unknown #127 Part 3: If any function that failed emission was in v2_fast_map,
+        // prune it and re-emit so no caller references an undefined `_v2fast` symbol.
+        if failed_vas.iter().any(|va| v2_fast_map.contains_key(va)) {
+            for va in &failed_vas {
+                v2_fast_map.remove(va);
+            }
+            v2_intrinsics.clear();
+            v2_lifted_ir.clear();
+            for (_root_rva, guest_va, sym, x86_fn) in &v2_fns {
+                if failed_vas.contains(guest_va) {
+                    continue;
+                }
+                if let Ok((ir_text, intrs, _needs_deopt)) =
+                    aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                        x86_fn,
+                        sym,
+                        &v2_emit_opts,
+                        true,
+                        &v2_fast_map,
+                    )
+                {
+                    v2_intrinsics.extend(intrs);
+                    v2_lifted_ir.insert(*guest_va, ir_text);
+                }
             }
         }
         eprintln!(

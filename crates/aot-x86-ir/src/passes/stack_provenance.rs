@@ -262,6 +262,195 @@ pub fn run(func: &mut X86Function) -> usize {
         }
     }
 
+    // 3b. Slot-granular post-escape analysis (Unknown #127 Part 3):
+    //     Compute the maximum known RSP-relative offset of any escaped stack pointer.
+    //     If every escaped stack pointer has a known constant offset `max_escaped_off`:
+    //     - Win64 home-space slots (`8..=32`) are strictly above the return address `[0]`
+    //       and cannot alias any escaped local frame pointer (`max_escaped_off < 0`).
+    //     - Proven prologue callee-saved spill slots (stored from EntryGpr(non-volatile) or
+    //       EntryXmm(Xmm6..Xmm15) in the prologue block before any escape, with zero dynamic
+    //       stack stores and zero overlapping stores) strictly above `max_escaped_off` cannot
+    //       be part of any escaped local object.
+    let mut all_escapes_known = true;
+    let mut max_escaped_off: Option<i32> = None;
+    let mut record_escaped_val = |v: &ValueId| {
+        if let Some(&opt_off) = stack_ptrs.get(v) {
+            match opt_off {
+                Some(off) => {
+                    max_escaped_off = Some(max_escaped_off.map_or(off, |m| m.max(off)));
+                }
+                None => {
+                    all_escapes_known = false;
+                }
+            }
+        }
+    };
+    if frame_escapes {
+        for b in &func.blocks {
+            for inst in &b.insts {
+                match &inst.op {
+                    X86Op::Store { val, .. } => record_escaped_val(val),
+                    X86Op::CallDirect { in_gprs, .. } => {
+                        for (g, a) in in_gprs {
+                            if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                                record_escaped_val(a);
+                            }
+                        }
+                    }
+                    X86Op::CallExternal { target, deopt, .. } => {
+                        record_escaped_val(target);
+                        for &(gpr, v) in &deopt.live_gprs {
+                            if matches!(gpr, Gpr::Rcx | Gpr::Rdx | Gpr::R8 | Gpr::R9 | Gpr::Rax) {
+                                record_escaped_val(&v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut prologue_saved_slots: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    if frame_escapes && all_escapes_known {
+        // Identify entry-value definitions for Win64 callee-saved GPRs and XMMs.
+        let mut entry_cs_vals: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+        for b in &func.blocks {
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                match &inst.op {
+                    X86Op::EntryGpr(g)
+                        if matches!(
+                            g,
+                            Gpr::Rbx
+                                | Gpr::Rbp
+                                | Gpr::Rsi
+                                | Gpr::Rdi
+                                | Gpr::R12
+                                | Gpr::R13
+                                | Gpr::R14
+                                | Gpr::R15
+                        ) =>
+                    {
+                        entry_cs_vals.insert(dst);
+                    }
+                    X86Op::EntryXmm(x) if x.0 >= 6 => {
+                        entry_cs_vals.insert(dst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Check all stack stores across the function to ensure no dynamic stack stores or
+        // overlapping overwrites of candidate prologue callee-saved slots.
+        let mut has_dynamic_stack_store = false;
+        let mut all_stack_stores: Vec<(usize, usize, i32, i32)> = Vec::new();
+        for (bidx, b) in func.blocks.iter().enumerate() {
+            for (iidx, inst) in b.insts.iter().enumerate() {
+                let (addr, sz) = match &inst.op {
+                    X86Op::Store { ty, addr, .. } => {
+                        let s = match ty {
+                            crate::ir::MemType::I8 => 1,
+                            crate::ir::MemType::I16 => 2,
+                            crate::ir::MemType::I32 | crate::ir::MemType::F32 => 4,
+                            crate::ir::MemType::I64 | crate::ir::MemType::F64 => 8,
+                            crate::ir::MemType::V128 => 16,
+                        };
+                        (addr, s)
+                    }
+                    X86Op::StoreScalarFp { fp_w, addr, .. } => {
+                        let s = match fp_w {
+                            crate::ir::FpWidth::F32 => 4,
+                            crate::ir::FpWidth::F64 => 8,
+                        };
+                        (addr, s)
+                    }
+                    X86Op::RepStos { .. } | X86Op::RepMovs { .. } => {
+                        has_dynamic_stack_store = true;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if addr.seg_gs {
+                    continue;
+                }
+                if let Some(base) = addr.base {
+                    if let Some(&base_off) = stack_ptrs.get(&base) {
+                        let off_opt = if addr.index.is_some() {
+                            None
+                        } else {
+                            base_off.and_then(|o| {
+                                (o as i64)
+                                    .checked_add(addr.disp)
+                                    .and_then(|v| i32::try_from(v).ok())
+                            })
+                        };
+                        match off_opt {
+                            Some(off) => all_stack_stores.push((bidx, iidx, off, sz)),
+                            None => has_dynamic_stack_store = true,
+                        }
+                    }
+                }
+            }
+        }
+        if !has_dynamic_stack_store && !func.blocks.is_empty() {
+            // Prologue block is block 0 or its unique Jump target (synthetic entry -> real prologue).
+            let mut pro_blocks = vec![0usize];
+            if let crate::ir::Terminator::Jump(tgt) = func.blocks[0].term {
+                if let Some(&tidx) = id_to_idx.get(&tgt) {
+                    if tidx != 0 {
+                        pro_blocks.push(tidx);
+                    }
+                }
+            }
+            for &bidx in &pro_blocks {
+                if escaped_in[bidx] {
+                    continue;
+                }
+                let mut seen_esc = false;
+                for (iidx, inst) in func.blocks[bidx].insts.iter().enumerate() {
+                    if is_escape_inst(&inst.op) {
+                        seen_esc = true;
+                    }
+                    if seen_esc {
+                        break;
+                    }
+                    let (addr, val, sz) = match &inst.op {
+                        X86Op::Store { ty, addr, val, .. } => {
+                            let s = match ty {
+                                crate::ir::MemType::I64 => 8,
+                                crate::ir::MemType::V128 => 16,
+                                _ => continue,
+                            };
+                            (addr, *val, s)
+                        }
+                        _ => continue,
+                    };
+                    if !entry_cs_vals.contains(&val) || addr.seg_gs || addr.index.is_some() {
+                        continue;
+                    }
+                    let Some(base) = addr.base else { continue };
+                    let Some(&Some(base_off)) = stack_ptrs.get(&base) else { continue };
+                    let Some(off) = (base_off as i64)
+                        .checked_add(addr.disp)
+                        .and_then(|v| i32::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    if off >= 0 {
+                        continue;
+                    }
+                    let overlaps_other = all_stack_stores.iter().any(|&(sb, si, soff, ssz)| {
+                        !(sb == bidx && si == iidx) && soff < off + sz && off < soff + ssz
+                    });
+                    if !overlaps_other {
+                        prologue_saved_slots.insert(off);
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Tag stack-derived Load/Store instructions.
     let mut tagged = 0;
     for (idx, b) in func.blocks.iter_mut().enumerate() {
@@ -298,14 +487,20 @@ pub fn run(func: &mut X86Function) -> usize {
                                 .and_then(|s| i32::try_from(s).ok())
                         })
                     };
-                    // A local frame slot (`final_off < 0`) accessed strictly before any
-                    // stack-pointer escape is reachable is provably thread-private.
-                    // Caller stack slots (`>= 0`) or unknown offsets (`None`) remain
-                    // governed by `frame_escapes` when `cur_escaped` or conservative.
                     let slot_escapes = if !frame_escapes {
                         false
                     } else if !cur_escaped && matches!(final_off, Some(off) if off < 0) {
                         false
+                    } else if all_escapes_known {
+                        match (final_off, max_escaped_off) {
+                            (Some(off), Some(max_e)) if (8..=32).contains(&off) && max_e < 0 => false,
+                            (Some(off), Some(max_e))
+                                if prologue_saved_slots.contains(&off) && max_e < off =>
+                            {
+                                false
+                            }
+                            _ => true,
+                        }
                     } else {
                         true
                     };
@@ -370,6 +565,48 @@ mod tests {
             stack_stores,
             vec![(Some(-8), false), (Some(-24), true)],
             "pre-escape prologue push must have escapes=false; post-escape store must have escapes=true"
+        );
+    }
+
+    #[test]
+    fn test_unknown127_part3_post_escape_callee_saved_restore_and_home_space() {
+        // Prologue pushes rbx at [rsp - 8], allocates 0x10, escapes [rsp - 24] to [rcx],
+        // reads home-space [rsp + 8] (entry [rsp + 8]), and pops rbx from [rsp - 8].
+        let code: &[u8] = &[
+            0x53,                   // push rbx             -> [rsp_entry - 8]
+            0x48, 0x83, 0xec, 0x10, // sub rsp, 0x10
+            0x48, 0x8d, 0x04, 0x24, // lea rax, [rsp]       -> [rsp_entry - 24]
+            0x48, 0x89, 0x01,       // mov [rcx], rax       -> escapes (-24)
+            0x48, 0x8b, 0x44, 0x24, 0x20, // mov rax, [rsp+0x20] -> [rsp_entry + 8] (home space)
+            0x48, 0x83, 0xc4, 0x10, // add rsp, 0x10
+            0x5b,                   // pop rbx              -> [rsp_entry - 8] (callee-saved restore)
+            0xc3,                   // ret
+        ];
+        let mut func = crate::lift::lift_function(
+            "slot_granular_test",
+            0x140020100,
+            code,
+            &crate::lift::LiftConfig::default(),
+        )
+        .expect("lift slot_granular_test");
+        run(&mut func);
+
+        let stack_loads: Vec<(Option<i32>, bool)> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|inst| match inst.op {
+                X86Op::Load {
+                    prov: MemProvenance::GuestStackFrame { offset, escapes },
+                    ..
+                } => Some((offset, escapes)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stack_loads,
+            vec![(Some(8), false), (Some(-8), false)],
+            "Win64 home-space [rsp+8] and prologue callee-saved restore [rsp-8] must be non-escaped when max_escaped_off == -24"
         );
     }
 }

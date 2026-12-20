@@ -211,6 +211,7 @@ pub enum VecIntBinOp {
     CmpGt,
     CmpEq,
     MulUdq,
+    SubUsat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -233,6 +234,8 @@ pub enum VecBitOp {
     Xor,
     And,
     Or,
+    /// `(~lhs) & rhs` (`PANDN`, `ANDNPS`, `ANDNPD`).
+    AndNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -602,6 +605,36 @@ pub enum X86Op {
         src: ValueId,
         count: u8,
     },
+    /// SSE2 `PACKUSWB`: pack 8 signed i16 lanes from `lhs` and 8 from `rhs` into 16 unsigned-saturated u8 lanes.
+    VecPackUsWb {
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// SSE2 `PSLLDQ` / `PSRLDQ`: shift 128-bit vector left (`left=true`) or right (`left=false`) by `bytes` bytes.
+    VecByteShift {
+        left: bool,
+        src: ValueId,
+        bytes: u8,
+    },
+    /// SSE2 `PUNPCKLBW/WD` (`high=false`) / `PUNPCKHBW/WD` (`high=true`): interleave `elem_bits` (8 or 16) lanes.
+    VecUnpack {
+        elem_bits: u8,
+        high: bool,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// SSE2 `PSHUFLW` (`high=false`) / `PSHUFHW` (`high=true`): shuffle 4 x i16 lanes in low/high 64-bit half.
+    VecShuffle16 {
+        high: bool,
+        src: ValueId,
+        imm8: u8,
+    },
+    /// BMI2 `RORX`: non-flag-modifying rotate right by `imm` (32-bit or 64-bit).
+    Rorx {
+        width: Width,
+        src: ValueId,
+        imm: u8,
+    },
     /// SSE2 `CVTSS2SD`: widen low f32 lane of `src` to f64, merging into lane 0 of `dst_vec`.
     CvtSs2Sd {
         dst_vec: ValueId,
@@ -781,7 +814,9 @@ impl X86Inst {
             | X86Op::VecBitwise { lhs, rhs, .. }
             | X86Op::VecIntBin { lhs, rhs, .. }
             | X86Op::FpCmp { lhs, rhs, .. }
-            | X86Op::VecShuffle { lhs, rhs, .. } => {
+            | X86Op::VecShuffle { lhs, rhs, .. }
+            | X86Op::VecPackUsWb { lhs, rhs }
+            | X86Op::VecUnpack { lhs, rhs, .. } => {
                 out.push(*lhs);
                 out.push(*rhs);
             }
@@ -793,6 +828,9 @@ impl X86Inst {
             | X86Op::CvtDq2Ps { src }
             | X86Op::CvtTps2Dq { src }
             | X86Op::VecIntShiftImm { src, .. }
+            | X86Op::VecByteShift { src, .. }
+            | X86Op::VecShuffle16 { src, .. }
+            | X86Op::Rorx { src, .. }
             | X86Op::MovGprToXmm { src, .. }
             | X86Op::MovXmmToGpr { src, .. }
             | X86Op::X87UnaryF64 { src, .. }
@@ -971,7 +1009,9 @@ impl X86Inst {
             | X86Op::VecBitwise { lhs, rhs, .. }
             | X86Op::VecIntBin { lhs, rhs, .. }
             | X86Op::FpCmp { lhs, rhs, .. }
-            | X86Op::VecShuffle { lhs, rhs, .. } => {
+            | X86Op::VecShuffle { lhs, rhs, .. }
+            | X86Op::VecPackUsWb { lhs, rhs }
+            | X86Op::VecUnpack { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
@@ -983,6 +1023,9 @@ impl X86Inst {
             | X86Op::CvtDq2Ps { src }
             | X86Op::CvtTps2Dq { src }
             | X86Op::VecIntShiftImm { src, .. }
+            | X86Op::VecByteShift { src, .. }
+            | X86Op::VecShuffle16 { src, .. }
+            | X86Op::Rorx { src, .. }
             | X86Op::MovGprToXmm { src, .. }
             | X86Op::MovXmmToGpr { src, .. }
             | X86Op::X87UnaryF64 { src, .. }
