@@ -111,6 +111,12 @@ pub(crate) enum FlagOrigin {
         val: ValueId,
         bit_idx: ValueId,
     },
+    /// BMI2 `BZHI`: `CF = (index & 0xff) >= W`, `ZF = (res == 0)`, `SF = (res <s 0)`, `OF = 0`.
+    Bzhi {
+        width: Width,
+        res: ValueId,
+        index: ValueId,
+    },
     /// `ADC lhs, rhs, cf_in` (`res = lhs + rhs + cf_in`).
     Adc {
         width: Width,
@@ -775,6 +781,89 @@ pub(crate) fn emit_eval_cond_i1(
                         Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on ConstCf")))
                     }
                 }
+            }
+        }
+        FlagOrigin::Bzhi { width, res, index } => {
+            let ty = llvm_int_ty(*width);
+            let w_bits = width.bits() as u64;
+            let rv = val_name(*res);
+            let iv = val_name(*index);
+            let emit_cf = |ir: &mut String, tmp_idx: &mut u32| -> String {
+                let n8 = next_tmp(tmp_idx);
+                let cf = next_tmp(tmp_idx);
+                let _ = writeln!(ir, "  {n8} = and {ty} {iv}, 255");
+                let _ = writeln!(ir, "  {cf} = icmp uge {ty} {n8}, {w_bits}");
+                cf
+            };
+            match cc {
+                CondCode::E => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp eq {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::Ne => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp ne {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::S => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp slt {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::Ns => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp sge {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::B => Ok(emit_cf(ir, tmp_idx)),
+                CondCode::Ae => {
+                    let cf = emit_cf(ir, tmp_idx);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = xor i1 {cf}, true");
+                    Ok(t)
+                }
+                CondCode::Be => {
+                    let cf = emit_cf(ir, tmp_idx);
+                    let zf = next_tmp(tmp_idx);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {zf} = icmp eq {ty} {rv}, 0");
+                    let _ = writeln!(ir, "  {t} = or i1 {cf}, {zf}");
+                    Ok(t)
+                }
+                CondCode::A => {
+                    let cf = emit_cf(ir, tmp_idx);
+                    let nz = next_tmp(tmp_idx);
+                    let nc = next_tmp(tmp_idx);
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {nz} = icmp ne {ty} {rv}, 0");
+                    let _ = writeln!(ir, "  {nc} = xor i1 {cf}, true");
+                    let _ = writeln!(ir, "  {t} = and i1 {nz}, {nc}");
+                    Ok(t)
+                }
+                CondCode::O => Ok("false".to_string()),
+                CondCode::No => Ok("true".to_string()),
+                CondCode::L => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp slt {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::Ge => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp sge {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::Le => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp sle {ty} {rv}, 0");
+                    Ok(t)
+                }
+                CondCode::G => {
+                    let t = next_tmp(tmp_idx);
+                    let _ = writeln!(ir, "  {t} = icmp sgt {ty} {rv}, 0");
+                    Ok(t)
+                }
+                _ => Err(EmitError::UnsupportedOp(format!("CondCode::{cc:?} on Bzhi"))),
             }
         }
         FlagOrigin::BitTest { width, val, bit_idx } => {

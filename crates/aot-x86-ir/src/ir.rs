@@ -208,6 +208,9 @@ pub enum FpBinOp {
 pub enum VecIntBinOp {
     Add,
     Sub,
+    CmpGt,
+    CmpEq,
+    MulUdq,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -480,6 +483,19 @@ pub enum X86Op {
         width: Width,
         addr: AddrExpr,
         delta: ValueId,
+    },
+    /// `XCHG [mem], reg` atomic exchange (implicit `LOCK`, returns old value, no flags).
+    AtomicXchg {
+        width: Width,
+        addr: AddrExpr,
+        val: ValueId,
+    },
+    /// BMI2 `BZHI` zero high bits starting at bit position `index & 0xff`.
+    Bzhi {
+        width: Width,
+        src: ValueId,
+        index: ValueId,
+        flag_needed: bool,
     },
     /// Architectural XMM entry value (`W128`).
     EntryXmm(Xmm),
@@ -881,6 +897,14 @@ impl X86Inst {
                 out.extend(addr.used_values());
                 out.push(*delta);
             }
+            X86Op::AtomicXchg { addr, val, .. } => {
+                out.extend(addr.used_values());
+                out.push(*val);
+            }
+            X86Op::Bzhi { src, index, .. } => {
+                out.push(*src);
+                out.push(*index);
+            }
             X86Op::RepStos { dst, val, count, .. } => {
                 out.push(*dst);
                 out.push(*val);
@@ -1041,6 +1065,14 @@ impl X86Inst {
             X86Op::AtomicXadd { addr, delta, .. } => {
                 addr.visit_values_mut(&mut f);
                 f(delta);
+            }
+            X86Op::AtomicXchg { addr, val, .. } => {
+                addr.visit_values_mut(&mut f);
+                f(val);
+            }
+            X86Op::Bzhi { src, index, .. } => {
+                f(src);
+                f(index);
             }
             X86Op::RepStos { dst, val, count, .. } => {
                 f(dst);

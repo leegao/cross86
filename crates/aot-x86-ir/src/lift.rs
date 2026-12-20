@@ -1902,6 +1902,111 @@ pub fn lift_function_with_rodata(
                 Mnemonic::Std => {
                     df_known_zero = false;
                 }
+                Mnemonic::Bzhi => {
+                    let w = builder.operand_width(inst, 0)?;
+                    if !matches!(w, Width::W32 | Width::W64) {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let src = builder.read_operand(inst, 1, w)?;
+                    let index = builder.read_operand(inst, 2, w)?;
+                    let (res, _) = builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Bzhi {
+                            width: w,
+                            src,
+                            index,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                    builder.write_operand(inst, 0, w, res.unwrap())?;
+                }
+                Mnemonic::Xchg => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let k0 = inst.op_kind(0);
+                    let k1 = inst.op_kind(1);
+                    if k0 == OpKind::Register && k1 == OpKind::Register {
+                        let v0 = builder.read_operand(inst, 0, w)?;
+                        let v1 = builder.read_operand(inst, 1, w)?;
+                        builder.write_operand(inst, 0, w, v1)?;
+                        builder.write_operand(inst, 1, w, v0)?;
+                    } else if k0 == OpKind::Memory && k1 == OpKind::Register {
+                        let (addr, _) = builder.build_mem_addr(inst)?;
+                        let val = builder.read_operand(inst, 1, w)?;
+                        let (old, _) = builder.emit(
+                            Some(w),
+                            false,
+                            X86Op::AtomicXchg { width: w, addr, val },
+                            rip,
+                        );
+                        builder.write_operand(inst, 1, w, old.unwrap())?;
+                    } else if k0 == OpKind::Register && k1 == OpKind::Memory {
+                        let (addr, _) = builder.build_mem_addr(inst)?;
+                        let val = builder.read_operand(inst, 0, w)?;
+                        let (old, _) = builder.emit(
+                            Some(w),
+                            false,
+                            X86Op::AtomicXchg { width: w, addr, val },
+                            rip,
+                        );
+                        builder.write_operand(inst, 0, w, old.unwrap())?;
+                    } else {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                }
+                Mnemonic::Stosq if inst.has_rep_prefix() => {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::RepStos {
+                            elem_w: Width::W64,
+                            dst,
+                            val: rax,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let c3 = builder.emit_const(Width::W8, 3, rip);
+                    let (bytes_cnt, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Shift {
+                            kind: AluKind::Shl,
+                            width: Width::W64,
+                            val: cnt,
+                            count: c3,
+                            flag_needed: false,
+                            prev_flags: None,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: Some(bytes_cnt.unwrap()),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let zero = builder.emit_const(Width::W64, 0, rip);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, zero);
+                }
                 Mnemonic::Stosb if inst.has_rep_prefix() => {
                     if !df_known_zero {
                         return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
@@ -2155,16 +2260,6 @@ pub fn lift_function_with_rodata(
                         rip,
                     );
                     builder.write_operand(&inst, 0, w, res.expect("bmi2 shift"))?;
-                }
-                Mnemonic::Xchg
-                    if inst.op_kind(0) == OpKind::Register
-                        && inst.op_kind(1) == OpKind::Register =>
-                {
-                    let w = builder.operand_width(&inst, 0)?;
-                    let a = builder.read_operand(&inst, 0, w)?;
-                    let b = builder.read_operand(&inst, 1, w)?;
-                    builder.write_operand(&inst, 0, w, b)?;
-                    builder.write_operand(&inst, 1, w, a)?;
                 }
                 Mnemonic::Stosq if inst.has_rep_prefix() => {
                     if !df_known_zero {
@@ -3066,7 +3161,10 @@ pub fn lift_function_with_rodata(
                     }
                 }
                 Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Paddd | Mnemonic::Paddq
-                | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq => {
+                | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Psubd | Mnemonic::Psubq
+                | Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd
+                | Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd
+                | Mnemonic::Pmuludq => {
                     let (op, elem_bits) = match m {
                         Mnemonic::Paddb => (VecIntBinOp::Add, 8u8),
                         Mnemonic::Paddw => (VecIntBinOp::Add, 16u8),
@@ -3076,6 +3174,13 @@ pub fn lift_function_with_rodata(
                         Mnemonic::Psubw => (VecIntBinOp::Sub, 16u8),
                         Mnemonic::Psubd => (VecIntBinOp::Sub, 32u8),
                         Mnemonic::Psubq => (VecIntBinOp::Sub, 64u8),
+                        Mnemonic::Pcmpgtb => (VecIntBinOp::CmpGt, 8u8),
+                        Mnemonic::Pcmpgtw => (VecIntBinOp::CmpGt, 16u8),
+                        Mnemonic::Pcmpgtd => (VecIntBinOp::CmpGt, 32u8),
+                        Mnemonic::Pcmpeqb => (VecIntBinOp::CmpEq, 8u8),
+                        Mnemonic::Pcmpeqw => (VecIntBinOp::CmpEq, 16u8),
+                        Mnemonic::Pcmpeqd => (VecIntBinOp::CmpEq, 32u8),
+                        Mnemonic::Pmuludq => (VecIntBinOp::MulUdq, 64u8),
                         _ => unreachable!(),
                     };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {

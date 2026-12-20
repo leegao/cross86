@@ -64,7 +64,7 @@ pub fn run(func: &mut X86Function) -> usize {
                                 removed_this_round += 1;
                                 continue;
                             }
-                            X86Op::Alu { flag_needed, .. } => {
+                            X86Op::Alu { flag_needed, .. } | X86Op::Bzhi { flag_needed, .. } => {
                                 *flag_needed = false;
                                 inst.flag_def = None;
                                 removed_this_round += 1;

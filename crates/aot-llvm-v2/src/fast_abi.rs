@@ -10,13 +10,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use aot_x86_ir::{BlockId, Gpr, Terminator, ValueId, Width, X86Function, X86Op, Xmm};
+use aot_x86_ir::{AluKind, BlockId, FpWidth, Gpr, MemProvenance, MemType, Terminator, ValueId, Width, X86Function, X86Op, Xmm};
 
 /// Signature of an intra-module `fastcc` v2->v2 callee (`@"#<sym>_v2"`).
 #[derive(Debug, Clone)]
 pub struct V2FastCallee {
     pub sym: String,
     pub needs_state: bool,
+    /// True iff the callee may write to `%state` on a returning path (e.g. calls `@__c86_ext_call`).
+    /// False when `%state` is only read for `image_slide` (`rip_rel`) or `teb` (`seg_gs`).
+    pub clobbers_state: bool,
     pub entry_gprs: Vec<Gpr>,
     pub entry_xmms: Vec<Xmm>,
     pub out_gprs: Vec<Gpr>,
@@ -89,6 +92,7 @@ pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCal
 pub struct FnSummary {
     pub sym: String,
     local_needs_state: bool,
+    local_clobbers_state: bool,
     local_mod_gprs: BTreeSet<Gpr>,
     local_mod_xmms: BTreeSet<Xmm>,
     local_need_gprs: BTreeSet<Gpr>,
@@ -191,11 +195,456 @@ fn trace_entry_xmms(
     out.into_iter().collect()
 }
 
+
+
+/// Traces `root` through `Copy` chains to see if it is directly an `EntryGpr(g)`.
+fn trace_direct_entry_gpr(root: ValueId, defs: &HashMap<ValueId, DefKind<'_>>) -> Option<Gpr> {
+    let mut cur = root;
+    let mut visited = HashSet::new();
+    while visited.insert(cur) {
+        match defs.get(&cur) {
+            Some(DefKind::Inst(X86Op::EntryGpr(g))) => return Some(*g),
+            Some(DefKind::Inst(X86Op::Copy(Width::W64, src))) => cur = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Traces `root` through `Copy` chains to see if it is directly an `EntryXmm(x)`.
+fn trace_direct_entry_xmm(root: ValueId, defs: &HashMap<ValueId, DefKind<'_>>) -> Option<Xmm> {
+    let mut cur = root;
+    let mut visited = HashSet::new();
+    while visited.insert(cur) {
+        match defs.get(&cur) {
+            Some(DefKind::Inst(X86Op::EntryXmm(x))) => return Some(*x),
+            Some(DefKind::Inst(X86Op::Copy(Width::W128, src))) => cur = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Unknown #130: Proves which entry-block callee-saved stack slots `[entry_rsp + off]`
+/// hold `EntryGpr(g)` / `EntryXmm(x)` unchanged across the entire function.
+///
+/// Soundness requirements (all verified statically on `X86Function`):
+/// 1. The save occurs in `func.blocks[0]` (unique entry block, dominates all blocks)
+///    before any `CallDirect`/`CallExternal`, at `GuestStackFrame { offset: Some(off) }`
+///    with `off < 0` (prologue frame slot) or `off in [8, 32]` (Win64 home space for GPR).
+/// 2. No dynamic-offset stack store (`GuestStackFrame { offset: None }`) and no
+///    `RepStos`/`RepMovs` exists in the function.
+/// 3. No stack store (`Store`, `StoreScalarFp`, `AtomicCmpxchg`, `AtomicXadd`) in any
+///    block overlaps `[off, off + size)` except an identical store of the same entry reg.
+/// 4. At every `CallDirect`/`CallExternal`, the guest stack pointer offset `call_rsp`
+///    is statically known and its 32-byte Win64 shadow space (`[call_rsp, call_rsp + 32)`)
+///    lies strictly below `off` (`call_rsp + 32 <= off`).
+/// 5. No escaped stack pointer (`Store.val`, non-RSP/RBP `CallDirect.in_gprs`, or
+///    non-RSP/RBP `CallExternal.deopt.live_gprs`) has unknown offset or `offset >= off`.
+///
+/// Returns `(saved_gpr_slots, saved_xmm_slots, gpr_save_inst_indices, xmm_save_inst_indices)`
+/// where inst indices are inside `func.blocks[0]`.
+fn find_saved_callee_slots(
+    func: &X86Function,
+    defs: &HashMap<ValueId, DefKind<'_>>,
+) -> (
+    HashMap<i32, Gpr>,
+    HashMap<i32, Xmm>,
+    usize,
+    HashMap<usize, Gpr>,
+    HashMap<usize, Xmm>,
+) {
+    let empty = (HashMap::new(), HashMap::new(), 0usize, HashMap::new(), HashMap::new());
+    if func.blocks.is_empty() {
+        return empty;
+    }
+
+    // 1. Recompute constant stack-pointer offsets (same fixpoint as stack_provenance.rs)
+    //    so we can verify `call_rsp` shadow-space separation and escaped pointer bounds.
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut call_pre_rsp: HashMap<ValueId, ValueId> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match (inst.dst, &inst.op) {
+                (Some(dst), X86Op::Const(_, v)) => {
+                    consts.insert(dst, *v as i64);
+                }
+                (Some(tok), X86Op::CallDirect { in_gprs, .. }) => {
+                    if let Some(&(_, rsp_v)) = in_gprs.iter().find(|&&(g, _)| g == Gpr::Rsp) {
+                        call_pre_rsp.insert(tok, rsp_v);
+                    }
+                }
+                (Some(tok), X86Op::CallExternal { deopt, .. }) => {
+                    if let Some(&(_, rsp_v)) = deopt.live_gprs.iter().find(|&&(g, _)| g == Gpr::Rsp) {
+                        call_pre_rsp.insert(tok, rsp_v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // 2. Sound 2-phase stack-pointer propagation:
+    //    Phase A: Mark every value that can originate from a non-stack source as `non_stack`
+    //             and propagate to fixpoint (any Phi with a non-stack incoming edge is non-stack).
+    //    Phase B: Propagate exact RSP-relative offsets (Some(off) / None) only across values
+    //             proven NOT in `non_stack`, safely handling loop-carried RSP PHIs.
+    let mut non_stack: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            let Some(dst) = inst.dst else { continue };
+            let may_be_stack = matches!(
+                &inst.op,
+                X86Op::EntryGpr(Gpr::Rsp)
+                    | X86Op::CallResultGpr { gpr: Gpr::Rsp, .. }
+                    | X86Op::Copy(_, _)
+                    | X86Op::Alu {
+                        kind: AluKind::Add | AluKind::Sub,
+                        rhs: Some(_),
+                        ..
+                    }
+            ) || matches!(&inst.op, X86Op::Lea(addr) if !addr.seg_gs && addr.base.is_some());
+            if !may_be_stack {
+                non_stack.insert(dst);
+            }
+        }
+    }
+    let mut ns_changed = true;
+    while ns_changed {
+        ns_changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if !non_stack.contains(&phi.dst)
+                    && phi.incoming.iter().any(|(_, v)| non_stack.contains(v))
+                {
+                    non_stack.insert(phi.dst);
+                    ns_changed = true;
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                if non_stack.contains(&dst) {
+                    continue;
+                }
+                let is_ns = match &inst.op {
+                    X86Op::EntryGpr(Gpr::Rsp) => false,
+                    X86Op::CallResultGpr { call_id, gpr: Gpr::Rsp } => call_pre_rsp
+                        .get(call_id)
+                        .map_or(true, |pre| non_stack.contains(pre)),
+                    X86Op::Copy(_, src) => non_stack.contains(src),
+                    X86Op::Lea(addr) if !addr.seg_gs => {
+                        addr.base.map_or(true, |base| non_stack.contains(&base))
+                    }
+                    X86Op::Alu {
+                        kind: AluKind::Add | AluKind::Sub,
+                        lhs,
+                        rhs: Some(_),
+                        ..
+                    } => non_stack.contains(lhs),
+                    _ => true,
+                };
+                if is_ns {
+                    non_stack.insert(dst);
+                    ns_changed = true;
+                }
+            }
+        }
+    }
+
+    let mut stack_ptrs: BTreeMap<ValueId, Option<i32>> = BTreeMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if non_stack.contains(&phi.dst) {
+                    continue;
+                }
+                let visited: Vec<Option<i32>> = phi
+                    .incoming
+                    .iter()
+                    .filter(|(_, v)| *v != phi.dst)
+                    .filter_map(|(_, v)| stack_ptrs.get(v).copied())
+                    .collect();
+                if !visited.is_empty() {
+                    let first = visited[0];
+                    let merged = if visited.iter().all(|&x| x == first) {
+                        first
+                    } else {
+                        None
+                    };
+                    if stack_ptrs.get(&phi.dst).copied() != Some(merged) {
+                        stack_ptrs.insert(phi.dst, merged);
+                        changed = true;
+                    }
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                if non_stack.contains(&dst) || matches!(stack_ptrs.get(&dst), Some(None)) {
+                    continue;
+                }
+                let derived = match &inst.op {
+                    X86Op::EntryGpr(Gpr::Rsp) => Some(Some(0i32)),
+                    X86Op::CallResultGpr { call_id, gpr: Gpr::Rsp } => {
+                        call_pre_rsp
+                            .get(call_id)
+                            .and_then(|pre| stack_ptrs.get(pre).copied())
+                    }
+                    X86Op::Copy(_, src) => stack_ptrs.get(src).copied(),
+                    X86Op::Lea(addr) if !addr.seg_gs => {
+                        addr.base.and_then(|base| {
+                            stack_ptrs.get(&base).map(|base_off| {
+                                if addr.index.is_some() {
+                                    None
+                                } else {
+                                    base_off.and_then(|o| {
+                                        (o as i64)
+                                            .checked_add(addr.disp)
+                                            .and_then(|s| i32::try_from(s).ok())
+                                    })
+                                }
+                            })
+                        })
+                    }
+                    X86Op::Alu {
+                        kind: AluKind::Add | AluKind::Sub,
+                        lhs,
+                        rhs: Some(rhs),
+                        ..
+                    } => {
+                        if let Some(base_off) = stack_ptrs.get(lhs) {
+                            let delta = consts.get(rhs).copied();
+                            let new_off = match (base_off, delta, &inst.op) {
+                                (Some(o), Some(d), X86Op::Alu { kind: AluKind::Add, .. }) => {
+                                    (*o as i64).checked_add(d).and_then(|s| i32::try_from(s).ok())
+                                }
+                                (Some(o), Some(d), X86Op::Alu { kind: AluKind::Sub, .. }) => {
+                                    (*o as i64).checked_sub(d).and_then(|s| i32::try_from(s).ok())
+                                }
+                                _ => None,
+                            };
+                            Some(new_off)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(off) = derived {
+                    if stack_ptrs.get(&dst).copied() != Some(off) {
+                        stack_ptrs.insert(dst, off);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan all blocks for dynamic stack stores, RepStos/RepMovs, call shadow tops,
+    //    and escaped stack pointer bounds.
+    let mut max_call_shadow_top: Option<i32> = None;
+    let mut max_escaped_off: Option<i32> = None;
+    let mut has_unknown_escape = false;
+    // All static stack stores: (offset, size_bytes, stored_gpr_opt, stored_xmm_opt)
+    let mut stack_stores: Vec<(i32, i32, Option<Gpr>, Option<Xmm>)> = Vec::new();
+
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match &inst.op {
+                X86Op::RepStos { .. } | X86Op::RepMovs { .. } => {
+                    return empty;
+                }
+                X86Op::Store { ty, val, prov, .. } => {
+                    if let Some(&esc_off) = stack_ptrs.get(val) {
+                        match esc_off {
+                            Some(o) => max_escaped_off = Some(max_escaped_off.map_or(o, |m| m.max(o))),
+                            None => has_unknown_escape = true,
+                        }
+                    }
+                    match prov {
+                        MemProvenance::GuestStackFrame { offset: None, .. } => return empty,
+                        MemProvenance::GuestStackFrame { offset: Some(off), .. } => {
+                            let sz: i32 = match ty {
+                                MemType::I8 => 1,
+                                MemType::I16 => 2,
+                                MemType::I32 | MemType::F32 => 4,
+                                MemType::I64 | MemType::F64 => 8,
+                                MemType::V128 => 16,
+                            };
+                            let eg = if *ty == MemType::I64 { trace_direct_entry_gpr(*val, defs) } else { None };
+                            let ex = if *ty == MemType::V128 { trace_direct_entry_xmm(*val, defs) } else { None };
+                            stack_stores.push((*off, sz, eg, ex));
+                        }
+                        _ => {}
+                    }
+                }
+                X86Op::StoreScalarFp { fp_w, prov, .. } => match prov {
+                    MemProvenance::GuestStackFrame { offset: None, .. } => return empty,
+                    MemProvenance::GuestStackFrame { offset: Some(off), .. } => {
+                        let sz = if *fp_w == FpWidth::F64 { 8 } else { 4 };
+                        stack_stores.push((*off, sz, None, None));
+                    }
+                    _ => {}
+                },
+                X86Op::AtomicCmpxchg { width, addr, .. } | X86Op::AtomicXadd { width, addr, .. } | X86Op::AtomicXchg { width, addr, .. } => {
+                    if let Some(base) = addr.base {
+                        if let Some(&base_off) = stack_ptrs.get(&base) {
+                            match (base_off, addr.index) {
+                                (Some(bo), None) => {
+                                    if let Some(off) = (bo as i64).checked_add(addr.disp).and_then(|s| i32::try_from(s).ok()) {
+                                        stack_stores.push((off, (width.bits() / 8) as i32, None, None));
+                                    } else {
+                                        return empty;
+                                    }
+                                }
+                                _ => return empty,
+                            }
+                        }
+                    }
+                }
+                X86Op::CallDirect { in_gprs, .. } => {
+                    let rsp_off = in_gprs
+                        .iter()
+                        .find(|&&(g, _)| g == Gpr::Rsp)
+                        .and_then(|&(_, v)| stack_ptrs.get(&v).copied().flatten());
+                    match rsp_off.and_then(|o| o.checked_add(32)) {
+                        Some(top) => max_call_shadow_top = Some(max_call_shadow_top.map_or(top, |m| m.max(top))),
+                        None => return empty,
+                    }
+                    for &(g, v) in in_gprs {
+                        if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                            if let Some(&esc_off) = stack_ptrs.get(&v) {
+                                match esc_off {
+                                    Some(o) => max_escaped_off = Some(max_escaped_off.map_or(o, |m| m.max(o))),
+                                    None => has_unknown_escape = true,
+                                }
+                            }
+                        }
+                    }
+                }
+                X86Op::CallExternal { target, deopt, .. } => {
+                    if let Some(&esc_off) = stack_ptrs.get(target) {
+                        match esc_off {
+                            Some(o) => max_escaped_off = Some(max_escaped_off.map_or(o, |m| m.max(o))),
+                            None => has_unknown_escape = true,
+                        }
+                    }
+                    let rsp_off = deopt
+                        .live_gprs
+                        .iter()
+                        .find(|&&(g, _)| g == Gpr::Rsp)
+                        .and_then(|&(_, v)| stack_ptrs.get(&v).copied().flatten());
+                    match rsp_off.and_then(|o| o.checked_add(32)) {
+                        Some(top) => max_call_shadow_top = Some(max_call_shadow_top.map_or(top, |m| m.max(top))),
+                        None => return empty,
+                    }
+                    for &(g, v) in &deopt.live_gprs {
+                        if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                            if let Some(&esc_off) = stack_ptrs.get(&v) {
+                                match esc_off {
+                                    Some(o) => max_escaped_off = Some(max_escaped_off.map_or(o, |m| m.max(o))),
+                                    None => has_unknown_escape = true,
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if has_unknown_escape {
+        return empty;
+    }
+
+    // 3. Locate the x86 prologue block: blocks[0] is the synthetic EntryGpr/EntryXmm
+    //    materialization block which unconditionally branches to blocks[1]. Follow that
+    //    single-predecessor edge so we scan the actual entry basic block.
+    let mut prologue_bb_idx = 0usize;
+    if let Terminator::Jump(succ) = func.blocks[0].term {
+        if let Some(s_idx) = func.blocks.iter().position(|b| b.id == succ) {
+            let pred_count = func
+                .blocks
+                .iter()
+                .filter(|b| b.term.successors().contains(&succ))
+                .count();
+            if pred_count == 1 {
+                prologue_bb_idx = s_idx;
+            }
+        }
+    }
+
+    let mut saved_gpr_slots: HashMap<i32, Gpr> = HashMap::new();
+    let mut saved_xmm_slots: HashMap<i32, Xmm> = HashMap::new();
+    let mut gpr_save_insts: HashMap<usize, Gpr> = HashMap::new();
+    let mut xmm_save_insts: HashMap<usize, Xmm> = HashMap::new();
+
+    for (idx, inst) in func.blocks[prologue_bb_idx].insts.iter().enumerate() {
+        match &inst.op {
+            X86Op::CallDirect { .. } | X86Op::CallExternal { .. } => break,
+            X86Op::Store {
+                ty: MemType::I64,
+                val,
+                prov: MemProvenance::GuestStackFrame { offset: Some(off), .. },
+                ..
+            } if *off < 0 || (*off >= 8 && *off <= 32) => {
+                if let Some(g) = trace_direct_entry_gpr(*val, defs) {
+                    if matches!(
+                        g,
+                        Gpr::Rbx | Gpr::Rbp | Gpr::Rdi | Gpr::Rsi | Gpr::R12 | Gpr::R13 | Gpr::R14 | Gpr::R15
+                    ) {
+                        let shadow_ok = max_call_shadow_top.map_or(true, |top| top <= *off);
+                        let escape_ok = max_escaped_off.map_or(true, |eo| eo < *off);
+                        let no_clobber = stack_stores.iter().all(|&(s_off, s_sz, s_eg, _)| {
+                            let s_end = s_off.saturating_add(s_sz);
+                            let c_end = off.saturating_add(8);
+                            let overlaps = s_off < c_end && *off < s_end;
+                            !overlaps || (s_off == *off && s_sz == 8 && s_eg == Some(g))
+                        });
+                        if shadow_ok && escape_ok && no_clobber {
+                            saved_gpr_slots.insert(*off, g);
+                            gpr_save_insts.insert(idx, g);
+                        }
+                    }
+                }
+            }
+            X86Op::Store {
+                ty: MemType::V128,
+                val,
+                prov: MemProvenance::GuestStackFrame { offset: Some(off), .. },
+                ..
+            } if *off < 0 => {
+                if let Some(x) = trace_direct_entry_xmm(*val, defs) {
+                    if x.0 >= 6 {
+                        let shadow_ok = max_call_shadow_top.map_or(true, |top| top <= *off);
+                        let escape_ok = max_escaped_off.map_or(true, |eo| eo < *off);
+                        let no_clobber = stack_stores.iter().all(|&(s_off, s_sz, _, s_ex)| {
+                            let s_end = s_off.saturating_add(s_sz);
+                            let c_end = off.saturating_add(16);
+                            let overlaps = s_off < c_end && *off < s_end;
+                            !overlaps || (s_off == *off && s_sz == 16 && s_ex == Some(x))
+                        });
+                        if shadow_ok && escape_ok && no_clobber {
+                            saved_xmm_slots.insert(*off, x);
+                            xmm_save_insts.insert(idx, x);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (saved_gpr_slots, saved_xmm_slots, prologue_bb_idx, gpr_save_insts, xmm_save_insts)
+}
+
 /// Extracts compact `FnSummary` metadata from a lifted `X86Function` so the full IR can be dropped immediately.
 pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String>) -> Option<FnSummary> {
     let sym = sym.into();
     let mut has_ret = false;
     let mut local_needs_state = false;
+    let mut local_clobbers_state = false;
     let mut defs: HashMap<ValueId, DefKind<'a>> = HashMap::new();
     let mut call_target: HashMap<ValueId, u64> = HashMap::new();
     let mut call_in_gprs: HashMap<ValueId, &'a [(Gpr, ValueId)]> = HashMap::new();
@@ -235,6 +684,7 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
                 }
                 X86Op::CallExternal { .. } => {
                     local_needs_state = true;
+                    local_clobbers_state = true;
                 }
                 X86Op::Lea(addr)
                 | X86Op::Load { addr, .. }
@@ -242,7 +692,7 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
                 | X86Op::LoadScalarFp { addr, .. }
                 | X86Op::StoreScalarFp { addr, .. }
                 | X86Op::AtomicCmpxchg { addr, .. }
-                | X86Op::AtomicXadd { addr, .. } => {
+                | X86Op::AtomicXadd { addr, .. } | X86Op::AtomicXchg { addr, .. } => {
                     if addr.seg_gs || addr.rip_rel {
                         local_needs_state = true;
                     }
@@ -257,6 +707,14 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
     if !has_ret {
         return None;
     }
+
+    // Unknown #130: Identify provably unchanged entry-block callee-saved stack slots.
+    let (saved_gpr_slots, saved_xmm_slots, prologue_bb_idx, gpr_save_insts, xmm_save_insts) =
+        find_saved_callee_slots(func, &defs);
+    let has_mid_fn_deopt = func.blocks.iter().any(|b| {
+        matches!(b.term, Terminator::Deopt { .. } | Terminator::Switch { .. })
+            || b.insts.iter().any(|i| matches!(i.op, X86Op::Div { .. } | X86Op::DeoptExit { .. }))
+    });
 
     // 1. Determine locally modified GPRs/XMMs vs passthroughs from Entry/CallDirect.
     let mut local_mod_gprs: BTreeSet<Gpr> = BTreeSet::new();
@@ -278,6 +736,11 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
                     }
                     match defs.get(&v) {
                         Some(DefKind::Inst(X86Op::EntryGpr(g2))) if *g2 == g => {}
+                        Some(DefKind::Inst(X86Op::Load {
+                            ty: MemType::I64,
+                            prov: MemProvenance::GuestStackFrame { offset: Some(off), .. },
+                            ..
+                        })) if saved_gpr_slots.get(off) == Some(&g) => {}
                         Some(DefKind::Inst(X86Op::Copy(Width::W64, src))) => {
                             stack.push(*src);
                         }
@@ -317,6 +780,11 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
                     }
                     match defs.get(&v) {
                         Some(DefKind::Inst(X86Op::EntryXmm(x2))) if *x2 == x => {}
+                        Some(DefKind::Inst(X86Op::Load {
+                            ty: MemType::V128,
+                            prov: MemProvenance::GuestStackFrame { offset: Some(off), .. },
+                            ..
+                        })) if saved_xmm_slots.get(off) == Some(&x) => {}
                         Some(DefKind::Inst(X86Op::Copy(Width::W128, src))) => {
                             stack.push(*src);
                         }
@@ -356,9 +824,11 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
     let mut local_need_xmms: BTreeSet<Xmm> = BTreeSet::new();
     let mut call_gpr_sources: Vec<(u64, Gpr, Vec<Gpr>)> = Vec::new();
     let mut call_xmm_sources: Vec<(u64, Xmm, Vec<Xmm>)> = Vec::new();
+    let ret_gpr_dep_set: HashSet<Gpr> = ret_gpr_call_deps.iter().map(|&(g, _)| g).collect();
+    let ret_xmm_dep_set: HashSet<Xmm> = ret_xmm_call_deps.iter().map(|&(x, _)| x).collect();
 
-    for b in &func.blocks {
-        for inst in &b.insts {
+    for (b_idx, b) in func.blocks.iter().enumerate() {
+        for (i_idx, inst) in b.insts.iter().enumerate() {
             match &inst.op {
                 X86Op::CallDirect {
                     target_va,
@@ -386,6 +856,29 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
                     }
                 }
                 X86Op::Copy(..) | X86Op::CallResultGpr { .. } | X86Op::CallResultXmm { .. } => {}
+                X86Op::Store { addr, val, .. }
+                    if !has_mid_fn_deopt
+                        && b_idx == prologue_bb_idx
+                        && (gpr_save_insts.get(&i_idx).map_or(false, |g| {
+                            !local_mod_gprs.contains(g) && !ret_gpr_dep_set.contains(g)
+                        }) || xmm_save_insts.get(&i_idx).map_or(false, |x| {
+                            !local_mod_xmms.contains(x) && !ret_xmm_dep_set.contains(x)
+                        })) =>
+                {
+                    // Unknown #130: Pure prologue save of a provably restored callee-saved
+                    // register in a deopt-free function: only trace the address (RSP), not `val`.
+                    let _ = val;
+                    if let Some(base) = addr.base {
+                        for eg in trace_entry_gprs(base, &defs, &call_in_gprs) {
+                            local_need_gprs.insert(eg);
+                        }
+                    }
+                    if let Some((idx, _)) = addr.index {
+                        for eg in trace_entry_gprs(idx, &defs, &call_in_gprs) {
+                            local_need_gprs.insert(eg);
+                        }
+                    }
+                }
                 _ => {
                     for u in inst.used_values() {
                         for eg in trace_entry_gprs(u, &defs, &call_in_gprs) {
@@ -434,6 +927,7 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
     Some(FnSummary {
         sym,
         local_needs_state,
+        local_clobbers_state,
         local_mod_gprs,
         local_mod_xmms,
         local_need_gprs,
@@ -472,6 +966,7 @@ pub fn build_v2_fast_callees_from_summaries(
         // Compute monotone fixpoint of (needs_state, mod_gprs, mod_xmms, need_gprs, need_xmms)
         // for the current `active` candidate set.
         let mut needs_state: BTreeMap<u64, bool> = BTreeMap::new();
+        let mut clobbers_state: BTreeMap<u64, bool> = BTreeMap::new();
         let mut mod_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
         let mut mod_xmms: BTreeMap<u64, BTreeSet<Xmm>> = BTreeMap::new();
         let mut need_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
@@ -480,14 +975,16 @@ pub fn build_v2_fast_callees_from_summaries(
         for &va in &active {
             let s = &summaries[&va];
             let mut ns = s.local_needs_state;
+            let mut cs = s.local_clobbers_state;
             let mut mg = s.local_mod_gprs.clone();
             let mut mx = s.local_mod_xmms.clone();
             let mut ng = s.local_need_gprs.clone();
             let mut nx = s.local_need_xmms.clone();
             for &tva in &s.direct_callees {
                 if !active.contains(&tva) {
-                    // Fallback to `@__c86_ext_call`: needs `%state` and all entry regs.
+                    // Fallback to `@__c86_ext_call`: needs & clobbers `%state` and all entry regs.
                     ns = true;
+                    cs = true;
                     ng.extend(s.all_entry_gprs.iter().copied());
                     nx.extend(s.all_entry_xmms.iter().copied());
                     for &(g, dep_va) in &s.ret_gpr_call_deps {
@@ -503,6 +1000,7 @@ pub fn build_v2_fast_callees_from_summaries(
                 }
             }
             needs_state.insert(va, ns);
+            clobbers_state.insert(va, cs);
             mod_gprs.insert(va, mg);
             mod_xmms.insert(va, mx);
             need_gprs.insert(va, ng);
@@ -514,15 +1012,21 @@ pub fn build_v2_fast_callees_from_summaries(
             changed = false;
             for &va in &active {
                 let s = &summaries[&va];
-                // Propagate needs_state
+                // Propagate needs_state and clobbers_state
                 let mut ns = needs_state[&va];
+                let mut cs = clobbers_state[&va];
                 for &tva in &s.direct_callees {
-                    if active.contains(&tva) && needs_state[&tva] {
-                        ns = true;
+                    if active.contains(&tva) {
+                        if needs_state[&tva] { ns = true; }
+                        if clobbers_state[&tva] { cs = true; }
                     }
                 }
                 if ns && !needs_state[&va] {
                     needs_state.insert(va, true);
+                    changed = true;
+                }
+                if cs && !clobbers_state[&va] {
+                    clobbers_state.insert(va, true);
                     changed = true;
                 }
                 // Propagate mod_gprs / mod_xmms from callees
@@ -599,6 +1103,7 @@ pub fn build_v2_fast_callees_from_summaries(
                     V2FastCallee {
                         sym: s.sym.clone(),
                         needs_state: needs_state[&va],
+                        clobbers_state: clobbers_state[&va],
                         entry_gprs: need_gprs[&va].iter().copied().collect(),
                         entry_xmms: need_xmms[&va].iter().copied().collect(),
                         out_gprs: mod_gprs[&va].iter().copied().collect(),
@@ -611,5 +1116,42 @@ pub fn build_v2_fast_callees_from_summaries(
         for va in to_remove {
             active.remove(&va);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aot_x86_ir::lift::{lift_function, LiftConfig};
+    use aot_x86_ir::passes::run_default_pipeline;
+    use aot_x86_ir::passes::tso_relax::TsoConfig;
+
+    #[test]
+    fn test_unknown130_callee_saved_restore_pruned_from_fast_abi() {
+        // push rbx; push rbp; push rdi; push rsi; push r12; push r13; push r14; push r15;
+        // sub rsp, 0x20;
+        // mov rbx, rcx; mov rbp, rdx; lea rax, [rbx + rbp];
+        // add rsp, 0x20;
+        // pop r15; pop r14; pop r13; pop r12; pop rsi; pop rdi; pop rbp; pop rbx; ret
+        let code: &[u8] = &[
+            0x53, 0x55, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+            0x48, 0x83, 0xec, 0x20,
+            0x48, 0x89, 0xcb, 0x48, 0x89, 0xd5, 0x48, 0x8d, 0x04, 0x2b,
+            0x48, 0x83, 0xc4, 0x20,
+            0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5e, 0x5f, 0x5d, 0x5b, 0xc3,
+        ];
+        let mut func = lift_function("test_u130", 0x140001000, code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut func, &TsoConfig::default());
+        let sig = analyze_v2_fast_callee(&func, "test_u130").expect("should be fast_abi eligible after callee-saved pruning!");
+        assert!(sig.is_cross_shard_eligible(), "must be cross-shard eligible: {:?}", sig);
+        // None of the 8 saved/restored callee-saved GPRs should be in out_gprs or entry_gprs!
+        for g in [Gpr::Rbx, Gpr::Rbp, Gpr::Rdi, Gpr::Rsi, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15] {
+            assert!(!sig.out_gprs.contains(&g), "restored {:?} leaked into out_gprs: {:?}", g, sig.out_gprs);
+            assert!(!sig.entry_gprs.contains(&g), "save-only {:?} leaked into entry_gprs: {:?}", g, sig.entry_gprs);
+        }
+        assert!(sig.out_gprs.contains(&Gpr::Rax));
+        assert!(sig.entry_gprs.contains(&Gpr::Rcx));
+        assert!(sig.entry_gprs.contains(&Gpr::Rdx));
     }
 }

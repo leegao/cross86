@@ -19,6 +19,82 @@ use aot_x86_ir::{BlockId, Gpr, Terminator, ValueId, Width, X86Function, X86Op, X
 
 use crate::V2FastCallee;
 
+/// Pre-collected call metadata for `StateSync`: tracks calls that lower via `%state`
+/// (`FromState`) and non-clobbering `_v2fast` calls whose unmodified registers pass
+/// straight through to `CallResultGpr`/`CallResultXmm` (Unknown #131).
+#[derive(Debug, Default)]
+pub(crate) struct StateSyncCalls {
+    pub from_state_calls: BTreeSet<ValueId>,
+    pub fast_gpr_pass: BTreeMap<ValueId, [Option<ValueId>; 16]>,
+    pub fast_xmm_pass: BTreeMap<ValueId, [Option<ValueId>; 16]>,
+}
+
+impl StateSyncCalls {
+    pub(crate) fn build(func: &X86Function, v2_fast_callees: &BTreeMap<u64, V2FastCallee>) -> Self {
+        let mut calls = Self::default();
+        for b in &func.blocks {
+            for inst in &b.insts {
+                match &inst.op {
+                    X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
+                        if let Some(tok) = inst.dst {
+                            if let Some(callee) = v2_fast_callees.get(target_va) {
+                                if !callee.clobbers_state {
+                                    calls.record_fast_passthrough(tok, callee, in_gprs, in_xmms);
+                                }
+                            } else {
+                                calls.from_state_calls.insert(tok);
+                            }
+                        }
+                    }
+                    X86Op::CallExternal { .. } => {
+                        if let Some(tok) = inst.dst {
+                            calls.from_state_calls.insert(tok);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        calls
+    }
+
+    pub(crate) fn record_fast_passthrough(
+        &mut self,
+        tok: ValueId,
+        callee: &V2FastCallee,
+        in_gprs: &[(Gpr, ValueId)],
+        in_xmms: &[(Xmm, ValueId)],
+    ) {
+        if self.fast_gpr_pass.contains_key(&tok) {
+            return;
+        }
+        let mut gmap = [None; 16];
+        for &(g, v) in in_gprs {
+            if !callee.out_gprs.contains(&g) {
+                gmap[g as usize] = Some(v);
+            }
+        }
+        let mut xmap = [None; 16];
+        for &(x, v) in in_xmms {
+            if !callee.out_xmms.contains(&x) {
+                xmap[x.0 as usize] = Some(v);
+            }
+        }
+        self.fast_gpr_pass.insert(tok, gmap);
+        self.fast_xmm_pass.insert(tok, xmap);
+    }
+
+    #[inline]
+    pub(crate) fn fast_passthrough_gpr(&self, call_id: ValueId, g: Gpr) -> Option<ValueId> {
+        self.fast_gpr_pass.get(&call_id).and_then(|m| m[g as usize])
+    }
+
+    #[inline]
+    pub(crate) fn fast_passthrough_xmm(&self, call_id: ValueId, x: Xmm) -> Option<ValueId> {
+        self.fast_xmm_pass.get(&call_id).and_then(|m| m[x.0 as usize])
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct StateSync {
     pub gprs: [Option<ValueId>; 16],
@@ -62,7 +138,7 @@ impl StateSync {
         dst: Option<ValueId>,
         is_guest_context: bool,
         v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
-        from_state_calls: &mut BTreeSet<ValueId>,
+        calls: &mut StateSyncCalls,
     ) {
         match op {
             X86Op::EntryGpr(g) if is_guest_context => {
@@ -75,35 +151,45 @@ impl StateSync {
                     self.xmms[x.0 as usize] = Some(d);
                 }
             }
-            X86Op::CallDirect { target_va, .. } => {
+            X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
                 if let Some(callee) = v2_fast_callees.get(target_va) {
-                    if callee.needs_state {
+                    if callee.clobbers_state {
                         self.clear();
+                    } else if let Some(tok) = dst {
+                        calls.record_fast_passthrough(tok, callee, in_gprs, in_xmms);
                     }
                 } else {
                     if let Some(tok) = dst {
-                        from_state_calls.insert(tok);
+                        calls.from_state_calls.insert(tok);
                     }
                     self.clear();
                 }
             }
             X86Op::CallExternal { .. } => {
                 if let Some(tok) = dst {
-                    from_state_calls.insert(tok);
+                    calls.from_state_calls.insert(tok);
                 }
                 self.clear();
             }
             X86Op::CallResultGpr { call_id, gpr } => {
-                if from_state_calls.contains(call_id) {
-                    if let Some(d) = dst {
+                if let Some(d) = dst {
+                    if calls.from_state_calls.contains(call_id) {
                         self.gprs[*gpr as usize] = Some(d);
+                    } else if let Some(v_pre) = calls.fast_passthrough_gpr(*call_id, *gpr) {
+                        if self.gprs[*gpr as usize] == Some(v_pre) {
+                            self.gprs[*gpr as usize] = Some(d);
+                        }
                     }
                 }
             }
             X86Op::CallResultXmm { call_id, xmm } => {
-                if from_state_calls.contains(call_id) {
-                    if let Some(d) = dst {
+                if let Some(d) = dst {
+                    if calls.from_state_calls.contains(call_id) {
                         self.xmms[xmm.0 as usize] = Some(d);
+                    } else if let Some(v_pre) = calls.fast_passthrough_xmm(*call_id, *xmm) {
+                        if self.xmms[xmm.0 as usize] == Some(v_pre) {
+                            self.xmms[xmm.0 as usize] = Some(d);
+                        }
                     }
                 }
             }
@@ -129,27 +215,7 @@ pub(crate) fn compute_block_entry_sync(
         id_to_idx.insert(b.id, idx);
     }
 
-    // Identify all calls that lower via `%state` (`FromState`).
-    let mut from_state_calls: BTreeSet<ValueId> = BTreeSet::new();
-    for b in &func.blocks {
-        for inst in &b.insts {
-            match &inst.op {
-                X86Op::CallDirect { target_va, .. } => {
-                    if !v2_fast_callees.contains_key(target_va) {
-                        if let Some(tok) = inst.dst {
-                            from_state_calls.insert(tok);
-                        }
-                    }
-                }
-                X86Op::CallExternal { .. } => {
-                    if let Some(tok) = inst.dst {
-                        from_state_calls.insert(tok);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let mut sync_calls = StateSyncCalls::build(func, v2_fast_callees);
 
     // Build dense predecessor and successor adjacency lists.
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -295,7 +361,7 @@ pub(crate) fn compute_block_entry_sync(
                 inst.dst,
                 is_guest_context,
                 v2_fast_callees,
-                &mut from_state_calls,
+                &mut sync_calls,
             );
         }
 
@@ -557,5 +623,74 @@ mod tests {
 
         let map = compute_block_entry_sync(&f, true, &BTreeMap::new());
         assert_eq!(map[&BlockId(3)].get_gpr(Gpr::Rbx), Some(v_rbx_phi));
+    }
+
+    #[test]
+    fn test_unknown131_readonly_state_fast_call_preserves_passthrough_sync() {
+        let mut f = X86Function::new("u131_test", 0x1000);
+        let v_rbx = f.alloc_value();
+        let v_rax = f.alloc_value();
+        let v_rsp = f.alloc_value();
+        let v_tok = f.alloc_value();
+        let v_rbx_post = f.alloc_value();
+        let v_rax_post = f.alloc_value();
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x1000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                X86Inst { dst: Some(v_rbx), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rbx) },
+                X86Inst { dst: Some(v_rax), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rax) },
+                X86Inst { dst: Some(v_rsp), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1000, op: X86Op::EntryGpr(Gpr::Rsp) },
+                X86Inst {
+                    dst: Some(v_tok),
+                    dst_width: None,
+                    flag_def: None,
+                    guest_rip: 0x1004,
+                    op: X86Op::CallDirect {
+                        target_va: 0x2000,
+                        next_rip: 0x1009,
+                        in_gprs: vec![(Gpr::Rbx, v_rbx), (Gpr::Rax, v_rax), (Gpr::Rsp, v_rsp)],
+                        in_xmms: vec![],
+                    },
+                },
+                X86Inst { dst: Some(v_rbx_post), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1009, op: X86Op::CallResultGpr { call_id: v_tok, gpr: Gpr::Rbx } },
+                X86Inst { dst: Some(v_rax_post), dst_width: Some(Width::W64), flag_def: None, guest_rip: 0x1009, op: X86Op::CallResultGpr { call_id: v_tok, gpr: Gpr::Rax } },
+            ],
+            term: Terminator::Jump(BlockId(1)),
+        });
+        f.blocks.push(BasicBlock {
+            id: BlockId(1),
+            guest_rip: 0x1010,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Ret {
+                ret_val: Some(v_rax_post),
+                rsp_out: v_rsp,
+                out_gprs: vec![(Gpr::Rbx, v_rbx_post), (Gpr::Rax, v_rax_post)],
+                out_xmms: vec![],
+            },
+        });
+        let mut callees = BTreeMap::new();
+        callees.insert(
+            0x2000,
+            V2FastCallee {
+                sym: "ro_state_callee".to_string(),
+                needs_state: true,
+                clobbers_state: false,
+                entry_gprs: vec![Gpr::Rsp],
+                entry_xmms: vec![],
+                out_gprs: vec![Gpr::Rax],
+                out_xmms: vec![],
+            },
+        );
+        let map = compute_block_entry_sync(&f, true, &callees);
+        // Rbx passed through untouched across a readonly-state _v2fast call stays synced.
+        assert_eq!(map[&BlockId(1)].get_gpr(Gpr::Rbx), Some(v_rbx_post));
+        // Rax was modified by the callee (in out_gprs), so %state[Rax] still holds pre-call v_rax, NOT v_rax_post.
+        assert_eq!(map[&BlockId(1)].get_gpr(Gpr::Rax), Some(v_rax));
+        assert_ne!(map[&BlockId(1)].get_gpr(Gpr::Rax), Some(v_rax_post));
     }
 }

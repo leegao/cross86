@@ -17,39 +17,120 @@ use crate::ir::{AluKind, Gpr, MemProvenance, ValueId, X86Function, X86Op};
 
 /// Returns the number of memory ops tagged as `GuestStackFrame`.
 pub fn run(func: &mut X86Function) -> usize {
-    // 1. Collect integer constants for constant-offset RSP arithmetic.
+    // 1. Collect integer constants and pre-call RSP values for constant-offset RSP arithmetic.
     let mut consts: BTreeMap<ValueId, i64> = BTreeMap::new();
+    let mut call_pre_rsp: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            if let (Some(dst), X86Op::Const(_, v)) = (inst.dst, &inst.op) {
-                consts.insert(dst, *v as i64);
+            match (inst.dst, &inst.op) {
+                (Some(dst), X86Op::Const(_, v)) => {
+                    consts.insert(dst, *v as i64);
+                }
+                (Some(tok), X86Op::CallDirect { in_gprs, .. }) => {
+                    if let Some(&(_, rsp_v)) = in_gprs.iter().find(|&&(g, _)| g == Gpr::Rsp) {
+                        call_pre_rsp.insert(tok, rsp_v);
+                    }
+                }
+                (Some(tok), X86Op::CallExternal { deopt, .. }) => {
+                    if let Some(&(_, rsp_v)) = deopt.live_gprs.iter().find(|&&(g, _)| g == Gpr::Rsp) {
+                        call_pre_rsp.insert(tok, rsp_v);
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    // 2. Fixed-point propagation of RSP-relative offsets: ValueId -> Option<i32>
-    //    (Some(off) = exact constant offset from entry RSP; None = stack-derived, dynamic offset).
+    // 2. Sound 2-phase stack-pointer propagation:
+    //    Phase A: Mark every value that can originate from a non-stack source as `non_stack`
+    //             and propagate to fixpoint (any Phi with a non-stack incoming edge is non-stack).
+    //    Phase B: Propagate exact RSP-relative offsets (Some(off) / None) only across values
+    //             proven NOT in `non_stack`, safely handling loop-carried RSP PHIs.
+    let mut non_stack: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            let Some(dst) = inst.dst else { continue };
+            let may_be_stack = matches!(
+                &inst.op,
+                X86Op::EntryGpr(Gpr::Rsp)
+                    | X86Op::CallResultGpr { gpr: Gpr::Rsp, .. }
+                    | X86Op::Copy(_, _)
+                    | X86Op::Alu {
+                        kind: AluKind::Add | AluKind::Sub,
+                        rhs: Some(_),
+                        ..
+                    }
+            ) || matches!(&inst.op, X86Op::Lea(addr) if !addr.seg_gs && addr.base.is_some());
+            if !may_be_stack {
+                non_stack.insert(dst);
+            }
+        }
+    }
+    let mut ns_changed = true;
+    while ns_changed {
+        ns_changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if !non_stack.contains(&phi.dst)
+                    && phi.incoming.iter().any(|(_, v)| non_stack.contains(v))
+                {
+                    non_stack.insert(phi.dst);
+                    ns_changed = true;
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                if non_stack.contains(&dst) {
+                    continue;
+                }
+                let is_ns = match &inst.op {
+                    X86Op::EntryGpr(Gpr::Rsp) => false,
+                    X86Op::CallResultGpr { call_id, gpr: Gpr::Rsp } => call_pre_rsp
+                        .get(call_id)
+                        .map_or(true, |pre| non_stack.contains(pre)),
+                    X86Op::Copy(_, src) => non_stack.contains(src),
+                    X86Op::Lea(addr) if !addr.seg_gs => {
+                        addr.base.map_or(true, |base| non_stack.contains(&base))
+                    }
+                    X86Op::Alu {
+                        kind: AluKind::Add | AluKind::Sub,
+                        lhs,
+                        rhs: Some(_),
+                        ..
+                    } => non_stack.contains(lhs),
+                    _ => true,
+                };
+                if is_ns {
+                    non_stack.insert(dst);
+                    ns_changed = true;
+                }
+            }
+        }
+    }
+
     let mut stack_ptrs: BTreeMap<ValueId, Option<i32>> = BTreeMap::new();
     let mut changed = true;
     while changed {
         changed = false;
         for b in &func.blocks {
             for phi in &b.phis {
-                if !stack_ptrs.contains_key(&phi.dst) {
-                    let non_self: Vec<_> = phi
-                        .incoming
-                        .iter()
-                        .filter(|(_, v)| *v != phi.dst)
-                        .collect();
-                    if !non_self.is_empty()
-                        && non_self.iter().all(|(_, v)| stack_ptrs.contains_key(v))
-                    {
-                        let first = stack_ptrs[&non_self[0].1];
-                        let merged = if non_self.iter().all(|(_, v)| stack_ptrs[v] == first) {
-                            first
-                        } else {
-                            None
-                        };
+                if non_stack.contains(&phi.dst) {
+                    continue;
+                }
+                let visited: Vec<Option<i32>> = phi
+                    .incoming
+                    .iter()
+                    .filter(|(_, v)| *v != phi.dst)
+                    .filter_map(|(_, v)| stack_ptrs.get(v).copied())
+                    .collect();
+                if !visited.is_empty() {
+                    let first = visited[0];
+                    let merged = if visited.iter().all(|&x| x == first) {
+                        first
+                    } else {
+                        None
+                    };
+                    if stack_ptrs.get(&phi.dst).copied() != Some(merged) {
                         stack_ptrs.insert(phi.dst, merged);
                         changed = true;
                     }
@@ -57,12 +138,16 @@ pub fn run(func: &mut X86Function) -> usize {
             }
             for inst in &b.insts {
                 let Some(dst) = inst.dst else { continue };
-                if stack_ptrs.contains_key(&dst) {
+                if non_stack.contains(&dst) || matches!(stack_ptrs.get(&dst), Some(None)) {
                     continue;
                 }
                 let derived = match &inst.op {
                     X86Op::EntryGpr(Gpr::Rsp) => Some(Some(0i32)),
-                    X86Op::CallResultGpr { gpr: Gpr::Rsp, .. } => Some(None),
+                    X86Op::CallResultGpr { call_id, gpr: Gpr::Rsp } => {
+                        call_pre_rsp
+                            .get(call_id)
+                            .and_then(|pre| stack_ptrs.get(pre).copied())
+                    }
                     X86Op::Copy(_, src) => stack_ptrs.get(src).copied(),
                     X86Op::Lea(addr) if !addr.seg_gs => {
                         addr.base.and_then(|base| {
@@ -104,8 +189,10 @@ pub fn run(func: &mut X86Function) -> usize {
                     _ => None,
                 };
                 if let Some(off) = derived {
-                    stack_ptrs.insert(dst, off);
-                    changed = true;
+                    if stack_ptrs.get(&dst).copied() != Some(off) {
+                        stack_ptrs.insert(dst, off);
+                        changed = true;
+                    }
                 }
             }
         }
