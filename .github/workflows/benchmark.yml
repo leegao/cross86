@@ -1,11 +1,16 @@
-name: AOT Benchmark (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2 vs aot-llvmv2-O2-android2020 vs aot-llvmv2-O2-dual-st)
+name: AOT Benchmark (matrix across backends, TSO modes, ISA profiles, and dual-st)
 
-# Benchmarks a Windows test .exe when compiled and executed under:
-#   - aot-jit (`--backend=aot-jit`)
-#   - aot-llvm-O2 (`--backend=llvm --opt=2`)
-#   - aot-llvmv2-O2 (`--backend=v2 --opt=2`)
-#   - aot-llvmv2-O2-android2020 (`--backend=v2 --opt=2 --target-profile=android-2020`)
-#   - aot-llvmv2-O2-dual-st (`--backend=v2 --opt=2 --tso-dual-st`)
+# Benchmarks a Windows test .exe across valid combinations of:
+#   - backends: `aot-jit`, `llvm` (v1), `v2` (aot-llvmv2)
+#   - TSO modes: `strict` and `relaxed` (both run in the same workflow execution)
+#   - strict-only variants:
+#       - `android-2020` (`--target-profile=android-2020`) on `llvm` and `v2`
+#       - `android-2024` (`--target-profile=android-2024`) on `llvm` and `v2`
+#       - `dual-st` (`--tso-dual-st`) on `v2`
+#
+# Modes whose `.aot.dll` requires ISA features absent on the `ubuntu-24.04-arm`
+# runner (e.g. `FEAT_LRCPC3` for `android-2024`) are recorded as skipped in the
+# step summary instead of aborting the run.
 #
 # All modes are executed sequentially on the same `ubuntu-24.04-arm` runner
 # to eliminate cross-runner variance, and a side-by-side comparison table
@@ -57,14 +62,6 @@ on:
         required: false
         default: "120"
         type: string
-      tso_mode:
-        description: "TSO memory ordering mode passed to cross86_aot (--tso-mode)"
-        required: false
-        default: strict
-        type: choice
-        options:
-          - strict
-          - relaxed
 
 permissions:
   contents: read
@@ -73,6 +70,18 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   LLVM_MINGW_TAG: "20261117"
+  BENCHMARK_MODES: >-
+    aot-jit-strict
+    aot-jit-relaxed
+    aot-llvm-O2-strict
+    aot-llvm-O2-relaxed
+    aot-llvm-O2-strict-android2020
+    aot-llvm-O2-strict-android2024
+    aot-llvmv2-O2-strict
+    aot-llvmv2-O2-relaxed
+    aot-llvmv2-O2-strict-android2020
+    aot-llvmv2-O2-strict-android2024
+    aot-llvmv2-O2-strict-dual-st
 
 jobs:
   build-aot-compiler:
@@ -200,29 +209,70 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - mode: aot-jit
+          - mode: aot-jit-strict
             backend: aot-jit
             opt_level: 2
+            tso_mode: strict
             target_profile: generic
             extra_flags: ""
-          - mode: aot-llvm-O2
+          - mode: aot-jit-relaxed
+            backend: aot-jit
+            opt_level: 2
+            tso_mode: relaxed
+            target_profile: generic
+            extra_flags: ""
+          - mode: aot-llvm-O2-strict
             backend: llvm
             opt_level: 2
+            tso_mode: strict
             target_profile: generic
             extra_flags: ""
-          - mode: aot-llvmv2-O2
-            backend: v2
+          - mode: aot-llvm-O2-relaxed
+            backend: llvm
             opt_level: 2
+            tso_mode: relaxed
             target_profile: generic
             extra_flags: ""
-          - mode: aot-llvmv2-O2-android2020
-            backend: v2
+          - mode: aot-llvm-O2-strict-android2020
+            backend: llvm
             opt_level: 2
+            tso_mode: strict
             target_profile: android-2020
             extra_flags: ""
-          - mode: aot-llvmv2-O2-dual-st
+          - mode: aot-llvm-O2-strict-android2024
+            backend: llvm
+            opt_level: 2
+            tso_mode: strict
+            target_profile: android-2024
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-strict
             backend: v2
             opt_level: 2
+            tso_mode: strict
+            target_profile: generic
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-relaxed
+            backend: v2
+            opt_level: 2
+            tso_mode: relaxed
+            target_profile: generic
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-strict-android2020
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
+            target_profile: android-2020
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-strict-android2024
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
+            target_profile: android-2024
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-strict-dual-st
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
             target_profile: generic
             extra_flags: "--tso-dual-st"
     steps:
@@ -301,7 +351,7 @@ jobs:
           OPT_LEVEL: ${{ matrix.opt_level }}
           TARGET_PROFILE: ${{ matrix.target_profile }}
           EXTRA_FLAGS: ${{ matrix.extra_flags }}
-          TSO_MODE: ${{ inputs.tso_mode || 'strict' }}
+          TSO_MODE: ${{ matrix.tso_mode }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
@@ -333,10 +383,10 @@ jobs:
           retention-days: 7
 
   benchmark:
-    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2 vs aot-llvmv2-O2-android2020 vs aot-llvmv2-O2-dual-st)
+    name: Benchmark ${{ needs.build-aot-compiler.outputs.exe_name }} (all modes)
     needs: [build-aot-compiler, aot-compile]
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -383,35 +433,12 @@ jobs:
             curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
           fi
 
-      - name: Download aot-jit artifact
+      - name: Download all AOT mode artifacts
         uses: actions/download-artifact@v4
         with:
-          name: benchmark-aot-aot-jit
-          path: aot_artifacts/aot-jit
-
-      - name: Download aot-llvm-O2 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: benchmark-aot-aot-llvm-O2
-          path: aot_artifacts/aot-llvm-O2
-
-      - name: Download aot-llvmv2-O2 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: benchmark-aot-aot-llvmv2-O2
-          path: aot_artifacts/aot-llvmv2-O2
-
-      - name: Download aot-llvmv2-O2-android2020 artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: benchmark-aot-aot-llvmv2-O2-android2020
-          path: aot_artifacts/aot-llvmv2-O2-android2020
-
-      - name: Download aot-llvmv2-O2-dual-st artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: benchmark-aot-aot-llvmv2-O2-dual-st
-          path: aot_artifacts/aot-llvmv2-O2-dual-st
+          pattern: benchmark-aot-*
+          path: aot_artifacts
+          merge-multiple: false
 
       - name: Fetch and unpack DroidDeck-Proton 11-11.9
         run: |
@@ -470,7 +497,7 @@ jobs:
           cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
           cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
 
-      - name: Run benchmarks (aot-jit vs aot-llvm-O2 vs aot-llvmv2-O2 vs aot-llvmv2-O2-android2020 vs aot-llvmv2-O2-dual-st)
+      - name: Run benchmarks (all modes)
         env:
           WINEPREFIX: ${{ github.workspace }}/wineprefix
           PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -511,8 +538,10 @@ jobs:
 
           run_mode() {
             local mode="$1"
-            cp -f "aot_artifacts/${mode}/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
+            local art_dir="aot_artifacts/benchmark-aot-${mode}"
+            cp -f "${art_dir}/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
             : > "bench_logs/times_${mode}.txt"
+            rm -f "bench_logs/skipped_${mode}.txt"
             for iter in $(seq 1 "$ITERATIONS"); do
               echo "=== [$mode] Iteration $iter/$ITERATIONS ==="
               local log="bench_logs/${mode}_iter${iter}.log"
@@ -531,6 +560,13 @@ jobs:
                 exit 1
               fi
               if ! grep -q "AOT loaded \.aot\.dll" "$log"; then
+                if grep -q "AOT DLL requires unsupported ARM64 ISA feature" "$log"; then
+                  local reason
+                  reason="$(grep -m1 "AOT DLL requires unsupported ARM64 ISA feature" "$log" | tr -d '\r')"
+                  echo "SKIPPED: $mode ($reason)"
+                  echo "$reason" > "bench_logs/skipped_${mode}.txt"
+                  return 0
+                fi
                 echo "ERROR: ${EXE_NAME}.aot.dll did NOT load for $mode iter $iter!" >&2
                 exit 1
               fi
@@ -539,11 +575,9 @@ jobs:
             done
           }
 
-          run_mode "aot-jit"
-          run_mode "aot-llvm-O2"
-          run_mode "aot-llvmv2-O2"
-          run_mode "aot-llvmv2-O2-android2020"
-          run_mode "aot-llvmv2-O2-dual-st"
+          for mode in $BENCHMARK_MODES; do
+            run_mode "$mode"
+          done
 
           kill "$XVFB_PID" 2>/dev/null || true
 
@@ -553,7 +587,6 @@ jobs:
           EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
           EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
           ITERATIONS: ${{ inputs.iterations || '3' }}
-          TSO_MODE: ${{ inputs.tso_mode || 'strict' }}
         run: |
           python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
           import os, re, glob, statistics, json
@@ -562,15 +595,25 @@ jobs:
           exe_name = os.environ["EXE_NAME"]
           exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
-          tso_mode = os.environ["TSO_MODE"]
-          modes = ["aot-jit", "aot-llvm-O2", "aot-llvmv2-O2", "aot-llvmv2-O2-android2020", "aot-llvmv2-O2-dual-st"]
+          modes = os.environ["BENCHMARK_MODES"].split()
           results = {}
 
           for mode in modes:
-              with open(f"aot_artifacts/{mode}/compile_seconds_{mode}.txt") as f:
+              art_dir = f"aot_artifacts/benchmark-aot-{mode}"
+              with open(f"{art_dir}/compile_seconds_{mode}.txt") as f:
                   compile_s = float(f.read().strip())
-              with open(f"aot_artifacts/{mode}/dll_bytes_{mode}.txt") as f:
+              with open(f"{art_dir}/dll_bytes_{mode}.txt") as f:
                   dll_bytes = int(f.read().strip())
+              skipped_path = f"bench_logs/skipped_{mode}.txt"
+              if os.path.exists(skipped_path):
+                  with open(skipped_path) as f:
+                      reason = f.read().strip()
+                  results[mode] = {
+                      "compile_s": compile_s,
+                      "dll_mb": dll_bytes / (1024 * 1024),
+                      "skipped": reason,
+                  }
+                  continue
               with open(f"bench_logs/times_{mode}.txt") as f:
                   times = [float(line.strip()) for line in f if line.strip()]
               results[mode] = {
@@ -587,32 +630,44 @@ jobs:
               json.dump(results, f, indent=2)
 
           cmd_str = f"{exe_name} {exe_args}".strip()
-          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, tso: `{tso_mode}`, {iterations} iterations)\n")
-          print("| Mode | Compile Time (s) | `.aot.dll` Size (MiB) | Min (s) | Median (s) | Mean (s) | Max (s) | Runs (s) |")
-          print("|------|-----------------:|----------------------:|--------:|-----------:|---------:|--------:|----------|")
+          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, {iterations} iterations)\n")
+          print("| Mode | Compile Time (s) | `.aot.dll` Size (MiB) | Min (s) | Median (s) | Mean (s) | Max (s) | Runs / Status |")
+          print("|------|-----------------:|----------------------:|--------:|-----------:|---------:|--------:|---------------|")
           for mode in modes:
               r = results[mode]
-              runs_str = ", ".join(f"{t:.3f}" for t in r["times"])
-              print(
-                  f"| `{mode}` | {r['compile_s']:.3f} | {r['dll_mb']:.2f} | "
-                  f"{r['min']:.3f} | {r['median']:.3f} | {r['mean']:.3f} | {r['max']:.3f} | {runs_str} |"
-              )
+              if "skipped" in r:
+                  print(
+                      f"| `{mode}` | {r['compile_s']:.3f} | {r['dll_mb']:.2f} | "
+                      f"- | - | - | - | skipped: {r['skipped']} |"
+                  )
+              else:
+                  runs_str = ", ".join(f"{t:.3f}" for t in r["times"])
+                  print(
+                      f"| `{mode}` | {r['compile_s']:.3f} | {r['dll_mb']:.2f} | "
+                      f"{r['min']:.3f} | {r['median']:.3f} | {r['mean']:.3f} | {r['max']:.3f} | {runs_str} |"
+                  )
 
-          jit_med = results["aot-jit"]["median"]
-          llvm_med = results["aot-llvm-O2"]["median"]
-          llvmv2_med = results["aot-llvmv2-O2"]["median"]
-          android2020_med = results["aot-llvmv2-O2-android2020"]["median"]
-          dual_st_med = results["aot-llvmv2-O2-dual-st"]["median"]
+          def med(m):
+              r = results.get(m)
+              return r["median"] if r and "median" in r and r["median"] > 0 else None
+
           print("")
-          if llvm_med > 0:
-              print(f"**Median runtime ratio (`aot-jit` / `aot-llvm-O2`):** `{jit_med / llvm_med:.3f}x`")
-              print(f"**Median runtime ratio (`aot-llvmv2-O2` / `aot-llvm-O2`):** `{llvmv2_med / llvm_med:.3f}x`")
-              print(f"**Median runtime ratio (`aot-llvmv2-O2-android2020` / `aot-llvm-O2`):** `{android2020_med / llvm_med:.3f}x`")
-              print(f"**Median runtime ratio (`aot-llvmv2-O2-dual-st` / `aot-llvm-O2`):** `{dual_st_med / llvm_med:.3f}x`")
-          if llvmv2_med > 0:
-              print(f"**Median runtime ratio (`aot-jit` / `aot-llvmv2-O2`):** `{jit_med / llvmv2_med:.3f}x`")
-              print(f"**Median runtime ratio (`aot-llvmv2-O2-android2020` / `aot-llvmv2-O2`):** `{android2020_med / llvmv2_med:.3f}x`")
-              print(f"**Median runtime ratio (`aot-llvmv2-O2-dual-st` / `aot-llvmv2-O2`):** `{dual_st_med / llvmv2_med:.3f}x`")
+          pairs = [
+              ("aot-jit-strict", "aot-llvm-O2-strict"),
+              ("aot-llvmv2-O2-strict", "aot-llvm-O2-strict"),
+              ("aot-llvmv2-O2-strict-android2020", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-strict-android2024", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-strict-dual-st", "aot-llvmv2-O2-strict"),
+              ("aot-llvm-O2-strict-android2020", "aot-llvm-O2-strict"),
+              ("aot-llvm-O2-strict-android2024", "aot-llvm-O2-strict"),
+              ("aot-jit-strict", "aot-jit-relaxed"),
+              ("aot-llvm-O2-strict", "aot-llvm-O2-relaxed"),
+              ("aot-llvmv2-O2-strict", "aot-llvmv2-O2-relaxed"),
+          ]
+          for num, den in pairs:
+              nm, dm = med(num), med(den)
+              if nm is not None and dm is not None:
+                  print(f"**Median runtime ratio (`{num}` / `{den}`):** `{nm / dm:.3f}x`")
 
           # Unknown #120 fix: for time-bounded benchmarks like `zstd -b3 -i2` (which always
           # run for fixed wall-clock seconds per phase), parse internal throughput metrics
@@ -622,6 +677,8 @@ jobs:
               zstd_re = re.compile(r"([0-9]+\.[0-9]+)\s*MB/s,\s*([0-9]+\.[0-9]+)\s*MB/s")
               z_rows = {}
               for mode in modes:
+                  if "skipped" in results.get(mode, {}):
+                      continue
                   comp_vals, decomp_vals = [], []
                   for lp in sorted(glob.glob(f"bench_logs/{mode}_iter*.log")):
                       with open(lp, errors="replace") as lf:
@@ -632,14 +689,15 @@ jobs:
                           decomp_vals.append(float(d))
                   if comp_vals and decomp_vals:
                       z_rows[mode] = (statistics.median(comp_vals), statistics.median(decomp_vals))
-              if len(z_rows) == len(modes):
+              if "aot-jit-strict" in z_rows:
                   print("\n### Internal Throughput (`zstd -b3 -i2` stdout — excludes Wine startup & fixed `-i2` wall timer)\n")
-                  print("| Mode | Compress Median (MB/s) | Decompress Median (MB/s) | Compress vs JIT | Decompress vs JIT |")
-                  print("|------|-----------------------:|-------------------------:|----------------:|------------------:|")
-                  jc, jd = z_rows["aot-jit"]
+                  print("| Mode | Compress Median (MB/s) | Decompress Median (MB/s) | Compress vs `aot-jit-strict` | Decompress vs `aot-jit-strict` |")
+                  print("|------|-----------------------:|-------------------------:|-----------------------------:|-------------------------------:|")
+                  jc, jd = z_rows["aot-jit-strict"]
                   for mode in modes:
-                      c, d = z_rows[mode]
-                      print(f"| `{mode}` | {c:.1f} | {d:.1f} | {c / jc:.3f}x | {d / jd:.3f}x |")
+                      if mode in z_rows:
+                          c, d = z_rows[mode]
+                          print(f"| `{mode}` | {c:.1f} | {d:.1f} | {c / jc:.3f}x | {d / jd:.3f}x |")
           PY
 
       - name: Upload benchmark logs and results
