@@ -872,6 +872,57 @@ pub fn lift_function_with_rodata(
     }
 
     // 4. Lift each basic block.
+    let mut synthetic_blocks: Vec<BasicBlock> = Vec::new();
+    let mut next_synthetic_bb_id: u32 = bb_insts.len() as u32;
+    let make_deopt_stub = |builder: &mut SsaBuilder,
+                           synthetic_blocks: &mut Vec<BasicBlock>,
+                           next_id: &mut u32,
+                           target_rip: u64,
+                           src_rip: u64| -> BlockId {
+        let stub_id = BlockId(*next_id);
+        *next_id += 1;
+        let mut in_gprs = BTreeMap::new();
+        for g in Gpr::ALL {
+            in_gprs.insert(g, builder.func.alloc_value());
+        }
+        let mut in_xmms = BTreeMap::new();
+        for x in Xmm::ALL {
+            in_xmms.insert(x, builder.func.alloc_value());
+        }
+        let in_fl = builder.func.alloc_flag();
+        let live_gprs = Gpr::ALL.iter().map(|&g| (g, in_gprs[&g])).collect();
+        builder.block_in_gpr.insert(stub_id, in_gprs.clone());
+        builder.block_in_xmm.insert(stub_id, in_xmms.clone());
+        builder.block_in_flags.insert(stub_id, in_fl);
+        builder.block_out_gpr.insert(stub_id, in_gprs);
+        builder.block_out_xmm.insert(stub_id, in_xmms);
+        builder.block_out_flags.insert(stub_id, in_fl);
+        let const_v = builder.func.alloc_value();
+        let const_inst = X86Inst {
+            dst: Some(const_v),
+            dst_width: Some(Width::W64),
+            flag_def: None,
+            op: X86Op::Const(Width::W64, target_rip),
+            guest_rip: src_rip,
+        };
+        let deopt = DeoptState {
+            guest_rip: target_rip,
+            live_gprs,
+            live_flags: Some(in_fl),
+        };
+        synthetic_blocks.push(BasicBlock {
+            id: stub_id,
+            guest_rip: target_rip,
+            phis: Vec::new(),
+            flag_phis: Vec::new(),
+            insts: vec![const_inst],
+            term: Terminator::Deopt {
+                target_rip: const_v,
+                deopt,
+            },
+        });
+        stub_id
+    };
     for (bb_pos, (bb_id, bb_rip, insts)) in bb_insts.iter().enumerate() {
         builder.cur_insts.clear();
         builder.cur_gpr = builder.block_in_gpr[bb_id].clone();
@@ -949,12 +1000,34 @@ pub fn lift_function_with_rodata(
                             else_bb: e,
                         });
                     }
-                    _ => {
-                        let t_val = builder.emit_const(Width::W64, target_rip, rip);
-                        let deopt = builder.snapshot_deopt(target_rip);
-                        term = Some(Terminator::Deopt {
-                            target_rip: t_val,
-                            deopt,
+                    (t_opt, e_opt) => {
+                        // Unknown #143: A conditional branch whose taken target
+                        // (e.g. a GCC `.cold` split block) or fallthrough lies
+                        // outside this function's `.pdata` range MUST preserve
+                        // the conditional check and only deopt along the
+                        // out-of-function edge.
+                        let t = t_opt.unwrap_or_else(|| {
+                            make_deopt_stub(
+                                &mut builder,
+                                &mut synthetic_blocks,
+                                &mut next_synthetic_bb_id,
+                                target_rip,
+                                rip,
+                            )
+                        });
+                        let e = e_opt.unwrap_or_else(|| {
+                            make_deopt_stub(
+                                &mut builder,
+                                &mut synthetic_blocks,
+                                &mut next_synthetic_bb_id,
+                                fallthrough_rip,
+                                rip,
+                            )
+                        });
+                        term = Some(Terminator::CondBranch {
+                            cond: cond_v.unwrap_or(ValueId(0)),
+                            then_bb: t,
+                            else_bb: e,
                         });
                     }
                 }
@@ -3842,6 +3915,8 @@ pub fn lift_function_with_rodata(
         });
     }
 
+    builder.func.blocks.extend(synthetic_blocks);
+
     // 5. Wire SSA phis for all reachable non-entry blocks (using predecessor out-states).
     let reachable = crate::verify::reachable_blocks(&builder.func);
     builder.func.blocks.retain(|b| reachable.contains(&b.id));
@@ -4440,5 +4515,43 @@ mod tests {
             })
             .collect();
         assert_eq!(widths, vec![Width::W64, Width::W32, Width::W16]);
+    }
+
+    #[test]
+    fn test_unknown143_cond_branch_to_out_of_function_cold_block_preserves_fallthrough() {
+        // cmp edx, 4; ja +0x1000 (out-of-function .cold block); mov eax, 42; ret
+        let bytes: &[u8] = &[
+            0x83, 0xFA, 0x04,                   // cmp edx, 4
+            0x0F, 0x87, 0x00, 0x10, 0x00, 0x00, // ja  +0x1000 (rip=0x140001009 + 0x1000 = 0x140002009)
+            0xB8, 0x2A, 0x00, 0x00, 0x00,       // mov eax, 42
+            0xC3,                               // ret
+        ];
+        let func = lift_function(
+            "test_cold_jcc",
+            0x14000_1000,
+            bytes,
+            &LiftConfig::default(),
+        )
+        .expect("lift should succeed");
+        crate::verify::verify_function(&func).expect("IR must verify");
+
+        // BlockId(0) is the entry preheader; BlockId(1) holds cmp + ja and MUST end with CondBranch.
+        let entry = &func.blocks[1];
+        let (then_bb, else_bb) = match entry.term {
+            Terminator::CondBranch { then_bb, else_bb, .. } => (then_bb, else_bb),
+            ref other => panic!("expected CondBranch preserving fallthrough, got {:?}", other),
+        };
+        let then_block = func.blocks.iter().find(|b| b.id == then_bb).expect("then block");
+        let else_block = func.blocks.iter().find(|b| b.id == else_bb).expect("else block");
+        assert!(
+            matches!(then_block.term, Terminator::Deopt { ref deopt, .. } if deopt.guest_rip == 0x14000_2009),
+            "taken out-of-function edge must deopt to 0x140002009, got {:?}",
+            then_block.term
+        );
+        assert!(
+            matches!(else_block.term, Terminator::Ret { .. }),
+            "fallthrough edge must stay in-function and return, got {:?}",
+            else_block.term
+        );
     }
 }
