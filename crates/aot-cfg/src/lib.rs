@@ -132,6 +132,61 @@ impl PeImage {
 
     /// Return `[start_va, end_va)` ranges for all read-only, non-writable PE sections
     /// (e.g., `.rdata`, `.text` constant pools) whose contents cannot be mutated by other threads.
+    /// Unknown #139: Scan PE32+ Data Directory #5 (`IMAGE_DIRECTORY_ENTRY_BASERELOC`) for
+    /// 64-bit `IMAGE_REL_BASED_DIR64` (type 10) relocation entries whose stored VA lies
+    /// inside `[image_base, image_base + image_size)`. Used to identify vtable/callback/
+    /// function-pointer targets that may be invoked indirectly and must stay `AlignInfo::UNKNOWN`.
+    pub fn reloc_target_vas(&self) -> std::collections::BTreeSet<u64> {
+        let mut out = std::collections::BTreeSet::new();
+        if self.raw.len() < 0x100 {
+            return out;
+        }
+        let pe_off = u32::from_le_bytes(self.raw[0x3c..0x40].try_into().unwrap()) as usize;
+        let opt_off = pe_off + 24;
+        // DataDirectory[5] = Base Relocation Table at opt_off + 112 + 5*8
+        if opt_off + 112 + 48 > self.raw.len() {
+            return out;
+        }
+        let reloc_rva =
+            u32::from_le_bytes(self.raw[opt_off + 112 + 40..opt_off + 112 + 44].try_into().unwrap());
+        let reloc_size =
+            u32::from_le_bytes(self.raw[opt_off + 112 + 44..opt_off + 112 + 48].try_into().unwrap());
+        if reloc_rva == 0 || reloc_size < 8 {
+            return out;
+        }
+        let Some(tbl) = self.read_bytes_rva(reloc_rva, reloc_size as usize) else {
+            return out;
+        };
+        let mut off = 0usize;
+        let img_end = self.image_base.saturating_add(self.image_size);
+        while off + 8 <= tbl.len() {
+            let page_rva = u32::from_le_bytes(tbl[off..off + 4].try_into().unwrap());
+            let block_sz = u32::from_le_bytes(tbl[off + 4..off + 8].try_into().unwrap()) as usize;
+            if block_sz < 8 || off + block_sz > tbl.len() {
+                break;
+            }
+            let mut eoff = off + 8;
+            while eoff + 2 <= off + block_sz {
+                let entry = u16::from_le_bytes(tbl[eoff..eoff + 2].try_into().unwrap());
+                let kind = entry >> 12;
+                let delta = (entry & 0x0fff) as u32;
+                // IMAGE_REL_BASED_DIR64 = 10
+                if kind == 10 {
+                    let slot_rva = page_rva.wrapping_add(delta);
+                    if let Some(b8) = self.read_bytes_rva(slot_rva, 8) {
+                        let target_va = u64::from_le_bytes(b8.try_into().unwrap());
+                        if target_va >= self.image_base && target_va < img_end {
+                            out.insert(target_va);
+                        }
+                    }
+                }
+                eoff += 2;
+            }
+            off += block_sz;
+        }
+        out
+    }
+
     pub fn immutable_va_ranges(&self) -> Vec<(u64, u64)> {
         const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
         self.sections

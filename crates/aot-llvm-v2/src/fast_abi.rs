@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use aot_x86_ir::passes::align_provenance::{self, AlignInfo, CallArgAlignEdge};
+use aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet;
 use aot_x86_ir::{AluKind, BlockId, FpWidth, Gpr, MemProvenance, MemType, Terminator, ValueId, Width, X86Function, X86Op, Xmm};
 
 /// Signature of an intra-module `fastcc` v2->v2 callee (`@"#<sym>_v2"`).
@@ -32,6 +34,9 @@ pub struct V2FastCallee {
     /// never to escape (stored to memory, passed to an escaping/external call, or
     /// returned in a different register) anywhere inside this callee or its transitive callees.
     pub no_escape_gprs: u16,
+    /// Unknown #139: Proven interprocedural entry GPR alignment facts (only populated for
+    /// provably internal-only `_v2fast` callees; empty for external roots / address-taken fns).
+    pub param_aligns: BTreeMap<Gpr, AlignInfo>,
 }
 
 /// Compute the inclusive 4 KiB guest page range `(min_page, max_page)` covered by `func`.
@@ -165,6 +170,10 @@ pub struct FnSummary {
     /// `caller_entry_gpr_mask` in `callee_gpr` causes those caller GPRs to escape iff `callee_gpr`
     /// escapes in `callee_va`.
     call_escape_deps: Vec<(u64, Gpr, u16)>,
+    /// Unknown #139: Call-site argument alignment edges extracted with local allocator/stack provenance.
+    call_arg_aligns: Vec<CallArgAlignEdge>,
+    /// Unknown #139: Guest VAs whose address was taken via `RIP`-relative `LEA` inside this function.
+    lea_taken_vas: BTreeSet<u64>,
 }
 
 enum DefKind<'a> {
@@ -851,6 +860,16 @@ fn compute_local_gpr_escapes(
 
 /// Extracts compact `FnSummary` metadata from a lifted `X86Function` so the full IR can be dropped immediately.
 pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String>) -> Option<FnSummary> {
+    summarize_v2_fast_callee_with_allocs(func, sym, &AllocatorSet::default())
+}
+
+/// Extracts compact `FnSummary` metadata from a lifted `X86Function` with allocator-seeded
+/// alignment provenance (Unknown #139) so full IR can be dropped immediately.
+pub fn summarize_v2_fast_callee_with_allocs<'a>(
+    func: &'a X86Function,
+    sym: impl Into<String>,
+    allocators: &AllocatorSet,
+) -> Option<FnSummary> {
     let sym = sym.into();
     let mut has_ret = false;
     let mut local_needs_state = false;
@@ -1137,6 +1156,9 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
     let (local_escape_gprs, call_escape_deps) =
         compute_local_gpr_escapes(func, &defs, &call_in_gprs, &saved_gpr_slots);
     let (guest_page_start, guest_page_end) = function_guest_page_span(func);
+    let local_align_map = align_provenance::analyze_with_params(func, &BTreeMap::new(), allocators);
+    let call_arg_aligns = align_provenance::extract_call_arg_aligns(func, &local_align_map);
+    let lea_taken_vas = align_provenance::extract_lea_taken_vas(func);
     Some(FnSummary {
         sym,
         guest_page_start,
@@ -1156,6 +1178,8 @@ pub fn summarize_v2_fast_callee<'a>(func: &'a X86Function, sym: impl Into<String
         ret_xmm_call_deps,
         local_escape_gprs,
         call_escape_deps,
+        call_arg_aligns,
+        lea_taken_vas,
     })
 }
 
@@ -1175,6 +1199,120 @@ pub fn build_v2_fast_callees(fns: &[(u64, &str, &X86Function)]) -> BTreeMap<u64,
 /// `FnSummary` records (used in streaming sharded mode with zero IR retention, Unknown #119).
 pub fn build_v2_fast_callees_from_summaries(
     summaries: BTreeMap<u64, FnSummary>,
+) -> BTreeMap<u64, V2FastCallee> {
+    build_v2_fast_callees_from_summaries_with_roots(summaries, &BTreeSet::new())
+}
+
+/// Unknown #139: Bounded monotone interprocedural fixpoint for entry parameter alignment
+/// across internal-only `_v2fast` callees.
+///
+/// Soundness invariants:
+/// 1. Any function in `external_roots`, any address-taken function (`lea_taken_vas`),
+///    and any function with 0 direct callers in `summaries` is pinned to `AlignInfo::UNKNOWN`.
+/// 2. Every direct call site in `summaries` (including callers pruned from `active`)
+///    is joined via `AlignInfo::join`; mixed aligned + unaligned callers safely degrade
+///    to `AlignInfo::UNKNOWN`.
+fn compute_interproc_param_aligns(
+    summaries: &BTreeMap<u64, FnSummary>,
+    active: &BTreeSet<u64>,
+    need_gprs: &BTreeMap<u64, BTreeSet<Gpr>>,
+    external_roots: &BTreeSet<u64>,
+) -> BTreeMap<u64, BTreeMap<Gpr, AlignInfo>> {
+    let mut pinned_unknown: BTreeSet<u64> = external_roots.clone();
+    let mut incoming_edges: BTreeMap<(u64, Gpr), Vec<(u64, CallArgAlignEdge)>> = BTreeMap::new();
+    let mut has_direct_caller: BTreeSet<u64> = BTreeSet::new();
+
+    for (&caller_va, s) in summaries {
+        for &va in &s.lea_taken_vas {
+            pinned_unknown.insert(va);
+        }
+        for &tva in &s.direct_callees {
+            has_direct_caller.insert(tva);
+        }
+        for &edge in &s.call_arg_aligns {
+            incoming_edges
+                .entry((edge.callee_va, edge.arg_gpr))
+                .or_default()
+                .push((caller_va, edge));
+        }
+    }
+
+    for &va in active {
+        if !has_direct_caller.contains(&va) {
+            pinned_unknown.insert(va);
+        }
+    }
+
+    // Optimistic bounded fixpoint (AlignInfo lattice height <= 5; 16 iterations suffices).
+    let mut cur: BTreeMap<(u64, Gpr), AlignInfo> = BTreeMap::new();
+    for _iter in 0..16 {
+        let mut changed = false;
+        for &va in active {
+            if pinned_unknown.contains(&va) {
+                continue;
+            }
+            for &g in &need_gprs[&va] {
+                if g == Gpr::Rsp {
+                    continue;
+                }
+                let Some(edges) = incoming_edges.get(&(va, g)) else {
+                    continue;
+                };
+                if edges.is_empty() {
+                    continue;
+                }
+                let mut acc: Option<AlignInfo> = None;
+                for &(caller_va, edge) in edges {
+                    let edge_align = match edge.from_caller_param {
+                        Some((cg, rem)) => {
+                            let caller_tracked = !pinned_unknown.contains(&caller_va)
+                                && active.contains(&caller_va)
+                                && need_gprs
+                                    .get(&caller_va)
+                                    .map_or(false, |ng| ng.contains(&cg));
+                            if !caller_tracked {
+                                Some(AlignInfo::UNKNOWN)
+                            } else {
+                                cur.get(&(caller_va, cg))
+                                    .map(|ca| ca.add(AlignInfo { align: 16, rem }))
+                            }
+                        }
+                        None => Some(edge.local_align),
+                    };
+                    if let Some(ea) = edge_align {
+                        acc = Some(match acc {
+                            None => ea,
+                            Some(prev) => prev.join(ea),
+                        });
+                    }
+                }
+                if let Some(new_a) = acc {
+                    if cur.get(&(va, g)).copied() != Some(new_a) {
+                        cur.insert((va, g), new_a);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut result: BTreeMap<u64, BTreeMap<Gpr, AlignInfo>> = BTreeMap::new();
+    for ((va, g), a) in cur {
+        if a.align > 1 {
+            result.entry(va).or_default().insert(g, a);
+        }
+    }
+    result
+}
+
+/// Builds the intra-module or cross-shard `V2FastCallee` table from pre-extracted
+/// `FnSummary` records with explicit external ABI roots (Unknown #119 + Unknown #139).
+pub fn build_v2_fast_callees_from_summaries_with_roots(
+    summaries: BTreeMap<u64, FnSummary>,
+    external_roots: &BTreeSet<u64>,
 ) -> BTreeMap<u64, V2FastCallee> {
 
     let mut active: BTreeSet<u64> = summaries.keys().copied().collect();
@@ -1342,6 +1480,8 @@ pub fn build_v2_fast_callees_from_summaries(
             }
         }
         if to_remove.is_empty() {
+            let mut param_align_map =
+                compute_interproc_param_aligns(&summaries, &active, &need_gprs, external_roots);
             let mut result = BTreeMap::new();
             for &va in &active {
                 let s = &summaries[&va];
@@ -1358,6 +1498,7 @@ pub fn build_v2_fast_callees_from_summaries(
                         out_gprs: mod_gprs[&va].iter().copied().collect(),
                         out_xmms: mod_xmms[&va].iter().copied().collect(),
                         no_escape_gprs: !escape_gprs[&va],
+                        param_aligns: param_align_map.remove(&va).unwrap_or_default(),
                     },
                 );
             }
@@ -1443,5 +1584,119 @@ mod tests {
         assert_ne!(sa.no_escape_gprs & (1u16 << (Gpr::Rdx as u8)), 0, "leaf_ok RDX must be no-escape");
         assert_eq!(sb.no_escape_gprs & (1u16 << (Gpr::Rcx as u8)), 0, "leaf_esc RCX must be marked escaping");
         assert_ne!(sb.no_escape_gprs & (1u16 << (Gpr::Rdx as u8)), 0, "leaf_esc RDX (store dest only) must be no-escape");
+    }
+
+    #[test]
+    fn test_unknown139_interproc_param_align_multi_hop_from_malloc() {
+        // root (0x140001000): sub rsp, 0x28; call malloc_thunk (0x140009000); mov rcx, rax; call mid (0x140001100); add rsp, 0x28; ret
+        // mid  (0x140001100): sub rsp, 0x28; add rcx, 0x10; call leaf (0x140001200); add rsp, 0x28; ret
+        // leaf (0x140001200): mov rax, [rcx]; ret
+        let root_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+            0xe8, 0xf7, 0x7f, 0x00, 0x00,       // call 0x140009000 (0x140001009 + 0x7ff7)
+            0x48, 0x89, 0xc1,                   // mov rcx, rax
+            0xe8, 0xef, 0x00, 0x00, 0x00,       // call 0x140001100 (0x140001011 + 0xef)
+            0x48, 0x83, 0xc4, 0x28,             // add rsp, 0x28
+            0xc3,                               // ret
+        ];
+        let mid_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+            0x48, 0x83, 0xc1, 0x10,             // add rcx, 0x10
+            0xe8, 0xf3, 0x00, 0x00, 0x00,       // call 0x140001200 (0x14000110d + 0xf3)
+            0x48, 0x83, 0xc4, 0x28,             // add rsp, 0x28
+            0xc3,                               // ret
+        ];
+        let leaf_code: &[u8] = &[
+            0x48, 0x8b, 0x01,                   // mov rax, [rcx]
+            0xc3,                               // ret
+        ];
+        let mut lcfg = LiftConfig::default();
+        lcfg.known_callees.insert(0x140001100);
+        lcfg.known_callees.insert(0x140001200);
+        lcfg.known_callees.insert(0x140009000);
+        let mut f_root = lift_function("root", 0x140001000, root_code, &lcfg).unwrap();
+        let mut f_mid = lift_function("mid", 0x140001100, mid_code, &lcfg).unwrap();
+        let mut f_leaf = lift_function("leaf", 0x140001200, leaf_code, &lcfg).unwrap();
+        run_default_pipeline(&mut f_root, &TsoConfig::default());
+        run_default_pipeline(&mut f_mid, &TsoConfig::default());
+        run_default_pipeline(&mut f_leaf, &TsoConfig::default());
+
+        let mut allocs = AllocatorSet::default();
+        allocs.thunk_vas.insert(0x140009000);
+
+        let mut summaries = BTreeMap::new();
+        summaries.insert(0x140001000, summarize_v2_fast_callee_with_allocs(&f_root, "root", &allocs).unwrap());
+        summaries.insert(0x140001100, summarize_v2_fast_callee_with_allocs(&f_mid, "mid", &allocs).unwrap());
+        summaries.insert(0x140001200, summarize_v2_fast_callee_with_allocs(&f_leaf, "leaf", &allocs).unwrap());
+
+        let mut roots = BTreeSet::new();
+        roots.insert(0x140001000);
+        let map = build_v2_fast_callees_from_summaries_with_roots(summaries, &roots);
+
+        if let Some(sr) = map.get(&0x140001000) { assert!(sr.param_aligns.is_empty(), "root must stay UNKNOWN"); }
+        assert_eq!(map[&0x140001100].param_aligns.get(&Gpr::Rcx), Some(&AlignInfo { align: 16, rem: 0 }));
+        assert_eq!(map[&0x140001200].param_aligns.get(&Gpr::Rcx), Some(&AlignInfo { align: 16, rem: 0 }));
+    }
+
+    #[test]
+    fn test_unknown139_mixed_callers_and_external_root_degrade_safely() {
+        // caller_aligned (0x140001000): calls malloc -> passes rax to leaf (0x140001200)
+        // caller_unaligned (0x140001100): passes raw entry rcx to leaf (0x140001200)
+        // leaf (0x140001200): mov rax, [rcx]; ret
+        let caller1_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xf7, 0x7f, 0x00, 0x00,       // call 0x140009000
+            0x48, 0x89, 0xc1,                   // mov rcx, rax
+            0xe8, 0xef, 0x01, 0x00, 0x00,       // call 0x140001200 (0x140001011 + 0x1ef)
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let caller2_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xf7, 0x00, 0x00, 0x00,       // call 0x140001200 (0x140001109 + 0xf7)
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let leaf_code: &[u8] = &[
+            0x48, 0x8b, 0x01,                   // mov rax, [rcx]
+            0xc3,                               // ret
+        ];
+        let mut lcfg = LiftConfig::default();
+        lcfg.known_callees.insert(0x140001200);
+        lcfg.known_callees.insert(0x140009000);
+        let mut f1 = lift_function("c1", 0x140001000, caller1_code, &lcfg).unwrap();
+        let mut f2 = lift_function("c2", 0x140001100, caller2_code, &lcfg).unwrap();
+        let mut fl = lift_function("leaf", 0x140001200, leaf_code, &lcfg).unwrap();
+        run_default_pipeline(&mut f1, &TsoConfig::default());
+        run_default_pipeline(&mut f2, &TsoConfig::default());
+        run_default_pipeline(&mut fl, &TsoConfig::default());
+
+        let mut allocs = AllocatorSet::default();
+        allocs.thunk_vas.insert(0x140009000);
+
+        // Case A: Mixed callers (c1 aligned + c2 unaligned) -> leaf MUST degrade to UNKNOWN!
+        let mut summaries = BTreeMap::new();
+        summaries.insert(0x140001000, summarize_v2_fast_callee_with_allocs(&f1, "c1", &allocs).unwrap());
+        summaries.insert(0x140001100, summarize_v2_fast_callee_with_allocs(&f2, "c2", &allocs).unwrap());
+        summaries.insert(0x140001200, summarize_v2_fast_callee_with_allocs(&fl, "leaf", &allocs).unwrap());
+        let map = build_v2_fast_callees_from_summaries_with_roots(summaries, &BTreeSet::new());
+        assert!(
+            map[&0x140001200].param_aligns.get(&Gpr::Rcx).is_none(),
+            "mixed aligned + unaligned callers MUST degrade to UNKNOWN: {:?}",
+            map[&0x140001200].param_aligns
+        );
+
+        // Case B: Only aligned caller, BUT leaf is marked in external_roots -> MUST stay UNKNOWN!
+        let mut summaries2 = BTreeMap::new();
+        summaries2.insert(0x140001000, summarize_v2_fast_callee_with_allocs(&f1, "c1", &allocs).unwrap());
+        summaries2.insert(0x140001200, summarize_v2_fast_callee_with_allocs(&fl, "leaf", &allocs).unwrap());
+        let mut ext_roots = BTreeSet::new();
+        ext_roots.insert(0x140001200);
+        let map2 = build_v2_fast_callees_from_summaries_with_roots(summaries2, &ext_roots);
+        assert!(
+            map2[&0x140001200].param_aligns.is_empty(),
+            "external root MUST stay UNKNOWN: {:?}",
+            map2[&0x140001200].param_aligns
+        );
     }
 }

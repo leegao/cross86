@@ -26,7 +26,7 @@ use crate::ir::{
     AddrExpr, BasicBlock, BlockId, FenceKind, FlagTokenId, FpWidth, MemOrder, MemType, PhiNode,
     Terminator, ValueId, X86Function, X86Inst, X86Op,
 };
-use crate::passes::align_provenance::{can_use_rcpc2_atomic, AlignMap};
+use crate::passes::align_provenance::{can_use_tso_atomic, AlignMap};
 use crate::passes::tso_delay_set::{StoreBarrier, TsoBarrierPlan};
 
 /// Maximum shared memory ops per contiguous segment for exact branch-and-bound synthesis.
@@ -891,6 +891,28 @@ pub fn refine_barrier_plan(
     has_lse2: bool,
     cache: &mut SmtScheduleCache,
 ) -> TsoBarrierPlan {
+    refine_barrier_plan_with_rcpc3(
+        func,
+        align_map,
+        base_plan,
+        has_rcpc_immo,
+        has_lse2,
+        false,
+        cache,
+    )
+}
+
+/// Refines a Tier 4 `TsoBarrierPlan` with Phase 3 / Tier 5 Bounded-SMT optimal schedules
+/// including Phase 4 / Tier 6 (`+rcpc3`) 128-bit atomic awareness.
+pub fn refine_barrier_plan_with_rcpc3(
+    func: &X86Function,
+    align_map: &AlignMap,
+    base_plan: &TsoBarrierPlan,
+    has_rcpc_immo: bool,
+    has_lse2: bool,
+    has_rcpc3: bool,
+    cache: &mut SmtScheduleCache,
+) -> TsoBarrierPlan {
     let mut plan = base_plan.clone();
     let profile = SmtProfile::from_features(has_rcpc_immo, has_lse2);
 
@@ -911,11 +933,12 @@ pub fn refine_barrier_plan(
                             seg_ops.push((seg_end, MemKind::Load, *ty, addr, None));
                         }
                         MemOrder::TsoRelease | MemOrder::SeqCst => {
-                            hit_full_fence_after = !can_use_rcpc2_atomic(
+                            hit_full_fence_after = !can_use_tso_atomic(
                                 *ty,
                                 align_map.inst_addr_align(b.id, seg_end),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             );
                             break;
                         }
@@ -934,11 +957,12 @@ pub fn refine_barrier_plan(
                                 FpWidth::F32 => MemType::F32,
                                 FpWidth::F64 => MemType::F64,
                             };
-                            hit_full_fence_after = !can_use_rcpc2_atomic(
+                            hit_full_fence_after = !can_use_tso_atomic(
                                 ty,
                                 align_map.inst_addr_align(b.id, seg_end),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             );
                             break;
                         }
@@ -949,11 +973,12 @@ pub fn refine_barrier_plan(
                             seg_ops.push((seg_end, MemKind::Store, *ty, addr, Some(*val)));
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            hit_full_fence_after = !can_use_rcpc2_atomic(
+                            hit_full_fence_after = !can_use_tso_atomic(
                                 *ty,
                                 align_map.inst_addr_align(b.id, seg_end),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             );
                             break;
                         }
@@ -972,11 +997,12 @@ pub fn refine_barrier_plan(
                                 FpWidth::F32 => MemType::F32,
                                 FpWidth::F64 => MemType::F64,
                             };
-                            hit_full_fence_after = !can_use_rcpc2_atomic(
+                            hit_full_fence_after = !can_use_tso_atomic(
                                 ty,
                                 align_map.inst_addr_align(b.id, seg_end),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             );
                             break;
                         }
@@ -1015,11 +1041,12 @@ pub fn refine_barrier_plan(
                 // approximation if first op is a load: Dirty).
                 let entry_boundary = match seg_ops[0] {
                     (first_idx, MemKind::Store, ty, _, _)
-                        if !can_use_rcpc2_atomic(
+                        if !can_use_tso_atomic(
                             ty,
                             align_map.inst_addr_align(b.id, first_idx),
                             has_rcpc_immo,
                             has_lse2,
+                            has_rcpc3,
                         ) =>
                     {
                         match base_plan.store_barrier(b.id, first_idx) {
@@ -1062,11 +1089,12 @@ pub fn refine_barrier_plan(
                         SmtMemOp {
                             inst_idx,
                             kind,
-                            can_atomic: can_use_rcpc2_atomic(
+                            can_atomic: can_use_tso_atomic(
                                 ty,
                                 align_map.inst_addr_align(b.id, inst_idx),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             ),
                             is_byte: ty == MemType::I8,
                             dep_mask: dm,
@@ -1425,36 +1453,51 @@ pub fn unroll_hot_self_loops_2x(func: &mut X86Function) -> usize {
             .map(|p| p.dst)
             .chain(b_clone_src.insts.iter().filter_map(|i| i.dst))
             .collect();
+        // Unknown #140: Collect EVERY value defined in `b_id` that escapes to ANY use outside
+        // `b_id` — including `blk.insts`, `blk.term` (e.g. `Ret` in `exit_bb`), AND `blk.phis`
+        // of blocks other than `exit_bb` (e.g. an outer loop header's PHI fed from `exit_bb`).
         let mut needs_exit_phi: Vec<(ValueId, crate::ir::Width)> = Vec::new();
+        let mut record_escape = |u: ValueId| {
+            if defined_in_b.contains(&u) && !needs_exit_phi.iter().any(|(v, _)| *v == u) {
+                let w = b_clone_src
+                    .phis
+                    .iter()
+                    .find(|p| p.dst == u)
+                    .map(|p| p.width)
+                    .or_else(|| {
+                        b_clone_src
+                            .insts
+                            .iter()
+                            .find(|i| i.dst == Some(u))
+                            .and_then(|i| i.dst_width)
+                    })
+                    .unwrap_or(crate::ir::Width::W64);
+                needs_exit_phi.push((u, w));
+            }
+        };
         for blk in &func.blocks {
             if blk.id == b_id {
                 continue;
             }
-            for inst in &blk.insts {
-                for u in inst.used_values() {
-                    if defined_in_b.contains(&u) && !needs_exit_phi.iter().any(|(v, _)| *v == u) {
-                        let w = b_clone_src
-                            .phis
-                            .iter()
-                            .find(|p| p.dst == u)
-                            .map(|p| p.width)
-                            .or_else(|| {
-                                b_clone_src
-                                    .insts
-                                    .iter()
-                                    .find(|i| i.dst == Some(u))
-                                    .and_then(|i| i.dst_width)
-                            })
-                            .unwrap_or(crate::ir::Width::W64);
-                        needs_exit_phi.push((u, w));
+            if blk.id != exit_bb {
+                for phi in &blk.phis {
+                    for &(_, iv) in &phi.incoming {
+                        record_escape(iv);
                     }
                 }
             }
+            for inst in &blk.insts {
+                for u in inst.used_values() {
+                    record_escape(u);
+                }
+            }
+            for u in blk.term.used_values() {
+                record_escape(u);
+            }
         }
 
-        // If any value defined in `b_id` escapes directly to non-phi uses outside `b_id`
-        // (which is common in SSA loops), insert a clean merge Phi in `exit_bb` ONLY when
-        // `exit_bb` has exclusively `{b_id, clone_id}` as predecessors; otherwise roll back!
+        // If any value defined in `b_id` escapes outside `b_id`, insert a merge Phi in `exit_bb`
+        // ONLY when `exit_bb` has exclusively `{b_id, clone_id}` as predecessors; otherwise roll back!
         if !needs_exit_phi.is_empty() {
             let exit_other_preds = func.blocks.iter().any(|blk| {
                 blk.id != b_id && blk.term.successors().contains(&exit_bb)
@@ -1479,6 +1522,13 @@ pub fn unroll_hot_self_loops_2x(func: &mut X86Function) -> usize {
             for blk in &mut func.blocks {
                 if blk.id == b_id {
                     continue;
+                }
+                if blk.id != exit_bb {
+                    for phi in &mut blk.phis {
+                        for (_, iv) in &mut phi.incoming {
+                            remap_val(iv, &exit_remap);
+                        }
+                    }
                 }
                 for inst in &mut blk.insts {
                     remap_inst_uses(inst, &exit_remap, &BTreeMap::new());
@@ -1721,5 +1771,163 @@ mod tests {
         assert_eq!(n_unrolled, 1);
         assert_eq!(func.blocks.len(), 4);
         assert!(crate::verify::verify_function(&func).is_ok());
+    }
+
+    #[test]
+    fn test_unknown140_unroll_2x_remaps_outer_loop_phi_and_ret_uses() {
+        use crate::ir::{AluKind, CondCode, Gpr, MemProvenance, Width};
+        // Outer loop (bb1) -> inner self-loop (bb2) -> exit_bb (bb3) -> back to bb1 or ret.
+        // Value `h_next` defined in bb2 escapes to BOTH bb1's outer PHI and bb3's Ret!
+        let mut func = X86Function::new("u140_nested_loop", 0x1000);
+        let mk = |dst: Option<ValueId>, op: X86Op, rip: u64| X86Inst {
+            dst,
+            dst_width: dst.map(|_| Width::W64),
+            flag_def: None,
+            op,
+            guest_rip: rip,
+        };
+        let v_ptr = ValueId(0);
+        let v_init = ValueId(1);
+        let v_one = ValueId(2);
+        let v_outer_h = ValueId(3);
+        let v_inner_h = ValueId(4);
+        let v_ld = ValueId(5);
+        let v_h_next = ValueId(6);
+        let v_cond = ValueId(7);
+        let v_outer_cond = ValueId(8);
+
+        // bb0: entry
+        func.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x1000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                mk(Some(v_ptr), X86Op::EntryGpr(Gpr::Rcx), 0x1000),
+                mk(Some(v_init), X86Op::Const(Width::W64, 0), 0x1002),
+                mk(Some(v_one), X86Op::Const(Width::W64, 1), 0x1004),
+            ],
+            term: Terminator::Jump(BlockId(1)),
+        });
+        // bb1: outer loop header (PHI receives v_h_next defined in bb2!)
+        func.blocks.push(BasicBlock {
+            id: BlockId(1),
+            guest_rip: 0x1010,
+            phis: vec![PhiNode {
+                dst: v_outer_h,
+                width: Width::W64,
+                incoming: vec![(BlockId(0), v_init), (BlockId(3), v_h_next)],
+            }],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Jump(BlockId(2)),
+        });
+        // bb2: inner self-loop with 1 shared TSO load
+        func.blocks.push(BasicBlock {
+            id: BlockId(2),
+            guest_rip: 0x1020,
+            phis: vec![PhiNode {
+                dst: v_inner_h,
+                width: Width::W64,
+                incoming: vec![(BlockId(1), v_outer_h), (BlockId(2), v_h_next)],
+            }],
+            flag_phis: vec![],
+            insts: vec![
+                mk(
+                    Some(v_ld),
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_ptr, 0),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                    0x1020,
+                ),
+                mk(
+                    Some(v_h_next),
+                    X86Op::Alu {
+                        kind: AluKind::Add,
+                        width: Width::W64,
+                        lhs: v_inner_h,
+                        rhs: Some(v_ld),
+                        carry_in: None,
+                        flag_needed: false,
+                    },
+                    0x1024,
+                ),
+                X86Inst {
+                    dst: Some(v_cond),
+                    dst_width: Some(Width::W8),
+                    flag_def: None,
+                    op: X86Op::Const(Width::W8, 1),
+                    guest_rip: 0x1028,
+                },
+            ],
+            term: Terminator::CondBranch {
+                cond: v_cond,
+                then_bb: BlockId(2),
+                else_bb: BlockId(3),
+            },
+        });
+        // bb3: exit_bb — branches back to bb1 or exits to bb4
+        func.blocks.push(BasicBlock {
+            id: BlockId(3),
+            guest_rip: 0x1030,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![X86Inst {
+                dst: Some(v_outer_cond),
+                dst_width: Some(Width::W8),
+                flag_def: None,
+                op: X86Op::Const(Width::W8, 0),
+                guest_rip: 0x1030,
+            }],
+            term: Terminator::CondBranch {
+                cond: v_outer_cond,
+                then_bb: BlockId(1),
+                else_bb: BlockId(4),
+            },
+        });
+        // bb4: returns v_h_next directly in Terminator::Ret
+        func.blocks.push(BasicBlock {
+            id: BlockId(4),
+            guest_rip: 0x1040,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![],
+            term: Terminator::Ret {
+                ret_val: Some(v_h_next),
+                rsp_out: v_ptr,
+                out_gprs: vec![(Gpr::Rax, v_h_next)],
+                out_xmms: vec![],
+            },
+        });
+        func.next_value_id = 9;
+        let _ = (v_one, CondCode::E);
+
+        let n = unroll_hot_self_loops_2x(&mut func);
+        assert_eq!(n, 1, "inner self-loop should unroll 2x");
+
+        // bb3 (exit_bb) MUST now have a merge PHI combining (bb2, v_h_next) and (clone_id, cloned_h_next)!
+        let bb3 = func.blocks.iter().find(|b| b.id == BlockId(3)).unwrap();
+        assert_eq!(bb3.phis.len(), 1, "bb3 must have 1 exit merge phi for v_h_next");
+        let merged_h = bb3.phis[0].dst;
+
+        // bb1's outer loop PHI MUST reference `merged_h`, NOT stale `v_h_next`!
+        let bb1 = func.blocks.iter().find(|b| b.id == BlockId(1)).unwrap();
+        assert!(
+            bb1.phis[0].incoming.iter().any(|&(p, v)| p == BlockId(3) && v == merged_h),
+            "outer loop PHI in bb1 MUST use merged_h ({merged_h:?}), got {:?}",
+            bb1.phis[0].incoming
+        );
+
+        // bb4's Ret MUST reference `merged_h`, NOT stale `v_h_next`!
+        let bb4 = func.blocks.iter().find(|b| b.id == BlockId(4)).unwrap();
+        if let Terminator::Ret { ret_val, out_gprs, .. } = &bb4.term {
+            assert_eq!(*ret_val, Some(merged_h), "bb4 Ret.ret_val must use merged_h");
+            assert_eq!(out_gprs[0].1, merged_h, "bb4 Ret.out_gprs must use merged_h");
+        } else {
+            panic!("expected Ret in bb4");
+        }
     }
 }

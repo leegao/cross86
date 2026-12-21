@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{BlockId, FenceKind, FpWidth, MemOrder, MemType, X86Function, X86Op};
-use crate::passes::align_provenance::{self, AlignMap, can_use_rcpc2_atomic};
+use crate::passes::align_provenance::{self, AlignMap, can_use_tso_atomic};
 
 /// Leading barrier required before a non-atomic `MemOrder::TsoRelease` store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +121,19 @@ pub fn analyze_with_align(
     has_rcpc_immo: bool,
     has_lse2: bool,
 ) -> TsoBarrierPlan {
+    analyze_with_features(func, align_map, has_rcpc_immo, has_lse2, false)
+}
+
+/// Runs whole-CFG forward + backward TSO delay-set analysis using a precomputed
+/// `AlignMap` and explicit `has_rcpc_immo` / `has_lse2` / `has_rcpc3` feature flags
+/// (Unknown #136 + Phase 4 / Tier 6).
+pub fn analyze_with_features(
+    func: &X86Function,
+    align_map: &AlignMap,
+    has_rcpc_immo: bool,
+    has_lse2: bool,
+    has_rcpc3: bool,
+) -> TsoBarrierPlan {
     let mut plan = TsoBarrierPlan::default();
     if func.blocks.is_empty() {
         return plan;
@@ -138,7 +151,7 @@ pub fn analyze_with_align(
     }
 
     let is_atomic_inst = |bb: BlockId, idx: usize, ty: MemType| -> bool {
-        can_use_rcpc2_atomic(ty, align_map.inst_addr_align(bb, idx), has_rcpc_immo, has_lse2)
+        can_use_tso_atomic(ty, align_map.inst_addr_align(bb, idx), has_rcpc_immo, has_lse2, has_rcpc3)
     };
     let fp_mem_ty = |fp_w: FpWidth| -> MemType {
         match fp_w {

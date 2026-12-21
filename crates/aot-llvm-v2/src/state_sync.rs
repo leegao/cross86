@@ -697,6 +697,7 @@ mod tests {
                 out_gprs: vec![Gpr::Rax],
                 out_xmms: vec![],
                 no_escape_gprs: 0,
+                param_aligns: std::collections::BTreeMap::new(),
             },
         );
         let map = compute_block_entry_sync(&f, true, &callees);

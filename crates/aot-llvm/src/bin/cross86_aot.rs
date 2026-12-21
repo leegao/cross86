@@ -34,6 +34,58 @@ const AOT_FLAG_CONTINUATION: u32 = 1 << 3;
 /// Emitting AOT entries for these stubs causes a wasted `jit_to_aot_thunk` round-trip
 /// on every import call just to load the target pointer into `state.rip` and immediately
 /// exit back to the JIT. Skipping them lets the JIT dispatch directly to the target.
+/// Unknown #139: Collects guest VAs that may be invoked externally or indirectly
+/// (PE entry point, exports, 64-bit `.reloc` targets) so interprocedural alignment
+/// propagation never specializes them.
+fn collect_pe_external_alignment_roots(pe: &PeImage) -> BTreeSet<u64> {
+    let mut roots = pe.reloc_target_vas();
+    if pe.entry_point_rva != 0 {
+        roots.insert(pe.image_base + pe.entry_point_rva as u64);
+    }
+    for &rva in &pe.export_rvas {
+        roots.insert(pe.image_base + rva as u64);
+    }
+    roots
+}
+
+/// Unknown #139: Conservatively scans raw x86-64 bytes of a non-v2 fallback function for
+/// `E8 rel32` direct calls and `RIP`-relative `LEA` targets so any v2 function reachable
+/// from a fallback caller is pinned to `AlignInfo::UNKNOWN`.
+fn collect_fallback_callee_targets(
+    pe: &PeImage,
+    spans: &[(u32, u32)],
+    out: &mut BTreeSet<u64>,
+) {
+    let img_end = pe.image_base.saturating_add(pe.image_size);
+    for &(beg, end) in spans {
+        let len = end.saturating_sub(beg) as usize;
+        let Some(bytes) = pe.read_bytes_rva(beg, len) else { continue };
+        let base_va = pe.image_base + beg as u64;
+        for i in 0..bytes.len() {
+            // Direct near call: `E8 rel32`
+            if bytes[i] == 0xe8 && i + 5 <= bytes.len() {
+                let disp = i32::from_le_bytes([bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4]]) as i64;
+                let tgt = (base_va + i as u64 + 5).wrapping_add(disp as u64);
+                if tgt >= pe.image_base && tgt < img_end {
+                    out.insert(tgt);
+                }
+            }
+            // RIP-relative LEA: `(48|4C) 8D <mod=00, rm=101> disp32`
+            if (bytes[i] == 0x48 || bytes[i] == 0x4c)
+                && i + 7 <= bytes.len()
+                && bytes[i + 1] == 0x8d
+                && (bytes[i + 2] & 0xc7) == 0x05
+            {
+                let disp = i32::from_le_bytes([bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6]]) as i64;
+                let tgt = (base_va + i as u64 + 7).wrapping_add(disp as u64);
+                if tgt >= pe.image_base && tgt < img_end {
+                    out.insert(tgt);
+                }
+            }
+        }
+    }
+}
+
 fn is_pure_iat_jmp_stub(pe: &PeImage, root_rva: u32, spans: &[(u32, u32)]) -> bool {
     if spans.len() != 1 {
         return false;
@@ -633,7 +685,7 @@ fn run() -> Result<(), String> {
     } else {
         None
     };
-    let v2_emit_opts_opt = if use_v2_ir && !pe.has_writable_code_section {
+    let mut v2_emit_opts_opt = if use_v2_ir && !pe.has_writable_code_section {
         Some(aot_llvm_v2::EmitOptions {
             triple: target_triple.to_string(),
             cpu: "generic".to_string(),
@@ -643,6 +695,8 @@ fn run() -> Result<(), String> {
             eh_spec: None,
             external_v2_fast_abi: sharded,
             allow_cross_page_v2_inlining: false,
+            param_aligns: BTreeMap::new(),
+            allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
         })
     } else {
         None
@@ -680,6 +734,34 @@ fn run() -> Result<(), String> {
         }
         set
     };
+    let v2_aligned_allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet = {
+        let mut set = aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default();
+        let alloc_iat_rvas = pe.import_iat_rvas_matching(
+            aot_x86_ir::passes::align_provenance::is_16b_aligned_allocator_import,
+        );
+        for &rva in &alloc_iat_rvas {
+            set.iat_vas.insert(pe.image_base + rva as u64);
+        }
+        if !alloc_iat_rvas.is_empty() {
+            for f in &funcs {
+                let rva = f.root_rva;
+                if let Some(b6) = pe.read_bytes_rva(rva, 6) {
+                    if b6[0] == 0xff && b6[1] == 0x25 {
+                        let disp = i32::from_le_bytes([b6[2], b6[3], b6[4], b6[5]]) as i64;
+                        let target_rva = (rva as i64 + 6 + disp) as u32;
+                        if alloc_iat_rvas.contains(&target_rva) {
+                            set.thunk_vas.insert(pe.image_base + rva as u64);
+                        }
+                    }
+                }
+            }
+        }
+        set
+    };
+    if let Some(ref mut eopts) = v2_emit_opts_opt {
+        eopts.allocators = v2_aligned_allocators.clone();
+    }
+    let mut v2_external_align_roots = collect_pe_external_alignment_roots(&pe);
     let mut v2_sharded_allowed_rvas: Option<BTreeSet<u32>> = None;
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
@@ -756,20 +838,41 @@ fn run() -> Result<(), String> {
                 if !edges.is_empty() {
                     v2_direct_call_edges.insert(root_rva, edges);
                 }
-                if let Some(summary) = aot_llvm_v2::summarize_v2_fast_callee(&v2_fn, sym) {
+                if let Some(summary) = aot_llvm_v2::summarize_v2_fast_callee_with_allocs(&v2_fn, sym, &v2_aligned_allocators) {
                     summaries.insert(guest_va, summary);
+                } else {
+                    collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
                 }
                 // Drop `v2_fn` immediately — zero IR text or AST retained across shards.
               }
               Err(err) => {
+                collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
                 let key = format!("{err:?}");
                 let short = if key.len() > 96 { &key[..96] } else { &key };
                 *v2_fallback_reasons.entry(short.to_string()).or_insert(0) += 1;
               }
             }
         }
+        for f in &funcs {
+            let gva = pe.image_base + f.root_rva as u64;
+            if !summaries.contains_key(&gva) {
+                collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
+            }
+        }
         let summary_cnt = summaries.len();
-        v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries(summaries);
+        v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_with_roots(
+            summaries,
+            &v2_external_align_roots,
+        );
+        let v2_param_aligned_cnt = v2_fast_callees
+            .values()
+            .filter(|c| !c.param_aligns.is_empty())
+            .count();
+        eprintln!(
+            "[v2] Unknown #139 interproc param_align: {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN)",
+            v2_fast_callees.len(),
+            v2_external_align_roots.len(),
+        );
         v2_callee_no_escape = v2_fast_callees
             .iter()
             .filter(|(_, c)| c.no_escape_gprs != 0)
@@ -878,13 +981,26 @@ fn run() -> Result<(), String> {
         // Apply --v2-exclude-rva and --v2-max-funcs BEFORE building v2_fast_callees so
         // excluded/capped functions are never referenced as direct _v2fast callees.
         let v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = if !sharded {
-            let fn_refs: Vec<(u64, &str, &aot_x86_ir::X86Function)> = v2_lifted_fns
+            let mut ns_summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
+            for (_, va, sym, f) in v2_lifted_fns
                 .iter()
                 .filter(|(rva, _, _, _)| !v2_exclude_rvas.contains(rva))
                 .take(v2_max_funcs.unwrap_or(usize::MAX))
-                .map(|(_, va, sym, f)| (*va, sym.as_str(), f))
-                .collect();
-            aot_llvm_v2::build_v2_fast_callees(&fn_refs)
+            {
+                if let Some(s) = aot_llvm_v2::summarize_v2_fast_callee_with_allocs(f, sym.as_str(), &v2_aligned_allocators) {
+                    ns_summaries.insert(*va, s);
+                }
+            }
+            for f in &funcs {
+                let gva = pe.image_base + f.root_rva as u64;
+                if !ns_summaries.contains_key(&gva) {
+                    collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
+                }
+            }
+            aot_llvm_v2::build_v2_fast_callees_from_summaries_with_roots(
+                ns_summaries,
+                &v2_external_align_roots,
+            )
         } else {
             BTreeMap::new()
         };

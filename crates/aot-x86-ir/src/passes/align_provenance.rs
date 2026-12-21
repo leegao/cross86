@@ -1,21 +1,29 @@
-//! Unknown #136: Modular Alignment Provenance Analysis (`AlignInfo` abstract domain).
+//! Unknown #136 & Unknown #139: Modular Alignment Provenance Analysis (`AlignInfo` abstract domain).
 //!
 //! Tracks `v ≡ rem (mod align)` for `align ∈ {1, 2, 4, 8, 16}` across the SSA CFG
-//! (including loops via monotone fixpoint iteration) so that `FEAT_LRCPC2`
-//! (`ldapur`/`ldapr`/`stlur`/`stlr`) is ONLY emitted when hardware alignment
-//! guarantees hold:
+//! (including loops via monotone fixpoint iteration), seeded from:
+//! - Win64 entry stack alignment (`RSP ≡ 8 (mod 16)`),
+//! - PE 64 KiB image base (`rip_rel`) and 4 KiB Win64 TEB (`gs:`),
+//! - 16-byte aligned Win64 allocator returns (`malloc`, `calloc`, `HeapAlloc`, `VirtualAlloc`, etc.),
+//! - Proven interprocedural `param_aligns` propagated across internal `_v2fast` call edges
+//!   (Unknown #139; never specialized for external ABI roots or address-taken functions).
+//!
+//! Hardware alignment gates (shared identically by `tso_delay_set`, `tso_smt`, and `aot-llvm-v2`):
 //! - `android-2020` (`+rcpc-immo`, no `+lse2`, Cortex-A76/A77/A78): requires proven
 //!   natural alignment (`guaranteed_align() >= ty.byte_size()`), preventing `SIGBUS`
 //!   alignment faults on unaligned multi-byte heap accesses.
-//! - `android-2024` (`+rcpc-immo,+lse2`, Cortex-X3/X4/X925/Oryon): permits naturally
-//!   aligned accesses OR accesses proven not to cross a 16-byte granule
-//!   (`align == 16 && rem + sz <= 16`). Unknown-alignment heap pointers still fall back
-//!   to unaligned-safe `ldr`/`str` + Tier 4 delay-set barriers.
+//! - `android-2024` (`+rcpc-immo,+lse2,+rcpc3`, Cortex-X3/X4/X925/Oryon):
+//!   - 1..8B scalar accesses: permits naturally aligned OR 16B-granule-contained accesses
+//!     (`align == 16 && rem + sz <= 16`).
+//!   - 16B `V128` or adjacent 64-bit pair (`ldiapp`/`stilp`): requires proven 16-byte
+//!     alignment (`guaranteed_align() >= 16`), because LLVM lowers `load/store atomic i128`
+//!     with `align < 16` to an unresolved `__atomic_load`/`__atomic_store` libcall.
 //! - 1-byte (`MemType::I8`) accesses are always safe (`ldarb`/`stlrb`/`ldaprb`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{AddrExpr, AluKind, BlockId, Gpr, MemType, ValueId, Width, X86Function, X86Op};
+use crate::passes::fresh_alloc_provenance::AllocatorSet;
 
 /// Modular alignment fact: concrete runtime value `v` satisfies `v ≡ rem (mod align)`,
 /// where `align ∈ {1, 2, 4, 8, 16}` is a power of two and `rem < align`.
@@ -88,7 +96,7 @@ impl AlignInfo {
         self.align == 16 && (self.rem as u16 + byte_size as u16) <= 16
     }
 
-    /// Lattice join (least upper bound / conservative merge at CFG Phis).
+    /// Lattice join (least upper bound / conservative merge at CFG Phis and call sites).
     #[inline]
     pub const fn join(self, other: Self) -> Self {
         let mut a = if self.align < other.align {
@@ -176,7 +184,6 @@ impl AlignInfo {
         }
         // Otherwise, any cleared low bits in `mask` force those bits to 0.
         let low_align = if self.align > mask_align {
-            // Preserve `self`'s known low bits masked by `mask`, if all bits below `self.align` are known.
             self.align
         } else {
             mask_align
@@ -196,11 +203,8 @@ impl AlignInfo {
     }
 }
 
-/// Shared hardware soundness predicate for emitting ARM64 atomic TSO instructions
+/// Shared hardware soundness predicate for emitting ARM64 scalar atomic TSO instructions
 /// (`ldarb`/`stlrb`, `ldapur`/`stlur`, `ldapr`/`stlr`) instead of plain `ldr`/`str` + `dmb`.
-///
-/// Called identically by both `tso_delay_set` (analysis) and `aot-llvm-v2` (LLVM IR emission)
-/// so the two never disagree.
 #[inline]
 pub fn can_use_rcpc2_atomic(
     ty: MemType,
@@ -219,6 +223,83 @@ pub fn can_use_rcpc2_atomic(
         return true;
     }
     has_lse2 && addr_align.fits_within_16b_granule(sz)
+}
+
+/// Phase 4 / Tier 6: Hardware soundness predicate for lowering a 128-bit `MemType::V128`
+/// TSO load/store to `load/store atomic i128 acquire/release, align 16` (`ldiapp`/`stilp`).
+///
+/// Requires `+rcpc3` AND `+lse2` AND proven 16-byte alignment (`guaranteed_align() >= 16`),
+/// because LLVM lowers `load/store atomic i128` with `align < 16` to `__atomic_load`/`__atomic_store`
+/// libcalls that do not exist in freestanding ARM64EC AOT DLLs.
+#[inline]
+pub fn can_use_rcpc3_v128_atomic(addr_align: AlignInfo, has_rcpc3: bool, has_lse2: bool) -> bool {
+    has_rcpc3 && has_lse2 && addr_align.guaranteed_align() >= 16
+}
+
+/// Phase 4 / Tier 6: Hardware soundness predicate for fusing two adjacent 64-bit TSO
+/// loads or stores (`[base + disp]` and `[base + disp + 8]`) into a single 128-bit
+/// `ldiapp`/`stilp` pair (`load/store atomic i128 acquire/release, align 16`).
+#[inline]
+pub fn can_use_rcpc3_pair_atomic(addr_align: AlignInfo, has_rcpc3: bool, has_lse2: bool) -> bool {
+    has_rcpc3 && has_lse2 && addr_align.guaranteed_align() >= 16
+}
+
+/// Unified hardware soundness predicate shared identically by `tso_delay_set`, `tso_smt`,
+/// and `aot-llvm-v2` so barrier analysis and IR emission never disagree across all widths
+/// (1B..8B RCPC2/LSE2 + 16B V128 RCPC3/LSE2).
+#[inline]
+pub fn can_use_tso_atomic(
+    ty: MemType,
+    addr_align: AlignInfo,
+    has_rcpc_immo: bool,
+    has_lse2: bool,
+    has_rcpc3: bool,
+) -> bool {
+    if ty == MemType::V128 {
+        can_use_rcpc3_v128_atomic(addr_align, has_rcpc3, has_lse2)
+    } else {
+        can_use_rcpc2_atomic(ty, addr_align, has_rcpc_immo, has_lse2)
+    }
+}
+
+/// Returns `true` if `sym` is a Win64/CRT allocator import guaranteed to return
+/// 16-byte aligned pointers (`MEMORY_ALLOCATION_ALIGNMENT == 16` on x86-64 Windows).
+/// Explicitly excludes `_aligned_offset_malloc` (caller-chosen unaligned offset).
+pub fn is_16b_aligned_allocator_import(sym: &str) -> bool {
+    matches!(
+        sym,
+        "malloc"
+            | "calloc"
+            | "_aligned_malloc"
+            | "_malloc_base"
+            | "_calloc_base"
+            | "HeapAlloc"
+            | "RtlAllocateHeap"
+            | "LocalAlloc"
+            | "GlobalAlloc"
+            | "VirtualAlloc"
+            | "VirtualAllocEx"
+            | "CoTaskMemAlloc"
+            | "??2@YAPEAX_K@Z"
+            | "??_U@YAPEAX_K@Z"
+    )
+}
+
+/// Unknown #139: Compact interprocedural call-site argument alignment edge.
+///
+/// Extracted during the streaming metadata pre-pass (`FnSummary`) so full `X86Function` IR
+/// can be dropped immediately while still propagating alignment across arbitrary call depths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallArgAlignEdge {
+    pub callee_va: u64,
+    pub arg_gpr: Gpr,
+    /// Local alignment computed with all non-RSP caller params = `UNKNOWN` (captures
+    /// stack pointers, allocator returns, `rip_rel`, `gs:`, constants, and `and` masks).
+    pub local_align: AlignInfo,
+    /// If this argument is provably equal to `EntryGpr(caller_g) + rem (mod 16)` on every
+    /// path reaching the call site, stores `Some((caller_g, rem))` so the interprocedural
+    /// fixpoint can propagate `caller_param_align[caller_g] + (16, rem)`.
+    pub from_caller_param: Option<(Gpr, u8)>,
 }
 
 /// Per-function alignment facts for every SSA `ValueId` and every memory-access instruction.
@@ -243,9 +324,79 @@ impl AlignMap {
     }
 }
 
-/// Runs monotone fixpoint alignment provenance analysis over `func`.
+/// Helper: returns the constant VA of an `AddrExpr` if it is a pure absolute/RIP-relative address.
+fn const_addr_va(addr: &AddrExpr, consts: &BTreeMap<ValueId, u64>) -> Option<u64> {
+    if addr.seg_gs || addr.index.is_some() {
+        return None;
+    }
+    match addr.base {
+        None => Some(addr.disp as u64),
+        Some(b) => consts.get(&b).map(|&base| base.wrapping_add(addr.disp as u64)),
+    }
+}
+
+/// Collects `CallDirect`/`CallExternal` instruction result tokens (`inst.dst`) that call a
+/// known 16-byte-aligned allocator in `allocators`.
+fn find_allocator_call_tokens(
+    func: &X86Function,
+    consts: &BTreeMap<ValueId, u64>,
+    allocators: &AllocatorSet,
+) -> BTreeSet<ValueId> {
+    let mut alloc_tokens = BTreeSet::new();
+    if allocators.is_empty() {
+        return alloc_tokens;
+    }
+    let mut iat_load_vas: BTreeMap<ValueId, u64> = BTreeMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let (Some(dst), X86Op::Load { addr, .. }) = (inst.dst, &inst.op) {
+                if let Some(va) = const_addr_va(addr, consts) {
+                    if allocators.iat_vas.contains(&va) {
+                        iat_load_vas.insert(dst, va);
+                    }
+                }
+            }
+        }
+    }
+    for b in &func.blocks {
+        for inst in &b.insts {
+            let Some(tok) = inst.dst else { continue };
+            match &inst.op {
+                X86Op::CallDirect { target_va, .. } => {
+                    if allocators.thunk_vas.contains(target_va) {
+                        alloc_tokens.insert(tok);
+                    }
+                }
+                X86Op::CallExternal { target, .. } => {
+                    let is_alloc = iat_load_vas.contains_key(target)
+                        || consts
+                            .get(target)
+                            .map_or(false, |va| allocators.thunk_vas.contains(va));
+                    if is_alloc {
+                        alloc_tokens.insert(tok);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    alloc_tokens
+}
+
+/// Runs intraprocedural monotone fixpoint alignment provenance analysis over `func`
+/// (all non-RSP entry parameters assumed `UNKNOWN`, no allocator seeding).
 pub fn analyze(func: &X86Function) -> AlignMap {
-    // Collect exact integer constants for `And` / `Shl` / `Mul` transfer functions.
+    analyze_with_params(func, &BTreeMap::new(), &AllocatorSet::default())
+}
+
+/// Runs monotone fixpoint alignment provenance analysis over `func` with optional
+/// interprocedural `param_aligns` (Unknown #139) and 16-byte-aligned `allocators`.
+pub fn analyze_with_params(
+    func: &X86Function,
+    param_aligns: &BTreeMap<Gpr, AlignInfo>,
+    allocators: &AllocatorSet,
+) -> AlignMap {
+    // Collect exact integer constants for `And` / `Shl` / `Mul` transfer functions and allocator calls.
     let mut consts: BTreeMap<ValueId, u64> = BTreeMap::new();
     for b in &func.blocks {
         for inst in &b.insts {
@@ -254,8 +405,9 @@ pub fn analyze(func: &X86Function) -> AlignMap {
             }
         }
     }
+    let alloc_call_tokens = find_allocator_call_tokens(func, &consts, allocators);
 
-    // Track `Option<AlignInfo>` where `None` = Top (unvisited) during optimistic fixpoint.
+    // Track `Option<AlignInfo>` where missing = Top (unvisited) during optimistic fixpoint.
     let mut val_map: BTreeMap<ValueId, AlignInfo> = BTreeMap::new();
 
     let eval_addr = |addr: &AddrExpr, map: &BTreeMap<ValueId, AlignInfo>| -> AlignInfo {
@@ -313,7 +465,14 @@ pub fn analyze(func: &X86Function) -> AlignMap {
                         // onto a 16-byte-aligned stack -> RSP ≡ 8 (mod 16).
                         AlignInfo { align: 16, rem: 8 }
                     }
-                    X86Op::EntryGpr(_) => AlignInfo::UNKNOWN,
+                    X86Op::EntryGpr(g) => param_aligns.get(g).copied().unwrap_or(AlignInfo::UNKNOWN),
+                    X86Op::CallResultGpr {
+                        call_id,
+                        gpr: Gpr::Rax,
+                    } if alloc_call_tokens.contains(call_id) => {
+                        // Win64 heap allocators guarantee 16-byte alignment (`MEMORY_ALLOCATION_ALIGNMENT`).
+                        AlignInfo { align: 16, rem: 0 }
+                    }
                     X86Op::Copy(_, s) | X86Op::Zext(_, s) | X86Op::Sext(_, s) => {
                         val_map.get(s).copied().unwrap_or(AlignInfo::UNKNOWN)
                     }
@@ -423,6 +582,157 @@ pub fn analyze(func: &X86Function) -> AlignMap {
     }
 }
 
+/// Unknown #139: Extracts compact `CallArgAlignEdge` records for every `CallDirect` in `func`.
+///
+/// Uses `local_align_map` (computed via `analyze_with_params(func, &BTreeMap::new(), allocators)`)
+/// and a sound linear-offset tracker for `EntryGpr(g) + rem (mod 16)` passthroughs.
+pub fn extract_call_arg_aligns(
+    func: &X86Function,
+    local_align_map: &AlignMap,
+) -> Vec<CallArgAlignEdge> {
+    let mut consts: BTreeMap<ValueId, u64> = BTreeMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let (Some(dst), X86Op::Const(_, v)) = (inst.dst, &inst.op) {
+                consts.insert(dst, *v);
+            }
+        }
+    }
+
+    // Track exact `EntryGpr(g) + rem (mod 16)` origin:
+    //   None = Top (unvisited), Some(Some((g, rem))) = exact origin, Some(None) = Bottom (mixed/non-param).
+    let mut origin: BTreeMap<ValueId, Option<(Gpr, u8)>> = BTreeMap::new();
+    for _iter in 0..8 {
+        let mut changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                let mut acc: Option<Option<(Gpr, u8)>> = None;
+                for &(_, iv) in &phi.incoming {
+                    if let Some(&o) = origin.get(&iv) {
+                        acc = Some(match acc {
+                            None => o,
+                            Some(prev) if prev == o => prev,
+                            Some(_) => None,
+                        });
+                    }
+                }
+                if let Some(new_o) = acc {
+                    if origin.get(&phi.dst).copied() != Some(new_o) {
+                        origin.insert(phi.dst, new_o);
+                        changed = true;
+                    }
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                let new_o: Option<(Gpr, u8)> = match &inst.op {
+                    X86Op::EntryGpr(g) if *g != Gpr::Rsp => Some((*g, 0)),
+                    X86Op::Copy(_, s) | X86Op::Zext(_, s) | X86Op::Sext(_, s) | X86Op::Trunc(_, s) => {
+                        origin.get(s).copied().flatten()
+                    }
+                    X86Op::Lea(addr) if !addr.rip_rel && !addr.seg_gs && addr.index.is_none() => {
+                        addr.base.and_then(|base| {
+                            origin.get(&base).copied().flatten().map(|(g, rem)| {
+                                (g, rem.wrapping_add((addr.disp & 15) as u8) & 15)
+                            })
+                        })
+                    }
+                    X86Op::Alu {
+                        kind: AluKind::Add,
+                        lhs,
+                        rhs: Some(rhs),
+                        ..
+                    } => {
+                        if let (Some((g, rem)), Some(&c)) =
+                            (origin.get(lhs).copied().flatten(), consts.get(rhs))
+                        {
+                            Some((g, rem.wrapping_add((c & 15) as u8) & 15))
+                        } else if let (Some(&c), Some((g, rem))) =
+                            (consts.get(lhs), origin.get(rhs).copied().flatten())
+                        {
+                            Some((g, rem.wrapping_add((c & 15) as u8) & 15))
+                        } else {
+                            None
+                        }
+                    }
+                    X86Op::Alu {
+                        kind: AluKind::Sub,
+                        lhs,
+                        rhs: Some(rhs),
+                        ..
+                    } => {
+                        if let (Some((g, rem)), Some(&c)) =
+                            (origin.get(lhs).copied().flatten(), consts.get(rhs))
+                        {
+                            Some((g, rem.wrapping_sub((c & 15) as u8) & 15))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if origin.get(&dst).copied() != Some(new_o) {
+                    origin.insert(dst, new_o);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut edges = Vec::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let X86Op::CallDirect {
+                target_va,
+                in_gprs,
+                ..
+            } = &inst.op
+            {
+                for &(arg_gpr, val) in in_gprs {
+                    if arg_gpr == Gpr::Rsp {
+                        continue;
+                    }
+                    let local_align = local_align_map.value_align(val);
+                    // Only attach `from_caller_param` when local_align doesn't already give
+                    // strictly stronger exact mod-16 info (e.g. `and rcx, -16` overrides `rcx`).
+                    let from_caller_param = if local_align.align == 16 {
+                        None
+                    } else {
+                        origin.get(&val).copied().flatten()
+                    };
+                    edges.push(CallArgAlignEdge {
+                        callee_va: *target_va,
+                        arg_gpr,
+                        local_align,
+                        from_caller_param,
+                    });
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Unknown #139: Collects all guest VAs whose address is taken via `RIP`-relative `LEA`
+/// inside `func` (e.g., callback function pointers or dispatch tables).
+/// Any function whose VA is address-taken MUST be pinned to `AlignInfo::UNKNOWN`.
+pub fn extract_lea_taken_vas(func: &X86Function) -> BTreeSet<u64> {
+    let mut vas = BTreeSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let X86Op::Lea(addr) = &inst.op {
+                if addr.rip_rel && addr.base.is_none() && addr.index.is_none() && addr.disp > 0 {
+                    vas.insert(addr.disp as u64);
+                }
+            }
+        }
+    }
+    vas
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +764,111 @@ mod tests {
         // 1-byte I8: ALWAYS safe!
         assert!(can_use_rcpc2_atomic(MemType::I8, AlignInfo::UNKNOWN, false, false));
         assert!(can_use_rcpc2_atomic(MemType::I8, AlignInfo::UNKNOWN, true, false));
+    }
+
+    #[test]
+    fn rcpc3_v128_and_pair_require_16b_alignment_and_both_features() {
+        let a16 = AlignInfo { align: 16, rem: 0 };
+        let a8 = AlignInfo { align: 16, rem: 8 };
+        let a4 = AlignInfo { align: 16, rem: 4 };
+
+        // Both +rcpc3 and +lse2 AND 16B alignment -> allowed
+        assert!(can_use_rcpc3_v128_atomic(a16, true, true));
+        assert!(can_use_rcpc3_pair_atomic(a16, true, true));
+        assert!(can_use_tso_atomic(MemType::V128, a16, true, true, true));
+
+        // 8B alignment -> MUST reject (LLVM lowers atomic i128 align 8 to __atomic_load libcall!)
+        assert!(!can_use_rcpc3_v128_atomic(a8, true, true));
+        assert!(!can_use_rcpc3_pair_atomic(a8, true, true));
+        assert!(!can_use_tso_atomic(MemType::V128, a8, true, true, true));
+        assert!(!can_use_rcpc3_v128_atomic(a4, true, true));
+        assert!(!can_use_rcpc3_v128_atomic(AlignInfo::UNKNOWN, true, true));
+
+        // Missing either +rcpc3 or +lse2 -> MUST reject
+        assert!(!can_use_rcpc3_v128_atomic(a16, true, false));
+        assert!(!can_use_rcpc3_v128_atomic(a16, false, true));
+        assert!(!can_use_tso_atomic(MemType::V128, a16, true, true, false));
+    }
+
+    #[test]
+    fn analyze_with_params_seeds_allocator_rax_and_param_aligns() {
+        let mut func = X86Function::new("test_alloc_and_param", 0x1000);
+        let mk = |dst: Option<ValueId>, op: X86Op, rip: u64| X86Inst {
+            dst,
+            dst_width: dst.map(|_| Width::W64),
+            flag_def: None,
+            op,
+            guest_rip: rip,
+        };
+        let v_rcx = ValueId(0);
+        let v_call = ValueId(1);
+        let v_rax = ValueId(2);
+        let v_ld_param = ValueId(3);
+        let v_ld_alloc = ValueId(4);
+        func.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x1000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                mk(Some(v_rcx), X86Op::EntryGpr(Gpr::Rcx), 0x1000),
+                mk(
+                    Some(v_call),
+                    X86Op::CallDirect {
+                        target_va: 0x14000_9000,
+                        next_rip: 0x1005,
+                        in_gprs: vec![(Gpr::Rcx, v_rcx)],
+                        in_xmms: vec![],
+                    },
+                    0x1002,
+                ),
+                mk(
+                    Some(v_rax),
+                    X86Op::CallResultGpr {
+                        call_id: v_call,
+                        gpr: Gpr::Rax,
+                    },
+                    0x1005,
+                ),
+                mk(
+                    Some(v_ld_param),
+                    X86Op::Load {
+                        ty: MemType::V128,
+                        addr: AddrExpr::base_disp(v_rcx, 0),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                    0x1008,
+                ),
+                mk(
+                    Some(v_ld_alloc),
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_rax, 8),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                    0x100c,
+                ),
+            ],
+            term: Terminator::Ret {
+                ret_val: Some(v_ld_alloc),
+                rsp_out: v_rcx,
+                out_gprs: vec![(Gpr::Rax, v_ld_alloc)],
+                out_xmms: vec![],
+            },
+        });
+
+        let mut allocs = AllocatorSet::default();
+        allocs.thunk_vas.insert(0x14000_9000);
+        let mut palign = BTreeMap::new();
+        palign.insert(Gpr::Rcx, AlignInfo { align: 16, rem: 0 });
+
+        let amap = analyze_with_params(&func, &palign, &allocs);
+        assert_eq!(amap.inst_addr_align(BlockId(0), 3), AlignInfo { align: 16, rem: 0 });
+        assert_eq!(amap.inst_addr_align(BlockId(0), 4), AlignInfo { align: 16, rem: 8 });
+        assert!(can_use_rcpc3_v128_atomic(amap.inst_addr_align(BlockId(0), 3), true, true));
+        assert!(can_use_rcpc2_atomic(MemType::I64, amap.inst_addr_align(BlockId(0), 4), true, false));
     }
 
     #[test]

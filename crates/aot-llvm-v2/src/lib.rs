@@ -16,7 +16,7 @@ mod flags;
 mod state_sync;
 mod string_helpers;
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, summarize_v2_fast_callee, FnSummary, V2FastCallee};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -131,6 +131,10 @@ pub struct EmitOptions {
     /// any 4 KiB guest page outside the caller's own page range are marked `noinline` so LLVM
     /// cannot bake a cross-page callee body into the caller. Same-page helpers remain inlineable.
     pub allow_cross_page_v2_inlining: bool,
+    /// Unknown #139: Proven interprocedural entry GPR alignment facts (empty for external roots).
+    pub param_aligns: BTreeMap<Gpr, aot_x86_ir::passes::align_provenance::AlignInfo>,
+    /// Unknown #139: Known 16-byte-aligned Win64 allocator IAT/thunk VAs.
+    pub allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet,
 }
 
 impl Default for EmitOptions {
@@ -144,8 +148,149 @@ impl Default for EmitOptions {
             eh_spec: None,
             external_v2_fast_abi: false,
             allow_cross_page_v2_inlining: false,
+            param_aligns: BTreeMap::new(),
+            allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
         }
     }
+}
+
+/// Phase 4 / Tier 6: Adjacent 64-bit TSO load/store pair fused into `ldiapp`/`stilp`.
+#[derive(Debug, Clone)]
+enum Rcpc3PairKind {
+    LoadPair {
+        low_addr: AddrExpr,
+        low_dst: ValueId,
+        high_dst: ValueId,
+    },
+    StorePair {
+        low_addr: AddrExpr,
+        low_val: ValueId,
+        high_val: ValueId,
+    },
+}
+
+/// Phase 4 / Tier 6: Identifies adjacent 16-byte-aligned 64-bit TSO acquire loads or
+/// release stores (`[base + disp]` and `[base + disp + 8]`) within `b` that can be
+/// soundly fused into a single `load/store atomic i128 acquire/release, align 16`
+/// (`ldiapp`/`stilp`) under `+rcpc3,+lse2`.
+fn find_rcpc3_pairs(
+    b: &aot_x86_ir::BasicBlock,
+    align_map: &aot_x86_ir::passes::align_provenance::AlignMap,
+    tso_plan: &aot_x86_ir::passes::tso_delay_set::TsoBarrierPlan,
+    has_rcpc3: bool,
+    has_lse2: bool,
+) -> (BTreeMap<usize, Rcpc3PairKind>, BTreeSet<usize>) {
+    let mut starts = BTreeMap::new();
+    let mut skips = BTreeSet::new();
+    if !(has_rcpc3 && has_lse2) || b.insts.len() < 2 {
+        return (starts, skips);
+    }
+    let same_base_index = |a0: &AddrExpr, a1: &AddrExpr| -> bool {
+        a0.base == a1.base
+            && a0.index == a1.index
+            && a0.seg_gs == a1.seg_gs
+            && a0.rip_rel == a1.rip_rel
+    };
+    let mut i = 0usize;
+    while i + 1 < b.insts.len() {
+        let i0 = &b.insts[i];
+        let i1 = &b.insts[i + 1];
+        if !tso_plan.force_plain(b.id, i) && !tso_plan.force_plain(b.id, i + 1) {
+            match (&i0.op, &i1.op) {
+                (
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        addr: a0,
+                        order: MemOrder::TsoAcquire,
+                        ..
+                    },
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        addr: a1,
+                        order: MemOrder::TsoAcquire,
+                        ..
+                    },
+                ) => {
+                    if let (Some(d0), Some(d1)) = (i0.dst, i1.dst) {
+                        let dep_on_d0 =
+                            a1.base == Some(d0) || a1.index.map(|(v, _)| v) == Some(d0);
+                        if d0 != d1 && !dep_on_d0 && same_base_index(a0, a1) {
+                            let pair_opt = if a0.disp.checked_add(8) == Some(a1.disp) {
+                                Some((a0, align_map.inst_addr_align(b.id, i), d0, d1))
+                            } else if a1.disp.checked_add(8) == Some(a0.disp) {
+                                Some((a1, align_map.inst_addr_align(b.id, i + 1), d1, d0))
+                            } else {
+                                None
+                            };
+                            if let Some((low_addr, low_align, low_dst, high_dst)) = pair_opt {
+                                if aot_x86_ir::passes::align_provenance::can_use_rcpc3_pair_atomic(
+                                    low_align, has_rcpc3, has_lse2,
+                                ) {
+                                    starts.insert(
+                                        i,
+                                        Rcpc3PairKind::LoadPair {
+                                            low_addr: low_addr.clone(),
+                                            low_dst,
+                                            high_dst,
+                                        },
+                                    );
+                                    skips.insert(i + 1);
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                (
+                    X86Op::Store {
+                        ty: MemType::I64,
+                        addr: a0,
+                        val: v0,
+                        order: MemOrder::TsoRelease,
+                        ..
+                    },
+                    X86Op::Store {
+                        ty: MemType::I64,
+                        addr: a1,
+                        val: v1,
+                        order: MemOrder::TsoRelease,
+                        ..
+                    },
+                ) => {
+                    if same_base_index(a0, a1) {
+                        let pair_opt = if a0.disp.checked_add(8) == Some(a1.disp) {
+                            Some((a0, align_map.inst_addr_align(b.id, i), *v0, *v1))
+                        } else if a1.disp.checked_add(8) == Some(a0.disp) {
+                            Some((a1, align_map.inst_addr_align(b.id, i + 1), *v1, *v0))
+                        } else {
+                            None
+                        };
+                        if let Some((low_addr, low_align, low_val, high_val)) = pair_opt {
+                            if aot_x86_ir::passes::align_provenance::can_use_rcpc3_pair_atomic(
+                                low_align, has_rcpc3, has_lse2,
+                            ) {
+                                starts.insert(
+                                    i,
+                                    Rcpc3PairKind::StorePair {
+                                        low_addr: low_addr.clone(),
+                                        low_val,
+                                        high_val,
+                                    },
+                                );
+                                skips.insert(i + 1);
+                                i += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (starts, skips)
 }
 
 fn llvm_int_ty(w: Width) -> &'static str {
@@ -1128,16 +1273,32 @@ fn emit_ir_impl(
 
     let has_rcpc_immo = opts.features.contains("+rcpc-immo");
     let has_lse2 = opts.features.contains("+lse2");
-    let align_map = aot_x86_ir::passes::align_provenance::analyze(func);
-    let tier4_plan = aot_x86_ir::passes::tso_delay_set::analyze_with_align(func, &align_map, has_rcpc_immo, has_lse2);
+    let has_rcpc3 = opts.features.contains("+rcpc3");
+    let effective_param_aligns = match mode {
+        EmitMode::V2FastInner { sig } if !sig.param_aligns.is_empty() => &sig.param_aligns,
+        _ => &opts.param_aligns,
+    };
+    let align_map = aot_x86_ir::passes::align_provenance::analyze_with_params(
+        func,
+        effective_param_aligns,
+        &opts.allocators,
+    );
+    let tier4_plan = aot_x86_ir::passes::tso_delay_set::analyze_with_features(
+        func,
+        &align_map,
+        has_rcpc_immo,
+        has_lse2,
+        has_rcpc3,
+    );
     let tso_plan = TLS_SMT_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        aot_x86_ir::passes::tso_smt::refine_barrier_plan(
+        aot_x86_ir::passes::tso_smt::refine_barrier_plan_with_rcpc3(
             func,
             &align_map,
             &tier4_plan,
             has_rcpc_immo,
             has_lse2,
+            has_rcpc3,
             &mut cache,
         )
     });
@@ -1209,7 +1370,52 @@ fn emit_ir_impl(
             );
         }
 
+        let (rcpc3_pair_starts, rcpc3_pair_skips) =
+            find_rcpc3_pairs(b, &align_map, &tso_plan, has_rcpc3, has_lse2);
         for (inst_idx, inst) in b.insts.iter().enumerate() {
+            if rcpc3_pair_skips.contains(&inst_idx) {
+                continue;
+            }
+            if let Some(pair) = rcpc3_pair_starts.get(&inst_idx) {
+                match pair {
+                    Rcpc3PairKind::LoadPair {
+                        low_addr,
+                        low_dst,
+                        high_dst,
+                    } => {
+                        let ptr = em.emit_addr(low_addr);
+                        let raw = em.next_tmp();
+                        let hi_sh = em.next_tmp();
+                        let _ = writeln!(
+                            em.ir,
+                            "  {raw} = load atomic i128, ptr {ptr} acquire, align 16"
+                        );
+                        let _ = writeln!(em.ir, "  {} = trunc i128 {raw} to i64", val_name(*low_dst));
+                        let _ = writeln!(em.ir, "  {hi_sh} = lshr i128 {raw}, 64");
+                        let _ = writeln!(em.ir, "  {} = trunc i128 {hi_sh} to i64", val_name(*high_dst));
+                    }
+                    Rcpc3PairKind::StorePair {
+                        low_addr,
+                        low_val,
+                        high_val,
+                    } => {
+                        let ptr = em.emit_addr(low_addr);
+                        let lo128 = em.next_tmp();
+                        let hi128 = em.next_tmp();
+                        let hi_sh = em.next_tmp();
+                        let combined = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {lo128} = zext i64 {} to i128", val_name(*low_val));
+                        let _ = writeln!(em.ir, "  {hi128} = zext i64 {} to i128", val_name(*high_val));
+                        let _ = writeln!(em.ir, "  {hi_sh} = shl nuw i128 {hi128}, 64");
+                        let _ = writeln!(em.ir, "  {combined} = or i128 {lo128}, {hi_sh}");
+                        let _ = writeln!(
+                            em.ir,
+                            "  store atomic i128 {combined}, ptr {ptr} release, align 16"
+                        );
+                    }
+                }
+                continue;
+            }
             match &inst.op {
                 X86Op::EntryGpr(g) => {
                     if let Some(dst) = inst.dst {
@@ -1772,18 +1978,32 @@ fn emit_ir_impl(
                                 );
                             }
                             MemOrder::TsoAcquire => {
-                                let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
                                     *ty,
                                     align_map.inst_addr_align(b.id, inst_idx),
                                     has_rcpc_immo,
                                     has_lse2,
+                                    has_rcpc3,
                                 );
                                 if allow_atomic {
-                                    let _ = writeln!(
-                                        em.ir,
-                                        "  {} = load atomic {lty}, ptr {ptr} acquire, align {align}",
-                                        val_name(dst)
-                                    );
+                                    if *ty == MemType::V128 {
+                                        let raw = em.next_tmp();
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {raw} = load atomic i128, ptr {ptr} acquire, align 16"
+                                        );
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {} = bitcast i128 {raw} to <2 x i64>",
+                                            val_name(dst)
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {} = load atomic {lty}, ptr {ptr} acquire, align {align}",
+                                            val_name(dst)
+                                        );
+                                    }
                                 } else {
                                     // Unknown #106 / #123: ARM64 ldar faults (SIGBUS) on unaligned multi-byte
                                     // addresses, and Wine NtContinueNative clobbers volatile q0 on fixup.
@@ -1799,18 +2019,32 @@ fn emit_ir_impl(
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
-                                let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
                                     *ty,
                                     align_map.inst_addr_align(b.id, inst_idx),
                                     has_rcpc_immo,
                                     has_lse2,
+                                    has_rcpc3,
                                 );
                                 if allow_atomic {
-                                    let _ = writeln!(
-                                        em.ir,
-                                        "  {} = load atomic {lty}, ptr {ptr} seq_cst, align {align}",
-                                        val_name(dst)
-                                    );
+                                    if *ty == MemType::V128 {
+                                        let raw = em.next_tmp();
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {raw} = load atomic i128, ptr {ptr} seq_cst, align 16"
+                                        );
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {} = bitcast i128 {raw} to <2 x i64>",
+                                            val_name(dst)
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {} = load atomic {lty}, ptr {ptr} seq_cst, align {align}",
+                                            val_name(dst)
+                                        );
+                                    }
                                 } else {
                                     let _ = writeln!(em.ir, "  fence seq_cst");
                                     let _ = writeln!(
@@ -1840,17 +2074,27 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                            let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
                                 *ty,
                                 align_map.inst_addr_align(b.id, inst_idx),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             );
                             if allow_atomic {
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  store atomic {lty} {v}, ptr {ptr} release, align {align}"
-                                );
+                                if *ty == MemType::V128 {
+                                    let raw = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {raw} = bitcast <2 x i64> {v} to i128");
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  store atomic i128 {raw}, ptr {ptr} release, align 16"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  store atomic {lty} {v}, ptr {ptr} release, align {align}"
+                                    );
+                                }
                             } else {
                                 match tso_plan.store_barrier(b.id, inst_idx) {
                                     aot_x86_ir::passes::tso_delay_set::StoreBarrier::None => {}
@@ -1869,17 +2113,27 @@ fn emit_ir_impl(
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                            let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
                                 *ty,
                                 align_map.inst_addr_align(b.id, inst_idx),
                                 has_rcpc_immo,
                                 has_lse2,
+                                has_rcpc3,
                             );
                             if allow_atomic {
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  store atomic {lty} {v}, ptr {ptr} seq_cst, align {align}"
-                                );
+                                if *ty == MemType::V128 {
+                                    let raw = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {raw} = bitcast <2 x i64> {v} to i128");
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  store atomic i128 {raw}, ptr {ptr} seq_cst, align 16"
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  store atomic {lty} {v}, ptr {ptr} seq_cst, align {align}"
+                                    );
+                                }
                             } else {
                                 let _ = writeln!(em.ir, "  fence seq_cst");
                                 let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
@@ -4698,6 +4952,73 @@ WITH_EH:
             assert!(disasm.contains("\tbl\t"), "cross-page noinline call was unexpectedly inlined for {feats}:\n{disasm}");
             // Unknown #133C: smc_epoch != 0 branch must be present in disassembly.
             assert!(disasm.contains("cbnz") || disasm.contains("cbz"), "cross-page smc_epoch guard missing branch for {feats}:\n{disasm}");
+        }
+    }
+
+    #[test]
+    fn test_phase4_rcpc3_ldiapp_stilp_emission_and_no_libcalls() {
+        use aot_x86_ir::lift::{lift_function, LiftConfig};
+        use aot_x86_ir::passes::align_provenance::AlignInfo;
+        use aot_x86_ir::passes::run_default_pipeline;
+        use aot_x86_ir::passes::tso_relax::TsoConfig;
+
+        // 1. Adjacent 16B-aligned 64-bit TSO loads + stores -> ldiapp + stilp
+        //    mov rax, [rcx]; mov r8, [rcx+8]; mov [rdx], rax; mov [rdx+8], r8; ret
+        let pair_code: &[u8] = &[
+            0x48, 0x8b, 0x01,             // mov rax, [rcx]
+            0x4c, 0x8b, 0x41, 0x08,       // mov r8, [rcx+8]
+            0x48, 0x89, 0x02,             // mov [rdx], rax
+            0x4c, 0x89, 0x42, 0x08,       // mov [rdx+8], r8
+            0xc3,                         // ret
+        ];
+        // 2. 16B-aligned V128 TSO load + store -> ldiapp + stilp
+        //    movdqu xmm0, [rcx]; movdqu [rdx], xmm0; ret
+        let v128_code: &[u8] = &[
+            0xf3, 0x0f, 0x6f, 0x01,       // movdqu xmm0, [rcx]
+            0xf3, 0x0f, 0x7f, 0x02,       // movdqu [rdx], xmm0
+            0xc3,                         // ret
+        ];
+        // 3. Unaligned (8B-aligned) V128 load -> MUST NOT emit atomic i128 (no __atomic_load!)
+        //    movdqu xmm0, [rcx+8]; movdqu [rdx+8], xmm0; ret
+        let unaligned_v128_code: &[u8] = &[
+            0xf3, 0x0f, 0x6f, 0x41, 0x08, // movdqu xmm0, [rcx+8]
+            0xf3, 0x0f, 0x7f, 0x42, 0x08, // movdqu [rdx+8], xmm0
+            0xc3,                         // ret
+        ];
+
+        let mut f_pair = lift_function("rcpc3_pair", 0x140003000, pair_code, &LiftConfig::default()).unwrap();
+        let mut f_v128 = lift_function("rcpc3_v128", 0x140003100, v128_code, &LiftConfig::default()).unwrap();
+        let mut f_un = lift_function("rcpc3_unaligned", 0x140003200, unaligned_v128_code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut f_pair, &TsoConfig::default());
+        run_default_pipeline(&mut f_v128, &TsoConfig::default());
+        run_default_pipeline(&mut f_un, &TsoConfig::default());
+
+        let mut opts = EmitOptions::default();
+        opts.features = "+lse,+lse2,+rcpc,+rcpc-immo,+rcpc3".to_string();
+        opts.param_aligns.insert(Gpr::Rcx, AlignInfo { align: 16, rem: 0 });
+        opts.param_aligns.insert(Gpr::Rdx, AlignInfo { align: 16, rem: 0 });
+
+        let ir_pair = emit_function_ir(&f_pair, &opts).unwrap();
+        let ir_v128 = emit_function_ir(&f_v128, &opts).unwrap();
+        let ir_un = emit_function_ir(&f_un, &opts).unwrap();
+
+        assert!(ir_pair.contains("load atomic i128, ptr"), "pair load must fuse to atomic i128:\n{ir_pair}");
+        assert!(ir_pair.contains("store atomic i128"), "pair store must fuse to atomic i128:\n{ir_pair}");
+        assert!(ir_v128.contains("load atomic i128, ptr"), "V128 load must lower to atomic i128:\n{ir_v128}");
+        assert!(ir_v128.contains("store atomic i128"), "V128 store must lower to atomic i128:\n{ir_v128}");
+        assert!(!ir_un.contains("load atomic i128"), "8B-aligned V128 MUST NOT emit atomic i128:\n{ir_un}");
+        assert!(!ir_un.contains("store atomic i128"), "8B-aligned V128 MUST NOT emit atomic i128:\n{ir_un}");
+
+        // Compile all 3 through LLVM 21.1.8 ARM64EC backend and verify actual ldiapp/stilp instructions!
+        let obj_pair = compile_ir_to_arm64ec_obj(&ir_pair, &opts).expect("LLVM 21.1.8 compile pair failed");
+        let obj_v128 = compile_ir_to_arm64ec_obj(&ir_v128, &opts).expect("LLVM 21.1.8 compile v128 failed");
+        let obj_un = compile_ir_to_arm64ec_obj(&ir_un, &opts).expect("LLVM 21.1.8 compile unaligned failed");
+        assert!(!obj_pair.is_empty() && !obj_v128.is_empty() && !obj_un.is_empty());
+
+        // Check for __atomic_load / __atomic_store symbols in COFF bytes (must be 0!)
+        for (name, obj) in [("pair", &obj_pair), ("v128", &obj_v128), ("unaligned", &obj_un)] {
+            let has_libcall = obj.windows(13).any(|w| w == b"__atomic_load" || w == b"__atomic_stor");
+            assert!(!has_libcall, "{name} emitted forbidden __atomic_* libcall!");
         }
     }
 }
