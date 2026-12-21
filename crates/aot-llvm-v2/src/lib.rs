@@ -11,10 +11,15 @@
 //!   `!invariant.load !{}` on `ImmutableRdata`) vs `load atomic ... acquire` /
 //!   `store atomic ... release` / `seq_cst`.
 
+pub mod dual_st;
 mod fast_abi;
 mod flags;
 mod state_sync;
 mod string_helpers;
+
+pub use dual_st::{
+    C86_TSO_MT_FLAG, DualStCandidate, score_function_for_dual_st, select_dual_st_rvas,
+};
 
 pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
@@ -135,6 +140,12 @@ pub struct EmitOptions {
     pub param_aligns: BTreeMap<Gpr, aot_x86_ir::passes::align_provenance::AlignInfo>,
     /// Unknown #139: Known 16-byte-aligned Win64 allocator IAT/thunk VAs.
     pub allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet,
+    /// Phase 5 / Tier 7: Emit a guarded single-threaded (`_st`) variant.
+    /// Forces state-clobbering callees through `@__c86_ext_call` and emits a post-call
+    /// `TSO_MT_FLAG` (bit 32 of `smc_epoch`) bailout via `@__c86_deopt_exit(next_rip)`
+    /// so in-flight `_st` frames immediately resume in strict mode after `CreateThread`
+    /// or `NtMapViewOfSection`.
+    pub single_thread_guarded: bool,
 }
 
 impl Default for EmitOptions {
@@ -150,6 +161,7 @@ impl Default for EmitOptions {
             allow_cross_page_v2_inlining: false,
             param_aligns: BTreeMap::new(),
             allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
+            single_thread_guarded: false,
         }
     }
 }
@@ -609,7 +621,10 @@ pub fn emit_guest_context_function_ir_with_callees(
     omit_header: bool,
     v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
 ) -> Result<(String, BTreeSet<String>, bool), EmitError> {
-    if let Some(self_sig) = v2_fast_callees.get(&func.entry_rip) {
+    // Phase 5 (Tier 7): `_st` dual-versioned bodies (`single_thread_guarded == true`)
+    // always emit directly as `GuestContext` (`#..._st`) and never redefine the `_tso`
+    // function's `V2FastInner` (`#..._v2`) symbol.
+    if let Some(self_sig) = (!opts.single_thread_guarded).then(|| v2_fast_callees.get(&func.entry_rip)).flatten() {
         let (inner_ir, intrinsics, needs_deopt) =
             emit_ir_impl(func, opts, EmitMode::V2FastInner { sig: self_sig }, v2_fast_callees)?;
         let mut full = String::with_capacity(inner_ir.len() + 1024);
@@ -1016,9 +1031,15 @@ fn emit_ir_impl(
             match &inst.op {
                 X86Op::CallExternal { .. } => {
                     rip_rel_count += 1;
+                    if opts.single_thread_guarded {
+                        uses_smc_guard = true;
+                    }
                 }
                 X86Op::CallDirect { target_va, .. } => {
-                    if let Some(callee) = v2_fast_callees.get(target_va) {
+                    let fast_callee = v2_fast_callees
+                        .get(target_va)
+                        .filter(|c| !opts.single_thread_guarded || !c.clobbers_state);
+                    if let Some(callee) = fast_callee {
                         let cross_page = !fast_abi::is_same_guest_page_span(
                             caller_page_span,
                             callee.guest_page_span(),
@@ -1029,6 +1050,9 @@ fn emit_ir_impl(
                         }
                     } else {
                         rip_rel_count += 2;
+                        if opts.single_thread_guarded {
+                            uses_smc_guard = true;
+                        }
                     }
                 }
                 X86Op::Load { addr, .. }
@@ -1158,17 +1182,20 @@ fn emit_ir_impl(
                     } else {
                         0
                     };
+                    let fast_callee_opt = if let X86Op::CallDirect { target_va, .. } = &i.op {
+                        v2_fast_callees
+                            .get(target_va)
+                            .filter(|c| !opts.single_thread_guarded || !c.clobbers_state)
+                    } else {
+                        None
+                    };
                     let smc_split = if eh_split == 0 && has_state_ptr && !opts.allow_cross_page_v2_inlining {
-                        if let X86Op::CallDirect { target_va, .. } = &i.op {
-                            if let Some(callee) = v2_fast_callees.get(target_va) {
-                                if !fast_abi::is_same_guest_page_span(
-                                    caller_page_span,
-                                    callee.guest_page_span(),
-                                ) {
-                                    1
-                                } else {
-                                    0
-                                }
+                        if let Some(callee) = fast_callee_opt {
+                            if !fast_abi::is_same_guest_page_span(
+                                caller_page_span,
+                                callee.guest_page_span(),
+                            ) {
+                                1
                             } else {
                                 0
                             }
@@ -1178,7 +1205,16 @@ fn emit_ir_impl(
                     } else {
                         0
                     };
-                    base + eh_split + smc_split
+                    let st_split = if opts.single_thread_guarded && has_state_ptr {
+                        match &i.op {
+                            X86Op::CallExternal { .. } => 1,
+                            X86Op::CallDirect { .. } if fast_callee_opt.is_none() => 1,
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    base + eh_split + smc_split + st_split
                 })
                 .sum();
             let lbl = if n_splits == 0 {
@@ -3525,7 +3561,7 @@ fn emit_ir_impl(
                     let rsp_pre = pre_gprs[&Gpr::Rsp];
                     let rsp_call = em.next_tmp();
                     let _ = writeln!(em.ir, "  {rsp_call} = sub i64 {}, 8", val_name(rsp_pre));
-                    if let Some(callee) = v2_fast_callees.get(target_va) {
+                    if let Some(callee) = v2_fast_callees.get(target_va).filter(|c| !opts.single_thread_guarded || !c.clobbers_state) {
                         if opts.external_v2_fast_abi && callee.is_cross_shard_eligible() {
                             em.needed_intrinsics.insert(callee.declare_fast_ir());
                         }
@@ -3581,7 +3617,13 @@ fn emit_ir_impl(
                             let smc_ok = em.next_tmp();
                             let _ = writeln!(em.ir, "  {smc_p} = inttoptr i64 %smc_ptr_i to ptr");
                             let _ = writeln!(em.ir, "  {smc_val} = load atomic i64, ptr {smc_p} monotonic, align 8");
-                            let _ = writeln!(em.ir, "  {smc_ok} = icmp eq i64 {smc_val}, 0");
+                            if opts.single_thread_guarded {
+                                let _ = writeln!(em.ir, "  {smc_ok} = icmp eq i64 {smc_val}, 0");
+                            } else {
+                                let smc_low = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {smc_low} = trunc i64 {smc_val} to i32");
+                                let _ = writeln!(em.ir, "  {smc_ok} = icmp eq i32 {smc_low}, 0");
+                            }
                             let _ = writeln!(em.ir, "  br i1 {smc_ok}, label %{fast_lbl}, label %{slow_lbl}");
 
                             let res_fast = em.next_tmp();
@@ -3859,6 +3901,34 @@ fn emit_ir_impl(
                         } else {
                             let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
                         }
+                        if opts.single_thread_guarded {
+                            local_split_idx += 1;
+                            let st_cont = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                            let st_tag = format!("{}_{local_split_idx}", b.id.0);
+                            let st_chk = format!("st_mt_chk_{st_tag}");
+                            let st_bail = format!("st_mt_bail_{st_tag}");
+                            let _ = writeln!(em.ir, "  br i1 %smc_has, label %{st_chk}, label %{st_cont}");
+                            let _ = writeln!(em.ir, "{st_chk}:");
+                            let st_p = em.next_tmp();
+                            let st_ep = em.next_tmp();
+                            let st_mt = em.next_tmp();
+                            let st_ok = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {st_p} = inttoptr i64 %smc_ptr_i to ptr");
+                            let _ = writeln!(em.ir, "  {st_ep} = load atomic i64, ptr {st_p} monotonic, align 8");
+                            let _ = writeln!(em.ir, "  {st_mt} = and i64 {st_ep}, {C86_TSO_MT_FLAG}");
+                            let _ = writeln!(em.ir, "  {st_ok} = icmp eq i64 {st_mt}, 0");
+                            let _ = writeln!(em.ir, "  br i1 {st_ok}, label %{st_cont}, label %{st_bail}");
+                            let _ = writeln!(em.ir, "{st_cont}:");
+                            let mut cb = String::new();
+                            let _ = writeln!(cb, "{st_bail}:");
+                            // All live guest GPRs/XMMs were flushed to %state before @__c86_ext_call
+                            // and updated by the callee on return, so writing next_rip and returning
+                            // cleanly transfers control back to strict TSO mode without --v2-deopt.
+                            let _ = writeln!(cb, "  %st_prip_{st_tag} = getelementptr inbounds i64, ptr %state, i64 20");
+                            let _ = writeln!(cb, "  store i64 {ra_v}, ptr %st_prip_{st_tag}, align 8");
+                            let _ = writeln!(cb, "  ret void");
+                            cold_deopt_blocks.push(cb);
+                        }
                         let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
                         em.call_sources.insert(tok, CallResultSource::FromState);
                     } else {
@@ -3942,6 +4012,31 @@ fn emit_ir_impl(
                         } else {
                             let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt_ext}, ptr %state)");
                         }
+                    if opts.single_thread_guarded {
+                        local_split_idx += 1;
+                        let st_cont = format!("{}_s_{local_split_idx}", bb_name(b.id));
+                        let st_tag = format!("{}_{local_split_idx}", b.id.0);
+                        let st_chk = format!("st_mt_chk_{st_tag}");
+                        let st_bail = format!("st_mt_bail_{st_tag}");
+                        let _ = writeln!(em.ir, "  br i1 %smc_has, label %{st_chk}, label %{st_cont}");
+                        let _ = writeln!(em.ir, "{st_chk}:");
+                        let st_p = em.next_tmp();
+                        let st_ep = em.next_tmp();
+                        let st_mt = em.next_tmp();
+                        let st_ok = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {st_p} = inttoptr i64 %smc_ptr_i to ptr");
+                        let _ = writeln!(em.ir, "  {st_ep} = load atomic i64, ptr {st_p} monotonic, align 8");
+                        let _ = writeln!(em.ir, "  {st_mt} = and i64 {st_ep}, {C86_TSO_MT_FLAG}");
+                        let _ = writeln!(em.ir, "  {st_ok} = icmp eq i64 {st_mt}, 0");
+                        let _ = writeln!(em.ir, "  br i1 {st_ok}, label %{st_cont}, label %{st_bail}");
+                        let _ = writeln!(em.ir, "{st_cont}:");
+                        let mut cb = String::new();
+                        let _ = writeln!(cb, "{st_bail}:");
+                        let _ = writeln!(cb, "  %st_prip_{st_tag} = getelementptr inbounds i64, ptr %state, i64 20");
+                        let _ = writeln!(cb, "  store i64 {ra_v}, ptr %st_prip_{st_tag}, align 8");
+                        let _ = writeln!(cb, "  ret void");
+                        cold_deopt_blocks.push(cb);
+                    }
                     let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
                     em.call_sources.insert(tok, CallResultSource::FromState);
                 }
@@ -5020,5 +5115,53 @@ WITH_EH:
             let has_libcall = obj.windows(13).any(|w| w == b"__atomic_load" || w == b"__atomic_stor");
             assert!(!has_libcall, "{name} emitted forbidden __atomic_* libcall!");
         }
+    }
+
+    #[test]
+    fn test_phase5_single_thread_guarded_emits_post_ext_call_mt_bailout_and_tso_ignores_mt_bit() {
+        // Function calling an external address (e.g. CreateThread) then storing to [rcx].
+        // 48 83 ec 28          sub rsp, 0x28
+        // ff d2                call rdx
+        // 48 c7 01 2a 00 00 00 mov qword ptr [rcx], 42
+        // 48 83 c4 28          add rsp, 0x28
+        // c3                   ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xff, 0xd2,
+            0x48, 0xc7, 0x01, 0x2a, 0x00, 0x00, 0x00,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let mut func = lift_function("st_guard_test", 0x140004000, code, &LiftConfig::default()).unwrap();
+        let mut tcfg = TsoConfig::default();
+        tcfg.relaxed_tso = true; // relaxed ST
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &tcfg);
+
+        let mut opts = EmitOptions::default();
+        opts.single_thread_guarded = true;
+        let (ir, intrs, needs_deopt) = emit_guest_context_function_ir_with_callees(
+            &func,
+            "st_guard_test_st",
+            &opts,
+            true,
+            &BTreeMap::new(),
+        ).unwrap();
+
+        assert!(!needs_deopt, "_st bailout uses direct state.rip store + ret void without --v2-deopt");
+        assert!(ir.contains("st_mt_chk_"), "missing post-ext-call MT check:\n{ir}");
+        assert!(ir.contains("4294967296"), "missing TSO_MT_FLAG (1<<32) mask:\n{ir}");
+        assert!(ir.contains("%st_prip_") && ir.contains("ret void"), "missing direct state.rip bailout:\n{ir}");
+
+        // Verify LLVM 21.1.8 ARM64EC compilation succeeds cleanly.
+        let mut full_ir = String::from(
+            "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32\"\n             target triple = \"arm64ec-pc-windows-msvc\"\n             declare void @__c86_deopt_exit(i64)\n"
+        );
+        for d in intrs {
+            full_ir.push_str(&d);
+            full_ir.push('\n');
+        }
+        full_ir.push_str(&ir);
+        let obj = compile_ir_to_arm64ec_obj(&full_ir, &opts).expect("LLVM 21.1.8 compile _st failed");
+        assert!(!obj.is_empty());
     }
 }

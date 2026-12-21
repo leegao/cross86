@@ -34,6 +34,10 @@ pub const C86_GLOBAL_FLAG_REQUIRES_RCPC: u32 = 1 << 5;
 /// Does NOT require any host ISA extension.
 pub const C86_GLOBAL_FLAG_TSO_RELAXED: u32 = 1 << 6;
 
+/// Informational bit: `.aot.dll` carries a `.c86st` single-threaded dual-version table
+/// (Phase 5 / Tier 7). Older loaders ignore `.c86st` and safely execute `_tso` entries.
+pub const C86_GLOBAL_FLAG_TSO_DUAL_ST: u32 = 1 << 7;
+
 /// Mask of all `.c86meta` header flag bits that represent mandatory host ARM64 ISA extensions.
 /// The runtime loader MUST verify `(header.flags & MASK) & !host_isa == 0` before running AOT code.
 pub const C86_GLOBAL_ISA_REQUIRED_MASK: u32 = C86_GLOBAL_FLAG_REQUIRES_RCPC
@@ -215,5 +219,6 @@ mod tests {
     fn informational_flags_are_excluded_from_required_isa_mask() {
         assert_eq!(C86_GLOBAL_FLAG_VOLATILE_META & C86_GLOBAL_ISA_REQUIRED_MASK, 0);
         assert_eq!(C86_GLOBAL_FLAG_TSO_RELAXED & C86_GLOBAL_ISA_REQUIRED_MASK, 0);
+        assert_eq!(C86_GLOBAL_FLAG_TSO_DUAL_ST & C86_GLOBAL_ISA_REQUIRED_MASK, 0);
     }
 }

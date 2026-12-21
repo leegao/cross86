@@ -33,6 +33,12 @@ const C86_GLOBAL_FLAG_REQUIRES_LSE: u32 = 1 << 2;
 const C86_GLOBAL_FLAG_REQUIRES_LSE2: u32 = 1 << 3;
 const C86_GLOBAL_FLAG_REQUIRES_RCPC3: u32 = 1 << 4;
 const C86_GLOBAL_FLAG_REQUIRES_RCPC: u32 = 1 << 5;
+const C86_GLOBAL_FLAG_TSO_DUAL_ST: u32 = 1 << 7;
+const C86_ST_MAGIC: u32 = 0x5336_3843; // "C86S"
+const C86_ST_VERSION_V1: u32 = 1;
+/// Bit 32 of `AotModuleState::smc_epoch` (`AtomicU64`): set on ST -> MT transition.
+/// Lower 32 bits remain the SMC invalidation counter so `_tso` guards ignore bit 32.
+const TSO_MT_FLAG: u64 = 1u64 << 32;
 const C86_GLOBAL_ISA_REQUIRED_MASK: u32 = C86_GLOBAL_FLAG_REQUIRES_RCPC
     | C86_GLOBAL_FLAG_REQUIRES_RCPC2
     | C86_GLOBAL_FLAG_REQUIRES_RCPC3
@@ -406,6 +412,166 @@ unsafe fn patch_aot_entry_ret(fn_ptr: u64) -> bool {
     patched
 }
 
+/// Phase 5 / Tier 7: Process-global multi-threaded / shared-memory state.
+/// Starts `false` (`SINGLE_THREADED`). Atomically flips to `true` (`MULTI_THREADED`)
+/// before any second thread or writable shared section becomes observable.
+static PROCESS_MULTI_THREADED: AtomicBool = AtomicBool::new(false);
+static AOT_ST_PATCHED_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static AOT_ST_DISPATCH_HITS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn is_multi_threaded() -> bool {
+    PROCESS_MULTI_THREADED.load(Ordering::Acquire)
+}
+
+/// Parse optional `.c86st` v1 section into an O(1) `entry_count`-sized RVA table
+/// (`0` = no `_st` variant; non-zero = RVA of `#{sym}_st`).
+unsafe fn parse_c86st_v1(base: *const u8, size: usize, entry_count: usize) -> Option<Box<[u32]>> {
+    if base.is_null() || size < 16 || entry_count == 0 {
+        return None;
+    }
+    unsafe {
+        let magic = base.cast::<u32>().read_unaligned();
+        let version = base.add(4).cast::<u32>().read_unaligned();
+        let count = base.add(8).cast::<u32>().read_unaligned() as usize;
+        if magic != C86_ST_MAGIC || version != C86_ST_VERSION_V1 || count == 0 {
+            return None;
+        }
+        let needed = 16usize.checked_add(count.checked_mul(8)?)?;
+        if needed > size {
+            return None;
+        }
+        let mut rvas = alloc::vec![0u32; entry_count];
+        let mut loaded = 0usize;
+        for i in 0..count {
+            let off = 16 + i * 8;
+            let meta_idx = base.add(off).cast::<u32>().read_unaligned() as usize;
+            let st_rva = base.add(off + 4).cast::<u32>().read_unaligned();
+            if meta_idx < entry_count && st_rva != 0 {
+                rvas[meta_idx] = st_rva;
+                loaded += 1;
+            }
+        }
+        if loaded == 0 {
+            None
+        } else {
+            Some(rvas.into_boxed_slice())
+        }
+    }
+}
+
+/// Phase 5 / Tier 7: Atomically patch the first instruction of an `_st` AOT entry
+/// to an AArch64 unconditional branch `B <tso_fn_ptr>` (or `RET` if out of ±128 MiB range),
+/// serialized by `AOT_SMC_PATCH_LOCK` for W^X safety.
+unsafe fn patch_aot_entry_branch(st_fn_ptr: u64, tso_fn_ptr: u64) -> bool {
+    if st_fn_ptr == 0 || (st_fn_ptr & 3) != 0 || tso_fn_ptr == 0 || (tso_fn_ptr & 3) != 0 {
+        return false;
+    }
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const INSN_RET: u32 = 0xD65F_03C0;
+    let delta_bytes = (tso_fn_ptr as i64).wrapping_sub(st_fn_ptr as i64);
+    let delta_insns = delta_bytes >> 2;
+    let patch_insn: u32 = if (-(1i64 << 25)..(1i64 << 25)).contains(&delta_insns) {
+        0x1400_0000u32 | ((delta_insns as u32) & 0x03FF_FFFF)
+    } else {
+        INSN_RET
+    };
+    while AOT_SMC_PATCH_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    let page = (st_fn_ptr & !0xFFF) as *mut core::ffi::c_void;
+    let patched = if let Ok(old_prot) = ntdll::protect(page, 4096, PAGE_EXECUTE_READWRITE) {
+        let insn_ptr = st_fn_ptr as *const core::sync::atomic::AtomicU32;
+        unsafe {
+            (*insn_ptr).store(patch_insn, Ordering::Release);
+            core::arch::asm!(
+                "dc cvau, {p}",
+                "dsb ish",
+                "ic ivau, {p}",
+                "dsb ish",
+                "isb",
+                p = in(reg) st_fn_ptr,
+                options(nostack, preserves_flags)
+            );
+        }
+        let restore_prot = if old_prot == PAGE_EXECUTE_READWRITE {
+            PAGE_EXECUTE_READ
+        } else {
+            old_prot
+        };
+        let _ = ntdll::protect(page, 4096, restore_prot);
+        AOT_ST_PATCHED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    };
+    AOT_SMC_PATCH_LOCK.store(false, Ordering::Release);
+    patched
+}
+
+/// Phase 5 / Tier 7: Atomically transition the process from `SINGLE_THREADED` to `MULTI_THREADED`.
+/// Idempotent (runs once per process). Sets `TSO_MT_FLAG` (bit 32 of `smc_epoch`) on every loaded
+/// AOT module, clears dispatch caches, and W^X-patches every `_st` entry to `B #fn_tso`.
+pub fn transition_to_multi_threaded(reason: &str) {
+    if PROCESS_MULTI_THREADED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    clear_direct_ec_cache();
+    let count = AOT_MODULE_COUNT.load(Ordering::Acquire);
+    let mut modules_touched: usize = 0;
+    let mut patched_now: usize = 0;
+    for i in 0..count {
+        let ptr = AOT_MODULES[i].load(Ordering::Acquire);
+        if ptr.is_null() {
+            continue;
+        }
+        let slot = unsafe { &*ptr };
+        let Some(ref m) = slot.aot else {
+            continue;
+        };
+        modules_touched += 1;
+        m.smc_epoch.fetch_or(TSO_MT_FLAG, Ordering::AcqRel);
+        for cslot in m.fast_cache.iter() {
+            cslot.store(0, Ordering::Release);
+        }
+        if let Some(ref st_rvas) = m.st_rvas {
+            for (idx, &st_rva) in st_rvas.iter().enumerate() {
+                if st_rva == 0 {
+                    continue;
+                }
+                let st_va = m.dll_base.wrapping_add(st_rva as u64);
+                let tso_va = match m.table {
+                    C86MetaTable::V1 { entries_ptr } => {
+                        let e = unsafe { entries_ptr.add(idx).read() };
+                        if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 { e.aot_fn } else { 0 }
+                    }
+                    C86MetaTable::V2 { dll_base, entries_ptr, .. } => {
+                        let e = unsafe { entries_ptr.add(idx).read() };
+                        if e.aot_body_rva != 0 { dll_base.wrapping_add(e.aot_body_rva as u64) } else { 0 }
+                    }
+                };
+                if tso_va != 0 && unsafe { patch_aot_entry_branch(st_va, tso_va) } {
+                    patched_now += 1;
+                }
+            }
+        }
+    }
+    let mut msg = String::new();
+    let _ = write!(
+        &mut msg,
+        "AOT TSO ST->MT transition: reason={} modules={} patched_st_entries={} st_hits_before={}",
+        reason,
+        modules_touched,
+        patched_now,
+        AOT_ST_DISPATCH_HITS.load(Ordering::Relaxed)
+    );
+    ntdll::debug_print(&msg);
+}
+
 struct AotModuleState {
     guest_base: u64,
     guest_size: u64,
@@ -422,6 +588,8 @@ struct AotModuleState {
     smc_epoch: AtomicU64,
     /// Phase 5.4: Optional `.c86deps` v2 binary per-4KB-page dependency index.
     deps: Option<C86DepsV2>,
+    /// Phase 5 / Tier 7: Optional O(1) `.c86st` table mapping `meta_idx -> st_body_rva`.
+    st_rvas: Option<Box<[u32]>>,
     /// Atomic per-entry SMC invalidation bitset (1 bit per `.c86meta` entry; 1 = invalidated).
     invalid_bits: Box<[AtomicU64]>,
     /// Lock-free 256-entry direct-mapped cache: `(rva as u64) | (((idx + 1) as u64) << 32)`.
@@ -822,7 +990,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
 
     let dll_base = hmod as u64;
     let base_ptr = dll_base as *const u8;
-    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2) = unsafe {
+    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2, st_raw) = unsafe {
         let mz = base_ptr.cast::<u16>().read();
         if mz != 0x5a4d {
             if is_aot_strict() {
@@ -858,6 +1026,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         let mut text: u64 = 0;
         let mut llvm_st: Option<&[u8]> = None;
         let mut deps_v2: Option<C86DepsV2> = None;
+        let mut st_raw: Option<(*const u8, usize)> = None;
         let mut pdata_rva: u32 = 0;
         let mut pdata_size: u32 = 0;
         for i in 0..num_sec {
@@ -873,6 +1042,8 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 llvm_st = Some(core::slice::from_raw_parts(base_ptr.add(vaddr as usize), vsize));
             } else if name == b".c86deps" && vsize >= 16 {
                 deps_v2 = C86DepsV2::parse(base_ptr.add(vaddr as usize), vsize);
+            } else if name == b".c86st\0\0" && vsize >= 16 {
+                st_raw = Some((base_ptr.add(vaddr as usize), vsize));
             } else if &name[..6] == b".pdata" && vsize > 0 {
                 pdata_rva = vaddr as u32;
                 pdata_size = vsize as u32;
@@ -898,7 +1069,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 b"c86_ext_call_handler_ptr",
                 cross86_aot_to_jit_bridge as *const () as u64,
             );
-        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2)
+        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2, st_raw)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
         crate::deopt_unwinder::parse_concatenated_llvm_stackmaps_to_c86deopt(raw, dll_base)
@@ -1098,8 +1269,9 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         table,
         entry_count,
         native_count: native_cnt,
-        smc_epoch: AtomicU64::new(0),
+        smc_epoch: AtomicU64::new(if is_multi_threaded() { TSO_MT_FLAG } else { 0 }),
         deps: deps_v2,
+        st_rvas: st_raw.and_then(|(p, sz)| unsafe { parse_c86st_v1(p, sz, entry_count) }),
         invalid_bits: inv_vec.into_boxed_slice(),
         fast_cache,
     })
@@ -1218,6 +1390,13 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
                         if aot_fn_addr != 0 {
                             unsafe { let _ = patch_aot_entry_ret(aot_fn_addr); }
                         }
+                        if let Some(ref st_rvas) = m.st_rvas {
+                            if let Some(&st_rva) = st_rvas.get(idx) {
+                                if st_rva != 0 {
+                                    unsafe { let _ = patch_aot_entry_ret(m.dll_base.wrapping_add(st_rva as u64)); }
+                                }
+                            }
+                        }
                     }
                     let cslot_idx = ((e_start >> 2) as usize) & (FAST_CACHE_SIZE - 1);
                     m.fast_cache[cslot_idx].store(0, Ordering::Release);
@@ -1301,11 +1480,24 @@ enum LookupResult {
 
 #[inline]
 fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<DispatchTarget> {
+    let use_st_rva = if !is_multi_threaded() {
+        m.st_rvas
+            .as_ref()
+            .and_then(|rvas| rvas.get(idx).copied())
+            .filter(|&r| r != 0)
+    } else {
+        None
+    };
     match m.table {
         C86MetaTable::V1 { entries_ptr } => {
             let e = unsafe { entries_ptr.add(idx).read() };
             if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
-                Some(DispatchTarget::V1Direct(e.aot_fn))
+                if let Some(st_rva) = use_st_rva {
+                    AOT_ST_DISPATCH_HITS.fetch_add(1, Ordering::Relaxed);
+                    Some(DispatchTarget::V1Direct(m.dll_base.wrapping_add(st_rva as u64)))
+                } else {
+                    Some(DispatchTarget::V1Direct(e.aot_fn))
+                }
             } else {
                 None
             }
@@ -1323,9 +1515,15 @@ fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<DispatchTarget> {
             if tramp == 0 {
                 return None;
             }
+            let body_rva = if let Some(st_rva) = use_st_rva {
+                AOT_ST_DISPATCH_HITS.fetch_add(1, Ordering::Relaxed);
+                st_rva
+            } else {
+                e.aot_body_rva
+            };
             Some(DispatchTarget::V2Shape {
                 trampoline: tramp,
-                body_fn: dll_base.wrapping_add(e.aot_body_rva as u64),
+                body_fn: dll_base.wrapping_add(body_rva as u64),
             })
         }
     }
@@ -1589,8 +1787,11 @@ pub fn log_termination_stats() {
     let mut msg = String::new();
     let _ = write!(
         &mut msg,
-        "AOT stats loaded_modules={} neg_cached={} native_funcs={} aot_exec_hits={} fast_cache_hits={} smc_invalidations={} aot_deopt_hits={} aot_ext_calls={}",
-        loaded, neg, native, hits, fhits, smc, deopts, ext_calls
+        "AOT stats loaded_modules={} neg_cached={} native_funcs={} aot_exec_hits={} fast_cache_hits={} smc_invalidations={} aot_deopt_hits={} aot_ext_calls={} st_hits={} st_patched={} mt={}",
+        loaded, neg, native, hits, fhits, smc, deopts, ext_calls,
+        AOT_ST_DISPATCH_HITS.load(Ordering::Relaxed),
+        AOT_ST_PATCHED_ENTRIES.load(Ordering::Relaxed),
+        is_multi_threaded() as u8
     );
     ntdll::debug_print(&msg);
     if is_aot_profile() { dump_aot_profile("exit"); }
@@ -2153,6 +2354,71 @@ fn is_nonlocal_or_context_ec_target(ec_addr: u64) -> bool {
     is_nonlocal
 }
 
+/// Phase 5 / Tier 7: Checks if an ARM64EC Win32/NT target is a thread-creation or
+/// shared-section-mapping API (`CreateThread`, `NtCreateThreadEx`, `MapViewOfFile`,
+/// `NtMapViewOfSection`, etc.) so `transition_to_multi_threaded` fires synchronously
+/// BEFORE the syscall creates a second thread or shared mapping.
+/// Only invoked while `!is_multi_threaded()`; zero overhead once multi-threaded.
+fn is_mt_trigger_ec_target(ec_addr: u64) -> Option<&'static str> {
+    const MT_EXPORTS: &[(&[u8], &str)] = &[
+        (b"CreateThread", "CreateThread"),
+        (b"CreateRemoteThread", "CreateRemoteThread"),
+        (b"CreateRemoteThreadEx", "CreateRemoteThreadEx"),
+        (b"NtCreateThread", "NtCreateThread"),
+        (b"NtCreateThreadEx", "NtCreateThreadEx"),
+        (b"RtlCreateUserThread", "RtlCreateUserThread"),
+        (b"MapViewOfFile", "MapViewOfFile"),
+        (b"MapViewOfFileEx", "MapViewOfFileEx"),
+        (b"NtMapViewOfSection", "NtMapViewOfSection"),
+        (b"NtMapViewOfSectionEx", "NtMapViewOfSectionEx"),
+    ];
+    let (dll_base, _, _) = ntdll::module_info_for_address(ec_addr as *const c_void)?;
+    let pe_off = safe_read_guest_u32(dll_base + 0x3c)? as u64;
+    let opt = dll_base + pe_off + 24;
+    let magic = safe_read_guest_u32(opt)? & 0xffff;
+    if magic != 0x20b {
+        return None;
+    }
+    let exp_rva = safe_read_guest_u32(opt + 112)? as u64;
+    if exp_rva == 0 {
+        return None;
+    }
+    let exp = dll_base + exp_rva;
+    let num_names = safe_read_guest_u32(exp + 24)? as u64;
+    let addr_tbl = dll_base + safe_read_guest_u32(exp + 28)? as u64;
+    let name_tbl = dll_base + safe_read_guest_u32(exp + 32)? as u64;
+    let ord_tbl = dll_base + safe_read_guest_u32(exp + 36)? as u64;
+    for i in 0..num_names.min(8192) {
+        let Some(nrva) = safe_read_guest_u32(name_tbl + i * 4) else { continue; };
+        let Some(name_buf) = safe_read_guest_bytes::<32>(dll_base + nrva as u64) else { continue; };
+        let nlen = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+        let name = &name_buf[..nlen];
+        let matched = MT_EXPORTS.iter().find(|&&(exp_name, _)| name == exp_name);
+        let Some(&(_, label)) = matched else { continue; };
+        let Some(ord_word) = safe_read_guest_u32(ord_tbl + i * 2) else { continue; };
+        let ord = (ord_word & 0xffff) as u64;
+        let Some(target_rva) = safe_read_guest_u32(addr_tbl + ord * 4) else { continue; };
+        let sym_va = dll_base + target_rva as u64;
+        if sym_va == ec_addr {
+            return Some(label);
+        }
+        if let Some(b14) = safe_read_guest_bytes::<14>(sym_va) {
+            if b14[0..10] == [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x20, 0x55, 0x5d, 0xe9] {
+                let rel = i32::from_le_bytes([b14[10], b14[11], b14[12], b14[13]]) as i64;
+                if sym_va.wrapping_add(14).wrapping_add(rel as u64) == ec_addr {
+                    return Some(label);
+                }
+            } else if b14[0] == 0xe9 {
+                let rel = i32::from_le_bytes([b14[1], b14[2], b14[3], b14[4]]) as i64;
+                if sym_va.wrapping_add(5).wrapping_add(rel as u64) == ec_addr {
+                    return Some(label);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn has_valid_ientry_thunk(ec_addr: u64) -> bool {
     if is_nonlocal_or_context_ec_target(ec_addr) {
         return false;
@@ -2350,6 +2616,11 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
 
     if !aot_fast_ran {
         if let Some(ec_target) = resolve_direct_ec_target(target_rip, st) {
+            if !is_multi_threaded() {
+                if let Some(reason) = is_mt_trigger_ec_target(ec_target) {
+                    transition_to_multi_threaded(reason);
+                }
+            }
             unsafe { cross86_aot_call_arm64ec(ec_target, st_ptr) };
             return 0;
         }

@@ -12,7 +12,7 @@ use aot_llvm::{
     extract_post_call_continuations, fast_abi_param_types, fast_abi_ret_type_ex,
     is_cross_shard_fast_eligible_ex,
     target_profile::{
-        C86_GLOBAL_FLAG_TSO_RELAXED, C86_GLOBAL_FLAG_VOLATILE_META, TargetProfile,
+        C86_GLOBAL_FLAG_TSO_DUAL_ST, C86_GLOBAL_FLAG_TSO_RELAXED, C86_GLOBAL_FLAG_VOLATILE_META, TargetProfile,
         format_required_isa_flags,
     },
     toolchain, translate_superblock_with_meta,
@@ -150,6 +150,8 @@ struct MetaEntry {
     guest_size: u32,
     flags: u32,
     sym: Option<String>,
+    /// Phase 5 / Tier 7: Optional single-threaded relaxed entry symbol (`#{sym}_st`).
+    st_sym: Option<String>,
     shape_id: u8,
     param_ret_desc: u16,
 }
@@ -341,6 +343,8 @@ fn run() -> Result<(), String> {
     let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
     let mut tso_relaxed = false;
+    let mut tso_dual_st = false;
+    let mut tso_dual_budget_pct: u32 = 12;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
@@ -402,6 +406,13 @@ fn run() -> Result<(), String> {
             tso_max_layer = l.parse::<u8>().unwrap_or(4).clamp(1, 5);
         } else if a == "--tso-relaxed" {
             tso_relaxed = true;
+        } else if a == "--tso-dual-st" {
+            tso_dual_st = true;
+        } else if let Some(v) = a.strip_prefix("--tso-dual-budget-pct=") {
+            tso_dual_budget_pct = v
+                .parse::<u32>()
+                .map_err(|_| format!("invalid --tso-dual-budget-pct='{v}'"))?
+                .min(100);
         } else if let Some(m) = a.strip_prefix("--tso-mode=") {
             match m.to_ascii_lowercase().as_str() {
                 "relaxed" | "none" | "off" => tso_relaxed = true,
@@ -697,6 +708,7 @@ fn run() -> Result<(), String> {
             allow_cross_page_v2_inlining: false,
             param_aligns: BTreeMap::new(),
             allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
+            single_thread_guarded: false,
         })
     } else {
         None
@@ -763,12 +775,15 @@ fn run() -> Result<(), String> {
     }
     let mut v2_external_align_roots = collect_pe_external_alignment_roots(&pe);
     let mut v2_sharded_allowed_rvas: Option<BTreeSet<u32>> = None;
+    let mut v2_dual_st_rvas: BTreeSet<u32> = BTreeSet::new();
+    let mut v2_lifted_st_ir: BTreeMap<u64, String> = BTreeMap::new();
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
         let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
         let v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
         let mut summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
         let mut allowed_rvas: BTreeSet<u32> = BTreeSet::new();
+        let mut dual_st_cands: Vec<aot_llvm_v2::DualStCandidate> = Vec::new();
         let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut v2_sharded_rai_cnt: usize = 0;
         let mut v2_sharded_bare_ret_cnt: usize = 0;
@@ -842,6 +857,13 @@ fn run() -> Result<(), String> {
                     summaries.insert(guest_va, summary);
                 } else {
                     collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
+                }
+                if tso_dual_st && !tso_relaxed {
+                    dual_st_cands.push(aot_llvm_v2::score_function_for_dual_st(
+                        &v2_fn,
+                        root_rva,
+                        bytes.len() as u32,
+                    ));
                 }
                 // Drop `v2_fn` immediately — zero IR text or AST retained across shards.
               }
@@ -917,6 +939,14 @@ fn run() -> Result<(), String> {
             for (reason, cnt) in reasons_sorted.into_iter().take(10) {
                 eprintln!("[v2] sharded fallback ({cnt}x): {reason}");
             }
+        }
+        if tso_dual_st && !tso_relaxed && !dual_st_cands.is_empty() {
+            v2_dual_st_rvas = aot_llvm_v2::select_dual_st_rvas(&dual_st_cands, tso_dual_budget_pct, 4);
+            eprintln!(
+                "[v2] Phase 5 dual-ST selector (sharded): {}/{} hot barrier-dense funcs selected (budget={tso_dual_budget_pct}%)",
+                v2_dual_st_rvas.len(),
+                dual_st_cands.len(),
+            );
         }
         v2_sharded_allowed_rvas = Some(allowed_rvas);
     }
@@ -1023,6 +1053,23 @@ fn run() -> Result<(), String> {
             .filter(|(rva, _, _, _)| !v2_exclude_rvas.contains(rva))
             .take(v2_max_funcs.unwrap_or(usize::MAX))
             .collect();
+        if tso_dual_st && !tso_relaxed {
+            let mut cands = Vec::with_capacity(active_v2_fns.len());
+            for (rva, _, _, f) in &active_v2_fns {
+                let gsz = funcs
+                    .iter()
+                    .find(|pf| pf.root_rva == *rva)
+                    .and_then(|pf| pf.spans.first().map(|(b, e)| e.saturating_sub(*b)))
+                    .unwrap_or(64);
+                cands.push(aot_llvm_v2::score_function_for_dual_st(f, *rva, gsz));
+            }
+            v2_dual_st_rvas = aot_llvm_v2::select_dual_st_rvas(&cands, tso_dual_budget_pct, 4);
+            eprintln!(
+                "[v2] Phase 5 dual-ST selector (non-sharded): {}/{} hot barrier-dense funcs selected (budget={tso_dual_budget_pct}%)",
+                v2_dual_st_rvas.len(),
+                cands.len(),
+            );
+        }
         let (eh_audit, eh_parsed_map) = aot_cfg::eh_lsda::parse_all_pe_eh(&pe);
         let mut v2_eh_specs: BTreeMap<u32, aot_llvm_v2::EhSpec> = BTreeMap::new();
         if use_v2_native_eh && eh_audit.eh_annotated > 0 {
@@ -1096,6 +1143,29 @@ fn run() -> Result<(), String> {
                         v2_lifted_ir.insert(*guest_va, fn_ir);
                         v2_intrinsics.extend(intrinsics);
                         v2_lifted_rvas.push(*root_rva);
+                        if v2_dual_st_rvas.contains(root_rva) {
+                            let mut st_fn = v2_fn.clone();
+                            let mut st_tso_cfg = v2_tso_cfg.clone();
+                            st_tso_cfg.relaxed_tso = true;
+                            aot_x86_ir::passes::tso_relax::run(&mut st_fn, &st_tso_cfg);
+                            let mut st_opts = fn_emit_opts.clone();
+                            st_opts.single_thread_guarded = true;
+                            let st_sym = format!("{sym}_st");
+                            if let Ok((st_ir, st_intrs, st_needs_deopt)) =
+                                aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                                    &st_fn,
+                                    &st_sym,
+                                    &st_opts,
+                                    true,
+                                    &v2_fast_callees,
+                                )
+                            {
+                                if !st_needs_deopt || v2_deopt {
+                                    v2_lifted_st_ir.insert(*guest_va, st_ir);
+                                    v2_intrinsics.extend(st_intrs);
+                                }
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -1270,6 +1340,8 @@ fn run() -> Result<(), String> {
         lifted_sbs: &lifted_sbs,
         lifted_metas: &lifted_metas,
         v2_lifted_ir: &v2_lifted_ir,
+        v2_lifted_st_ir: &v2_lifted_st_ir,
+        v2_dual_st_rvas: &v2_dual_st_rvas,
         v2_intrinsics: &v2_intrinsics,
         v2_direct_call_edges: &v2_direct_call_edges,
         v2_lift_cfg: v2_lift_cfg_opt.as_ref(),
@@ -1656,6 +1728,11 @@ fn emit_meta_sections(
             C86_GLOBAL_FLAG_TSO_RELAXED
         } else {
             0
+        })
+        | (if entries.iter().any(|e| e.st_sym.is_some()) {
+            C86_GLOBAL_FLAG_TSO_DUAL_ST
+        } else {
+            0
         });
     if v2_c86meta {
         let mut used_shapes = BTreeSet::new();
@@ -1720,6 +1797,18 @@ fn emit_meta_sections(
             }
         }
         writeln!(ir, "] }}, section \".c86meta\", align 8\n").unwrap();
+    }
+
+    // Phase 5 / Tier 7: Emit optional `.c86st` v1 single-threaded dual-version table.
+    let st_entries: Vec<(u32, &str)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.st_sym.as_deref().map(|sym| (i as u32, sym)))
+        .collect();
+    if !st_entries.is_empty() {
+        let st_asm = aot_llvm::trampolines::emit_c86st_module_asm(&st_entries);
+        ir.push_str(&st_asm);
+        ir.push('\n');
     }
 
     // Phase 5.4: Emit `.c86deps` v2 binary per-4KB-page dependency table:
@@ -1822,6 +1911,8 @@ struct ShardCompileContext<'a> {
     lifted_sbs: &'a BTreeMap<u64, aarch64_ir::SuperBlock>,
     lifted_metas: &'a BTreeMap<u64, SuperBlockMetadata>,
     v2_lifted_ir: &'a BTreeMap<u64, String>,
+    v2_lifted_st_ir: &'a BTreeMap<u64, String>,
+    v2_dual_st_rvas: &'a BTreeSet<u32>,
     v2_intrinsics: &'a BTreeSet<String>,
     v2_direct_call_edges: &'a BTreeMap<u32, Vec<u32>>,
     v2_lift_cfg: Option<&'a aot_x86_ir::lift::LiftConfig>,
@@ -1998,6 +2089,7 @@ fn compile_shard(
                 guest_size,
                 flags,
                 sym: None,
+                st_sym: None,
                 shape_id: aot_cfg::abi_shape::SHAPE_ID_GENERIC,
                 param_ret_desc: 0,
             });
@@ -2012,6 +2104,14 @@ fn compile_shard(
         if let Some(v2_ir) = ctx.v2_lifted_ir.get(&guest_va) {
             ir.push_str(v2_ir);
             ir.push('\n');
+            let mut emitted_st_sym: Option<String> = None;
+            if let Some(st_ir) = ctx.v2_lifted_st_ir.get(&guest_va) {
+                ir.push_str(st_ir);
+                ir.push('\n');
+                let st_sym = format!("{sym}_st");
+                shard_defined_syms.insert(st_sym.clone());
+                emitted_st_sym = Some(st_sym);
+            }
             flags |= AOT_FLAG_NATIVE_BODY;
             native_count += 1;
             emitted_entry_sym = Some(sym.clone());
@@ -2021,6 +2121,7 @@ fn compile_shard(
                 guest_size,
                 flags,
                 sym: emitted_entry_sym,
+                st_sym: emitted_st_sym,
                 shape_id: emitted_shape_id,
                 param_ret_desc: emitted_shape_desc,
             });
@@ -2060,6 +2161,33 @@ fn compile_shard(
                                     ir.push_str(&fn_ir);
                                     ir.push('\n');
                                     shard_v2_intrinsics.extend(intrs);
+                                    let mut emitted_st_sym: Option<String> = None;
+                                    if ctx.v2_dual_st_rvas.contains(&root_rva) {
+                                        let mut st_fn = v2_fn.clone();
+                                        let mut st_tso_cfg = tcfg.clone();
+                                        st_tso_cfg.relaxed_tso = true;
+                                        aot_x86_ir::passes::tso_relax::run(&mut st_fn, &st_tso_cfg);
+                                        let mut st_opts = eopts.clone();
+                                        st_opts.single_thread_guarded = true;
+                                        let st_sym = format!("{sym}_st");
+                                        if let Ok((st_ir, st_intrs, st_needs_deopt)) =
+                                            aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                                                &st_fn,
+                                                &st_sym,
+                                                &st_opts,
+                                                true,
+                                                ctx.v2_fast_callees,
+                                            )
+                                        {
+                                            if !st_needs_deopt || ctx.v2_deopt {
+                                                ir.push_str(&st_ir);
+                                                ir.push('\n');
+                                                shard_v2_intrinsics.extend(st_intrs);
+                                                shard_defined_syms.insert(st_sym.clone());
+                                                emitted_st_sym = Some(st_sym);
+                                            }
+                                        }
+                                    }
                                     flags |= AOT_FLAG_NATIVE_BODY;
                                     native_count += 1;
                                     emitted_entry_sym = Some(sym.clone());
@@ -2069,6 +2197,7 @@ fn compile_shard(
                                         guest_size,
                                         flags,
                                         sym: emitted_entry_sym,
+                                        st_sym: emitted_st_sym,
                                         shape_id: emitted_shape_id,
                                         param_ret_desc: emitted_shape_desc,
                                     });
@@ -2254,6 +2383,7 @@ fn compile_shard(
             guest_size,
             flags,
             sym: if emitted_body { emitted_entry_sym.or(Some(sym)) } else { None },
+            st_sym: None,
             shape_id: emitted_shape_id,
             param_ret_desc: emitted_shape_desc,
         });
@@ -2264,6 +2394,7 @@ fn compile_shard(
                 guest_size: cont_size,
                 flags: flags | AOT_FLAG_CONTINUATION,
                 sym: Some(cont_sym),
+                st_sym: None,
                 shape_id: aot_cfg::abi_shape::SHAPE_ID_GENERIC,
                 param_ret_desc: 0,
             });

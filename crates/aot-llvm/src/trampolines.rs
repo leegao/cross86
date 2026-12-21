@@ -220,6 +220,33 @@ pub fn emit_c86meta_v2_module_asm(
     asm
 }
 
+/// Phase 5 / Tier 7 `.c86st` magic (`"C86S"` little-endian).
+pub const C86_ST_MAGIC: u32 = 0x5336_3843;
+/// Phase 5 / Tier 7 `.c86st` version 1.
+pub const C86_ST_VERSION_V1: u32 = 1;
+
+/// Emit LLVM `module asm` defining the optional read-only COFF `.c86st` v1 section:
+/// - 16-byte header: `magic="C86S"`, `version=1`, `entry_count`, `reserved=0`
+/// - Sorted 8-byte entries `(meta_idx: u32, st_body_rva: u32)` using COFF `.rva "#sym"`
+///   (zero `.reloc` entries per dual-versioned function).
+pub fn emit_c86st_module_asm(entries: &[(u32, &str)]) -> String {
+    let mut sorted: Vec<(u32, &str)> = entries.to_vec();
+    sorted.sort_by_key(|&(meta_idx, _)| meta_idx);
+    let mut asm = String::with_capacity(512 + sorted.len() * 64);
+    writeln!(asm, r#"module asm ".section .c86st,\22dr\22""#).unwrap();
+    writeln!(asm, r#"module asm ".p2align 3""#).unwrap();
+    writeln!(asm, r#"module asm "__c86_st_v1_start:""#).unwrap();
+    writeln!(asm, r#"module asm ".long {C86_ST_MAGIC}""#).unwrap();
+    writeln!(asm, r#"module asm ".long {C86_ST_VERSION_V1}""#).unwrap();
+    writeln!(asm, r#"module asm ".long {}""#, sorted.len() as u32).unwrap();
+    writeln!(asm, r#"module asm ".long 0""#).unwrap();
+    for (meta_idx, sym) in sorted {
+        writeln!(asm, r#"module asm ".long {meta_idx}""#).unwrap();
+        writeln!(asm, r##"module asm ".rva \22#{sym}\22""##).unwrap();
+    }
+    asm
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

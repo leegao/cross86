@@ -168,6 +168,12 @@ pub extern "system" fn ThreadInit() -> i32 {
         ntdll::debug_print("ThreadInit: register_thread failed");
         return STATUS_UNSUCCESSFUL;
     }
+    // Phase 5 / Tier 7 defense-in-depth: any second thread initializing in this process
+    // flips all AOT modules out of SINGLE_THREADED mode before executing guest code.
+    static THREAD_INIT_SEEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if THREAD_INIT_SEEN.fetch_add(1, core::sync::atomic::Ordering::AcqRel) >= 1 {
+        crate::aot_loader::transition_to_multi_threaded("ThreadInit");
+    }
     cpu_area.emulator_stack_limit = block as u64;
     cpu_area.emulator_stack_base = block as u64 + EMULATOR_STACK_SIZE as u64;
     cpu_area.emulator_data[EMULATOR_DATA_GUEST_CONTEXT] =
@@ -525,10 +531,16 @@ pub extern "system" fn NotifyMapViewOfSection(
     _unknown2: *mut c_void,
     size: usize,
     _allocation_type: u32,
-    _protection: u32,
+    protection: u32,
 ) -> i32 {
     if memory_events::is_suppressed() {
         return STATUS_SUCCESS;
+    }
+    // Phase 5 / Tier 7 defense-in-depth: mapping a writable shared section
+    // (PAGE_READWRITE=0x04 or PAGE_EXECUTE_READWRITE=0x40) may expose guest memory
+    // to another process; flip to MULTI_THREADED before guest code touches it.
+    if (protection & (0x04 | 0x40)) != 0 {
+        crate::aot_loader::transition_to_multi_threaded("NotifyMapViewOfSection");
     }
     crate::syscall_fastpath::invalidate();
     let mapped = range(address, size).or_else(|| allocation_range(address));
