@@ -5,6 +5,7 @@ name: AOT Benchmark (matrix across backends, TSO modes, ISA profiles, and dual-s
 #   - TSO modes: `strict` and `relaxed` (both run in the same workflow execution)
 #   - strict-only variants:
 #       - `android-2020` (`--target-profile=android-2020`) on `llvm` and `v2`
+#       - `android-2022` (`--target-profile=android-2022`) on `llvm` and `v2`
 #       - `android-2024` (`--target-profile=android-2024`) on `llvm` and `v2`
 #       - `dual-st` (`--tso-dual-st`) on `v2`
 #
@@ -76,10 +77,12 @@ env:
     aot-llvm-O2-strict
     aot-llvm-O2-relaxed
     aot-llvm-O2-strict-android2020
+    aot-llvm-O2-strict-android2022
     aot-llvm-O2-strict-android2024
     aot-llvmv2-O2-strict
     aot-llvmv2-O2-relaxed
     aot-llvmv2-O2-strict-android2020
+    aot-llvmv2-O2-strict-android2022
     aot-llvmv2-O2-strict-android2024
     aot-llvmv2-O2-strict-dual-st
 
@@ -239,6 +242,12 @@ jobs:
             tso_mode: strict
             target_profile: android-2020
             extra_flags: ""
+          - mode: aot-llvm-O2-strict-android2022
+            backend: llvm
+            opt_level: 2
+            tso_mode: strict
+            target_profile: android-2022
+            extra_flags: ""
           - mode: aot-llvm-O2-strict-android2024
             backend: llvm
             opt_level: 2
@@ -262,6 +271,12 @@ jobs:
             opt_level: 2
             tso_mode: strict
             target_profile: android-2020
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-strict-android2022
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
+            target_profile: android-2022
             extra_flags: ""
           - mode: aot-llvmv2-O2-strict-android2024
             backend: v2
@@ -656,9 +671,11 @@ jobs:
               ("aot-jit-strict", "aot-llvm-O2-strict"),
               ("aot-llvmv2-O2-strict", "aot-llvm-O2-strict"),
               ("aot-llvmv2-O2-strict-android2020", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-strict-android2022", "aot-llvmv2-O2-strict"),
               ("aot-llvmv2-O2-strict-android2024", "aot-llvmv2-O2-strict"),
               ("aot-llvmv2-O2-strict-dual-st", "aot-llvmv2-O2-strict"),
               ("aot-llvm-O2-strict-android2020", "aot-llvm-O2-strict"),
+              ("aot-llvm-O2-strict-android2022", "aot-llvm-O2-strict"),
               ("aot-llvm-O2-strict-android2024", "aot-llvm-O2-strict"),
               ("aot-jit-strict", "aot-jit-relaxed"),
               ("aot-llvm-O2-strict", "aot-llvm-O2-relaxed"),
