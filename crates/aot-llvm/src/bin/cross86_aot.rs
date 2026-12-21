@@ -927,6 +927,12 @@ fn run() -> Result<(), String> {
             }
         }
         let summary_cnt = summaries.len();
+        // Unknown #153: Compute whole-program no_escape_gprs across ALL summaries
+        // (including GuestContext callees > 7 GPRs like ZSTD_execSequenceEnd).
+        v2_callee_no_escape = aot_llvm_v2::compute_whole_program_no_escape_gprs(
+            &summaries,
+            &v2_inline_memop_set,
+        );
         v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
             summaries,
             &v2_external_align_roots,
@@ -937,19 +943,12 @@ fn run() -> Result<(), String> {
             .filter(|c| !c.param_aligns.is_empty())
             .count();
         eprintln!(
-            "[v2] Unknown #139 interproc param_align: {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN)",
+            "[v2] Unknown #139 interproc param_align: {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN); Unknown #153 whole-program no_escape: {}/{} callees",
             v2_fast_callees.len(),
             v2_external_align_roots.len(),
+            v2_callee_no_escape.len(),
+            summary_cnt,
         );
-        v2_callee_no_escape = v2_fast_callees
-            .iter()
-            .filter(|(_, c)| c.no_escape_gprs != 0)
-            .map(|(&va, c)| (va, c.no_escape_gprs))
-            .collect();
-        // Unknown #153: Inline memops (memcpy/memset/memmove) never escape pointer args.
-        for &va in &v2_inline_memop_set {
-            v2_callee_no_escape.insert(va, u16::MAX);
-        }
         let mut v2_shape_direct = 0usize;
         let mut v2_shape_generic = 0usize;
         for c in v2_fast_callees.values() {
@@ -1077,6 +1076,10 @@ fn run() -> Result<(), String> {
                     collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
                 }
             }
+            v2_callee_no_escape = aot_llvm_v2::compute_whole_program_no_escape_gprs(
+                &ns_summaries,
+                &v2_inline_memop_set,
+            );
             aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
                 ns_summaries,
                 &v2_external_align_roots,
@@ -1085,18 +1088,11 @@ fn run() -> Result<(), String> {
         } else {
             BTreeMap::new()
         };
-        if !sharded && !v2_fast_callees.is_empty() {
-            let no_esc: BTreeMap<u64, u16> = v2_fast_callees
-                .iter()
-                .filter(|(_, c)| c.no_escape_gprs != 0)
-                .map(|(&va, c)| (va, c.no_escape_gprs))
-                .collect();
-            if !no_esc.is_empty() {
-                for (_, _, _, v2_fn) in &mut v2_lifted_fns {
-                    aot_x86_ir::passes::stack_provenance::run_with_callees(v2_fn, &no_esc);
-                    aot_x86_ir::passes::fresh_alloc_provenance::run(v2_fn, &v2_allocators, &no_esc);
-                    aot_x86_ir::passes::tso_relax::run(v2_fn, v2_tso_cfg);
-                }
+        if !sharded && !v2_callee_no_escape.is_empty() {
+            for (_, _, _, v2_fn) in &mut v2_lifted_fns {
+                aot_x86_ir::passes::stack_provenance::run_with_callees(v2_fn, &v2_callee_no_escape);
+                aot_x86_ir::passes::fresh_alloc_provenance::run(v2_fn, &v2_allocators, &v2_callee_no_escape);
+                aot_x86_ir::passes::tso_relax::run(v2_fn, v2_tso_cfg);
             }
         }
         let active_v2_fns: Vec<&(u32, u64, String, aot_x86_ir::X86Function)> = v2_lifted_fns
@@ -2531,7 +2527,7 @@ fn compile_shard(
             }
             ir.push_str(&ext_decls);
             emit_llvm_declarations_with(&mut ir, true, true);
-            if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") {
+            if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") || ir.contains("!prof !98") {
                 let _ = writeln!(ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
             }
             if ir.contains("@llvm.aarch64.dmb") {
@@ -2578,7 +2574,7 @@ fn compile_shard(
             ctx.v2_direct_call_edges,
         );
         emit_llvm_declarations_with(&mut ir, !ctx.v2_deopt, !emit_ext_call_stub);
-        if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") {
+        if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") || ir.contains("!prof !98") {
             let _ = writeln!(ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
         }
         if ir.contains("@llvm.aarch64.dmb") {

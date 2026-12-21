@@ -30,6 +30,7 @@ pub fn run_with_callees(
     // 1. Collect integer constants and pre-call RSP values for constant-offset RSP arithmetic.
     let mut consts: BTreeMap<ValueId, i64> = BTreeMap::new();
     let mut call_pre_rsp: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut call_pre_gprs: BTreeMap<(ValueId, Gpr), ValueId> = BTreeMap::new();
     for b in &func.blocks {
         for inst in &b.insts {
             match (inst.dst, &inst.op) {
@@ -37,13 +38,19 @@ pub fn run_with_callees(
                     consts.insert(dst, *v as i64);
                 }
                 (Some(tok), X86Op::CallDirect { in_gprs, .. }) => {
-                    if let Some(&(_, rsp_v)) = in_gprs.iter().find(|&&(g, _)| g == Gpr::Rsp) {
-                        call_pre_rsp.insert(tok, rsp_v);
+                    for &(g, v) in in_gprs {
+                        call_pre_gprs.insert((tok, g), v);
+                        if g == Gpr::Rsp {
+                            call_pre_rsp.insert(tok, v);
+                        }
                     }
                 }
                 (Some(tok), X86Op::CallExternal { deopt, .. }) => {
-                    if let Some(&(_, rsp_v)) = deopt.live_gprs.iter().find(|&&(g, _)| g == Gpr::Rsp) {
-                        call_pre_rsp.insert(tok, rsp_v);
+                    for &(g, v) in &deopt.live_gprs {
+                        call_pre_gprs.insert((tok, g), v);
+                        if g == Gpr::Rsp {
+                            call_pre_rsp.insert(tok, v);
+                        }
                     }
                 }
                 _ => {}
@@ -215,22 +222,74 @@ pub fn run_with_callees(
     //    newly allocated frame (`offset < 0`) are provably thread-private (`escapes = false`).
     //    Once an escape is reachable (including across loop back-edges), all subsequent
     //    stack accesses conservatively get `escapes = true`.
+    // Unknown #153 soundness: `may_hold_stack_ptr` is a conservative superset of
+    // `stack_ptrs` that also tracks same-register `CallResultGpr` passthrough across
+    // calls (and any `Copy`/`Lea`/`Alu`/`Select`/`Phi` derived from it). Used ONLY
+    // for escape detection so that a callee returning `EntryGpr(g)` in `g` cannot
+    // hide a subsequent escape in the caller, while never mis-tagging non-stack
+    // pointers as `GuestStackFrame`.
+    let mut may_hold_stack_ptr: std::collections::BTreeSet<ValueId> =
+        stack_ptrs.keys().copied().collect();
+    let mut mh_changed = true;
+    while mh_changed {
+        mh_changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if !may_hold_stack_ptr.contains(&phi.dst)
+                    && phi.incoming.iter().any(|(_, v)| may_hold_stack_ptr.contains(v))
+                {
+                    may_hold_stack_ptr.insert(phi.dst);
+                    mh_changed = true;
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                if may_hold_stack_ptr.contains(&dst) {
+                    continue;
+                }
+                let tainted = match &inst.op {
+                    X86Op::CallResultGpr { call_id, gpr } => call_pre_gprs
+                        .get(&(*call_id, *gpr))
+                        .map_or(false, |pre| may_hold_stack_ptr.contains(pre)),
+                    X86Op::Copy(_, src) => may_hold_stack_ptr.contains(src),
+                    X86Op::Lea(addr) if !addr.seg_gs => {
+                        addr.base.map_or(false, |b| may_hold_stack_ptr.contains(&b))
+                            || addr.index.map_or(false, |(i, _)| may_hold_stack_ptr.contains(&i))
+                    }
+                    X86Op::Alu { lhs, rhs, .. } => {
+                        may_hold_stack_ptr.contains(lhs)
+                            || rhs.map_or(false, |r| may_hold_stack_ptr.contains(&r))
+                    }
+                    X86Op::Select { true_val, false_val, .. } => {
+                        may_hold_stack_ptr.contains(true_val)
+                            || may_hold_stack_ptr.contains(false_val)
+                    }
+                    _ => false,
+                };
+                if tainted {
+                    may_hold_stack_ptr.insert(dst);
+                    mh_changed = true;
+                }
+            }
+        }
+    }
+
     let is_escape_inst = |op: &X86Op| -> bool {
         match op {
-            X86Op::Store { val, .. } => stack_ptrs.contains_key(val),
+            X86Op::Store { val, .. } => may_hold_stack_ptr.contains(val),
             X86Op::CallDirect { target_va, in_gprs, .. } => {
                 let no_esc_mask = callee_no_escape.get(target_va).copied().unwrap_or(0);
                 in_gprs.iter().any(|(g, a)| {
                     !matches!(g, Gpr::Rsp | Gpr::Rbp)
                         && (no_esc_mask & (1u16 << (*g as u8))) == 0
-                        && stack_ptrs.contains_key(a)
+                        && may_hold_stack_ptr.contains(a)
                 })
             }
             X86Op::CallExternal { target, deopt, .. } => {
-                stack_ptrs.contains_key(target)
+                may_hold_stack_ptr.contains(target)
                     || deopt.live_gprs.iter().any(|&(gpr, v)| {
                         matches!(gpr, Gpr::Rcx | Gpr::Rdx | Gpr::R8 | Gpr::R9 | Gpr::Rax)
-                            && stack_ptrs.contains_key(&v)
+                            && may_hold_stack_ptr.contains(&v)
                     })
             }
             _ => false,
@@ -298,6 +357,8 @@ pub fn run_with_callees(
                     all_escapes_known = false;
                 }
             }
+        } else if may_hold_stack_ptr.contains(v) {
+            all_escapes_known = false;
         }
     };
     if frame_escapes {

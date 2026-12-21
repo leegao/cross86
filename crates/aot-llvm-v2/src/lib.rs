@@ -21,7 +21,7 @@ pub use dual_st::{
     C86_TSO_MT_FLAG, DualStCandidate, score_function_for_dual_st, select_dual_st_rvas,
 };
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, compute_whole_program_no_escape_gprs, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -4251,6 +4251,17 @@ fn emit_ir_impl(
                         for &x in &callee.entry_xmms {
                             if let Some(&xv) = pre_xmms.get(&x) {
                                 cargs.push(format!("<2 x i64> {}", val_name(xv)));
+                            } else if v2_inner_sig.map_or(false, |s| s.entry_xmms.contains(&x)) {
+                                // Unknown #151: Untouched pass-through XMM forwarded from V2FastInner entry.
+                                cargs.push(format!("<2 x i64> %arg_xmm{}", x.0));
+                            } else if has_state_ptr {
+                                // Unknown #151: Untouched pass-through XMM still live in `%state`.
+                                let slot = 12 + (x.0 as usize);
+                                let xp = em.next_tmp();
+                                let xv = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {xp} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {xv} = load <2 x i64>, ptr {xp}, align 16");
+                                cargs.push(format!("<2 x i64> {xv}"));
                             } else {
                                 cargs.push("<2 x i64> zeroinitializer".to_string());
                             }
@@ -6352,4 +6363,145 @@ Between calls:
 {between}"
         );
     }
+
+    #[test]
+    fn unknown151_passthrough_xmm_forwarded_to_v2fast_callee() {
+        // Recursive / pass-through function reading XMM2 (`addss xmm0, xmm2`) and forwarding
+        // XMM2 unmodified to a recursive `CallDirect` to itself (mirrors `stbtt__tesselate_curve`
+        // `0x140071610` in `AIO-Graphics-Test-64bit.exe`). Must NEVER pass `zeroinitializer`!
+        use aot_x86_ir::lift::{lift_function, LiftConfig};
+        let va: u64 = 0x140071610;
+        // 0: f3 0f 58 c2  addss xmm0, xmm2
+        // 4: 85 c9        test ecx, ecx
+        // 6: 74 08        je +8 (to ret at 0x10)
+        // 8: 83 e9 01     sub ecx, 1
+        // b: e8 f0 ff ff ff call va (0x140071610, rel32 = -16)
+        // 10: c3          ret
+        let code: [u8; 17] = [
+            0xf3, 0x0f, 0x58, 0xc2,
+            0x85, 0xc9,
+            0x74, 0x08,
+            0x83, 0xe9, 0x01,
+            0xe8, 0xf0, 0xff, 0xff, 0xff,
+            0xc3,
+        ];
+        let mut known = BTreeSet::new();
+        known.insert(va);
+        let cfg = LiftConfig {
+            known_callees: known,
+            ..LiftConfig::default()
+        };
+        let mut func = lift_function("tesselate", va, &code, &cfg).expect("lift recursive xmm fn");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let fast = build_v2_fast_callees(&[(va, "tesselate", &func)]);
+        assert!(fast.contains_key(&va), "recursive xmm fn should be _v2fast");
+        assert!(
+            fast[&va].entry_xmms.contains(&Xmm(2)),
+            "XMM2 must be in entry_xmms: {:?}",
+            fast[&va].entry_xmms
+        );
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(
+            &func,
+            "c86_aot_fn_tesselate",
+            &EmitOptions::default(),
+            false,
+            &fast,
+        )
+        .expect("emit v2 IR");
+        let fast_call_lines: Vec<&str> = ir
+            .lines()
+            .filter(|l| l.contains("call fastcc") && l.contains("tesselate"))
+            .collect();
+        assert!(!fast_call_lines.is_empty(), "expected recursive fastcc call in IR:\n{ir}");
+        for line in &fast_call_lines {
+            assert!(
+                !line.contains("zeroinitializer"),
+                "Unknown #151 regression: pass-through XMM2 was replaced with zeroinitializer: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown153_whole_program_no_escape_and_caller_passthrough_soundness() {
+        // Mirrors ZSTD_decompressSequences_default (0x0ac1f0) -> ZSTD_execSequenceEnd (0x0ab560)
+        // -> ZSTD_safecopy (0x0aacc0):
+        // 1) helper `safecopy` pushes/pops RSI without reading RSI (`!need_gprs.contains(Rsi)`),
+        //    and modifies RAX/R9.
+        // 2) `exec_end` moves R9 -> RSI, calls `safecopy`, stores R12 to [RSI], and has an error
+        //    branch leaving R8/R9 untouched at `ret`.
+        // 3) `compute_whole_program_no_escape_gprs` must prove BOTH R8 and R9 are no_escape!
+        use aot_x86_ir::lift::{lift_function, LiftConfig};
+        let safecopy_va: u64 = 0x1400aacc0;
+        let exec_va: u64 = 0x1400ab560;
+        let caller_va: u64 = 0x1400ac1f0;
+        let mut known = BTreeSet::new();
+        known.insert(safecopy_va);
+        known.insert(exec_va);
+        let cfg = LiftConfig { known_callees: known, ..LiftConfig::default() };
+
+        // safecopy: push rsi; mov rax, rcx; mov r9d, 0; pop rsi; ret
+        let safecopy_code: [u8; 12] = [
+            0x56,                         // push rsi
+            0x48, 0x89, 0xc8,             // mov rax, rcx
+            0x41, 0xb9, 0, 0, 0, 0,       // mov r9d, 0
+            0x5e,                         // pop rsi
+            0xc3,                         // ret
+        ];
+        // exec_end: push rsi; mov rsi, r9; test rdx, rdx; je +14 (to pop rsi; ret);
+        //           mov r12, [r8]; call safecopy; mov [rsi], r12; pop rsi; ret
+        let mut exec_code = vec![
+            0x56,                   // 0: push rsi
+            0x4c, 0x89, 0xce,       // 1: mov rsi, r9
+            0x48, 0x85, 0xd2,       // 4: test rdx, rdx
+            0x74, 0x0b,             // 7: je +11 (to 0x14: pop rsi; ret)
+            0x4d, 0x8b, 0x20,       // 9: mov r12, [r8]
+            0xe8, 0, 0, 0, 0,       // c: call safecopy (next = exec_va + 0x11)
+            0x4c, 0x89, 0x26,       // 11: mov [rsi], r12
+            0x5e,                   // 14: pop rsi
+            0xc3,                   // 15: ret
+        ];
+        let rel = (safecopy_va as i64 - (exec_va as i64 + 0x11)) as i32;
+        exec_code[0x0d..0x11].copy_from_slice(&rel.to_le_bytes());
+
+        let mut f_safe = lift_function("safe", safecopy_va, &safecopy_code, &cfg).expect("lift safe");
+        passes::run_default_pipeline(&mut f_safe, &TsoConfig::default());
+        let mut f_exec = lift_function("exec", exec_va, &exec_code, &cfg).expect("lift exec");
+        passes::run_default_pipeline(&mut f_exec, &TsoConfig::default());
+
+        let mut sums = BTreeMap::new();
+        sums.insert(safecopy_va, summarize_v2_fast_callee(&f_safe, "safe").unwrap());
+        sums.insert(exec_va, summarize_v2_fast_callee(&f_exec, "exec").unwrap());
+        let no_esc = compute_whole_program_no_escape_gprs(&sums, &BTreeSet::new());
+        let exec_mask = no_esc.get(&exec_va).copied().unwrap_or(0);
+        assert_ne!(exec_mask & (1u16 << (Gpr::R8 as u8)), 0, "exec_end R8 must be no_escape");
+        assert_ne!(exec_mask & (1u16 << (Gpr::R9 as u8)), 0, "exec_end R9 must be no_escape");
+
+        // Soundness check: if caller passes [rsp-0x10] in R8 to `exec_end`, and THEN stores
+        // the returned R8 to [rcx] (global memory), `stack_provenance` MUST still mark escapes=true!
+        let mut caller_code = vec![
+            0x48, 0x83, 0xec, 0x28,             // 0: sub rsp, 0x28
+            0x4c, 0x8d, 0x44, 0x24, 0x10,       // 4: lea r8, [rsp+0x10]
+            0x4c, 0x8d, 0x4c, 0x24, 0x18,       // 9: lea r9, [rsp+0x18]
+            0xe8, 0, 0, 0, 0,                   // e: call exec_end (next = caller_va + 0x13)
+            0x4c, 0x89, 0x01,                   // 13: mov [rcx], r8  <-- ESCAPES returned R8!
+            0x48, 0x8b, 0x44, 0x24, 0x10,       // 16: mov rax, [rsp+0x10]
+            0x48, 0x83, 0xc4, 0x28,             // 1b: add rsp, 0x28
+            0xc3,                               // 1f: ret
+        ];
+        let rel2 = (exec_va as i64 - (caller_va as i64 + 0x13)) as i32;
+        caller_code[0x0f..0x13].copy_from_slice(&rel2.to_le_bytes());
+        let mut f_caller = lift_function("caller", caller_va, &caller_code, &cfg).expect("lift caller");
+        aot_x86_ir::passes::stack_provenance::run_with_callees(&mut f_caller, &no_esc);
+        let saw_escaped_load = f_caller.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.op,
+                X86Op::Load { prov: MemProvenance::GuestStackFrame { escapes: true, .. }, .. }
+            )
+        });
+        assert!(
+            saw_escaped_load,
+            "Soundness check failed: storing CallResultGpr(R8) after no_escape call must mark stack escaped"
+        );
+    }
+
 }

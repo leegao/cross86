@@ -190,7 +190,7 @@ pub struct FnSummary {
     /// Unknown #153: `(callee_va, out_g, caller_mask)` for `Ret.out_gprs` entries
     /// sourced from `CallResultGpr(call_id, out_g)`: only escapes if `callee_va`
     /// actually modifies `out_g` (e.g., `inline_memop` only modifies `Rax`).
-    ret_escape_deps: Vec<(u64, Gpr, u16)>,
+    ret_escape_deps: Vec<(u64, Gpr, Option<Gpr>, u16)>,
     /// Unknown #139: Call-site argument alignment edges extracted with local allocator/stack provenance.
     call_arg_aligns: Vec<CallArgAlignEdge>,
     /// Unknown #139: Guest VAs whose address was taken via `RIP`-relative `LEA` inside this function.
@@ -739,53 +739,127 @@ fn compute_local_gpr_escapes(
     saved_gpr_slots: &HashMap<i32, Gpr>,
     prologue_bb_idx: usize,
     gpr_save_insts: &HashMap<usize, Gpr>,
-) -> (u16, Vec<(u64, Gpr, u16)>, Vec<(u64, Gpr, u16)>) {
+) -> (u16, Vec<(u64, Gpr, u16)>, Vec<(u64, Gpr, Option<Gpr>, u16)>) {
+    // Unknown #153: Separate unconditional taint (`taint`) from call-modification-gated
+    // cross-register taint (`mod_dep_taint`: `(callee_va, out_gpr) -> caller_entry_mask`).
+    // If `callee_va` does NOT modify `out_gpr`, `CallResultGpr { call_id, gpr: out_gpr }`
+    // only preserves `in_gprs[out_gpr]`'s taint and cannot smear unrelated live-across
+    // callee-saved registers (e.g. `%rsi` holding `EntryGpr(R9)` across `ZSTD_safecopy`)
+    // into untouched registers like `%r12`.
     let mut taint: HashMap<ValueId, u16> = HashMap::new();
+    let mut mod_dep_taint: HashMap<ValueId, BTreeMap<(u64, Gpr, Option<Gpr>), u16>> = HashMap::new();
+    let merge_dep = |dst_map: &mut HashMap<ValueId, BTreeMap<(u64, Gpr, Option<Gpr>), u16>>,
+                     dst: ValueId,
+                     src_entries: &[(u64, Gpr, Option<Gpr>, u16)]|
+     -> bool {
+        if src_entries.is_empty() {
+            return false;
+        }
+        let entry = dst_map.entry(dst).or_default();
+        let mut c = false;
+        for &(tva, cg, ag, m) in src_entries {
+            if m == 0 {
+                continue;
+            }
+            let e = entry.entry((tva, cg, ag)).or_insert(0);
+            if (*e | m) != *e {
+                *e |= m;
+                c = true;
+            }
+        }
+        c
+    };
     let mut changed = true;
     while changed {
         changed = false;
         for b in &func.blocks {
             for phi in &b.phis {
                 let mut m = 0u16;
+                let mut deps: Vec<(u64, Gpr, Option<Gpr>, u16)> = Vec::new();
                 for &(_, iv) in &phi.incoming {
                     if let Some(&tm) = taint.get(&iv) {
                         m |= tm;
                     }
+                    if let Some(dm) = mod_dep_taint.get(&iv) {
+                        for (&(tva, cg, ag), &vm) in dm {
+                            deps.push((tva, cg, ag, vm));
+                        }
+                    }
                 }
-                if m != 0 && taint.get(&phi.dst).copied().unwrap_or(0) != m {
+                if m != 0 {
                     let prev = taint.get(&phi.dst).copied().unwrap_or(0);
                     if (prev | m) != prev {
                         taint.insert(phi.dst, prev | m);
                         changed = true;
                     }
                 }
+                if merge_dep(&mut mod_dep_taint, phi.dst, &deps) {
+                    changed = true;
+                }
             }
             for inst in &b.insts {
                 let Some(dst) = inst.dst else { continue };
+                let mut deps: Vec<(u64, Gpr, Option<Gpr>, u16)> = Vec::new();
+                let collect_deps = |v: ValueId, out: &mut Vec<(u64, Gpr, Option<Gpr>, u16)>| {
+                    if let Some(dm) = mod_dep_taint.get(&v) {
+                        for (&(tva, cg, ag), &vm) in dm {
+                            out.push((tva, cg, ag, vm));
+                        }
+                    }
+                };
                 let m = match &inst.op {
                     X86Op::EntryGpr(g) => 1u16 << (*g as u8),
-                    X86Op::Copy(_, src) => taint.get(src).copied().unwrap_or(0),
+                    X86Op::Copy(_, src) => {
+                        collect_deps(*src, &mut deps);
+                        taint.get(src).copied().unwrap_or(0)
+                    }
                     X86Op::Lea(addr) => {
+                        if let Some(v) = addr.base { collect_deps(v, &mut deps); }
+                        if let Some((v, _)) = addr.index { collect_deps(v, &mut deps); }
                         let bm = addr.base.and_then(|v| taint.get(&v).copied()).unwrap_or(0);
                         let im = addr.index.and_then(|(v, _)| taint.get(&v).copied()).unwrap_or(0);
                         bm | im
                     }
                     X86Op::Alu { lhs, rhs, .. } => {
+                        collect_deps(*lhs, &mut deps);
+                        if let Some(v) = rhs { collect_deps(*v, &mut deps); }
                         let lm = taint.get(lhs).copied().unwrap_or(0);
                         let rm = rhs.and_then(|v| taint.get(&v).copied()).unwrap_or(0);
                         lm | rm
                     }
                     X86Op::Select { true_val, false_val, .. } => {
+                        collect_deps(*true_val, &mut deps);
+                        collect_deps(*false_val, &mut deps);
                         taint.get(true_val).copied().unwrap_or(0)
                             | taint.get(false_val).copied().unwrap_or(0)
                     }
-                    X86Op::CallResultGpr { call_id, .. } => {
-                        // Conservatively propagate taint from all non-RSP/RBP call args.
-                        call_in_gprs.get(call_id).map_or(0, |args| {
-                            args.iter()
-                                .filter(|&&(g, _)| !matches!(g, Gpr::Rsp | Gpr::Rbp))
-                                .fold(0u16, |acc, &(_, v)| acc | taint.get(&v).copied().unwrap_or(0))
-                        })
+                    X86Op::CallResultGpr { call_id, gpr } => {
+                        let args = call_in_gprs.get(call_id).copied().unwrap_or(&[]);
+                        let mut same_m = 0u16;
+                        let mut other_m = 0u16;
+                        let opt_tva = call_target.get(call_id).copied();
+                        for &(ag, v) in args {
+                            if matches!(ag, Gpr::Rsp | Gpr::Rbp) {
+                                continue;
+                            }
+                            let vm = taint.get(&v).copied().unwrap_or(0);
+                            if ag == *gpr {
+                                same_m |= vm;
+                                collect_deps(v, &mut deps);
+                            } else if vm != 0 {
+                                if let Some(tva) = opt_tva {
+                                    deps.push((tva, *gpr, Some(ag), vm));
+                                } else {
+                                    other_m |= vm;
+                                }
+                            }
+                        }
+                        if opt_tva.is_some() {
+                            same_m
+                        } else {
+                            // Indirect/external call target unknown: conservatively merge all args.
+                            same_m | other_m
+                        }
                     }
                     _ => 0,
                 };
@@ -796,6 +870,9 @@ fn compute_local_gpr_escapes(
                         changed = true;
                     }
                 }
+                if merge_dep(&mut mod_dep_taint, dst, &deps) {
+                    changed = true;
+                }
             }
         }
     }
@@ -804,7 +881,17 @@ fn compute_local_gpr_escapes(
     let mut local_escape_gprs = 0u16;
     let mut prologue_save_escape_gprs = 0u16;
     let mut call_escape_deps: Vec<(u64, Gpr, u16)> = Vec::new();
-    let mut ret_escape_deps: Vec<(u64, Gpr, u16)> = Vec::new();
+    let mut ret_escape_deps: Vec<(u64, Gpr, Option<Gpr>, u16)> = Vec::new();
+    let push_mod_deps = |v: &ValueId, mask_filter: u16, out: &mut Vec<(u64, Gpr, Option<Gpr>, u16)>| {
+        if let Some(dm) = mod_dep_taint.get(v) {
+            for (&(tva, cg, ag), &vm) in dm {
+                let f = vm & mask_filter;
+                if f != 0 {
+                    out.push((tva, cg, ag, f));
+                }
+            }
+        }
+    };
 
     for (b_idx, b) in func.blocks.iter().enumerate() {
         for (i_idx, inst) in b.insts.iter().enumerate() {
@@ -819,21 +906,27 @@ fn compute_local_gpr_escapes(
                     } else {
                         // Only the stored value escapes; dereferencing `addr` does not publish the pointer.
                         local_escape_gprs |= get_t(val);
+                        push_mod_deps(val, u16::MAX, &mut ret_escape_deps);
                     }
                 }
                 X86Op::AtomicCmpxchg { expected, desired, .. } => {
                     local_escape_gprs |= get_t(expected) | get_t(desired);
+                    push_mod_deps(expected, u16::MAX, &mut ret_escape_deps);
+                    push_mod_deps(desired, u16::MAX, &mut ret_escape_deps);
                 }
                 X86Op::AtomicXadd { delta: val, .. }
                 | X86Op::AtomicXchg { val, .. }
                 | X86Op::RepStos { val, .. } => {
                     local_escape_gprs |= get_t(val);
+                    push_mod_deps(val, u16::MAX, &mut ret_escape_deps);
                 }
                 X86Op::CallExternal { target, deopt, .. } => {
                     local_escape_gprs |= get_t(target);
+                    push_mod_deps(target, u16::MAX, &mut ret_escape_deps);
                     for &(g, v) in &deopt.live_gprs {
                         if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
                             local_escape_gprs |= get_t(&v);
+                            push_mod_deps(&v, u16::MAX, &mut ret_escape_deps);
                         }
                     }
                 }
@@ -844,6 +937,7 @@ fn compute_local_gpr_escapes(
                             if m != 0 {
                                 call_escape_deps.push((*target_va, cg, m));
                             }
+                            push_mod_deps(&v, u16::MAX, &mut ret_escape_deps);
                         }
                     }
                 }
@@ -851,6 +945,7 @@ fn compute_local_gpr_escapes(
                     for &(g, v) in &deopt.live_gprs {
                         if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
                             local_escape_gprs |= get_t(&v);
+                            push_mod_deps(&v, u16::MAX, &mut ret_escape_deps);
                         }
                     }
                 }
@@ -874,18 +969,15 @@ fn compute_local_gpr_escapes(
                             })) if saved_gpr_slots.get(off) == Some(&out_g)
                         );
                     if !unchanged {
-                        if let Some(DefKind::Inst(X86Op::CallResultGpr { call_id, gpr })) = defs.get(&v) {
-                            if *gpr == out_g {
-                                if let Some(&tva) = call_target.get(call_id) {
-                                    let m = get_t(&v);
-                                    if m != 0 {
-                                        ret_escape_deps.push((tva, out_g, m));
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-                        local_escape_gprs |= get_t(&v);
+                        // Unknown #153: Returning `EntryGpr(out_g)` in the SAME register `out_g`
+                        // (including across a Phi when an error branch leaves `out_g` untouched,
+                        // e.g. `ZSTD_execSequenceEnd` R8/R9) does not hide an escape because the
+                        // caller's `stack_provenance::may_hold_stack_ptr` tracks same-GPR
+                        // `CallResultGpr` passthrough. Only cross-register flows (`g != out_g`)
+                        // escape through `Ret`.
+                        let cross_mask = !(1u16 << (out_g as u8));
+                        local_escape_gprs |= get_t(&v) & cross_mask;
+                        push_mod_deps(&v, cross_mask, &mut ret_escape_deps);
                     }
                 }
             }
@@ -893,14 +985,17 @@ fn compute_local_gpr_escapes(
                 for &(g, v) in &deopt.live_gprs {
                     if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
                         local_escape_gprs |= get_t(&v);
+                        push_mod_deps(&v, u16::MAX, &mut ret_escape_deps);
                     }
                 }
             }
             Terminator::TailJump { target_rip, out_gprs, .. } => {
                 local_escape_gprs |= get_t(target_rip);
+                push_mod_deps(target_rip, u16::MAX, &mut ret_escape_deps);
                 for &(g, v) in out_gprs {
                     if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
                         local_escape_gprs |= get_t(&v);
+                        push_mod_deps(&v, u16::MAX, &mut ret_escape_deps);
                     }
                 }
             }
@@ -1143,6 +1238,13 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
                         let srcs = trace_entry_xmms(v, &defs, &call_in_xmms);
                         if !srcs.is_empty() {
                             call_xmm_sources.push((*target_va, x, srcs));
+                        }
+                    }
+                    // Unknown #151: Any XMM omitted from `in_xmms` was untouched since caller entry;
+                    // if the callee needs it, the caller must receive `EntryXmm(x)` to forward it.
+                    for x in Xmm::ALL {
+                        if !in_xmms.iter().any(|&(ix, _)| ix == x) {
+                            call_xmm_sources.push((*target_va, x, vec![x]));
                         }
                     }
                 }
@@ -1402,6 +1504,143 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
     build_v2_fast_callees_from_summaries_full(summaries, external_roots, &BTreeSet::new())
 }
 
+/// Unknown #153: Computes sound whole-program `no_escape_gprs` bitmasks across ALL
+/// summarized functions (including `GuestContext` callees pruned from `V2FastCallee`
+/// for exceeding the 7-GPR `fastcc` budget, such as `ZSTD_execSequenceEnd` `0x0ab560`).
+///
+/// Decoupling escape analysis from `fastcc` register-budget pruning prevents large
+/// non-escaping callees from poisoning their callers' private stack frames with strict
+/// `dmb ish` barriers on every local stack slot.
+pub fn compute_whole_program_no_escape_gprs(
+    summaries: &BTreeMap<u64, FnSummary>,
+    inline_memop_targets: &BTreeSet<u64>,
+) -> BTreeMap<u64, u16> {
+    let mut mod_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
+    let mut need_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
+    let mut escape_gprs: BTreeMap<u64, u16> = BTreeMap::new();
+
+    for (&va, s) in summaries {
+        let mut mg = s.local_mod_gprs.clone();
+        let mut ng = s.local_need_gprs.clone();
+        let mut eg = s.local_escape_gprs;
+        for &tva in &s.direct_callees {
+            if !summaries.contains_key(&tva) {
+                if inline_memop_targets.contains(&tva) {
+                    for &(g, dep_va) in &s.ret_gpr_call_deps {
+                        if dep_va == tva && g == Gpr::Rax {
+                            mg.insert(g);
+                        }
+                    }
+                    for &(dep_va, cg, ref src_gprs) in &s.call_gpr_sources {
+                        if dep_va == tva && matches!(cg, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
+                            ng.extend(src_gprs.iter().copied());
+                        }
+                    }
+                    for &(dep_va, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+                        if dep_va == tva
+                            && out_g == Gpr::Rax
+                            && opt_arg_g.map_or(true, |ag| ag == Gpr::Rcx)
+                        {
+                            eg |= caller_mask;
+                        }
+                    }
+                } else {
+                    for &(g, dep_va) in &s.ret_gpr_call_deps {
+                        if dep_va == tva {
+                            mg.insert(g);
+                        }
+                    }
+                    for &(dep_va, _, ref src_gprs) in &s.call_gpr_sources {
+                        if dep_va == tva {
+                            ng.extend(src_gprs.iter().copied());
+                        }
+                    }
+                    for &(dep_va, _, caller_mask) in &s.call_escape_deps {
+                        if dep_va == tva {
+                            eg |= caller_mask;
+                        }
+                    }
+                    for &(dep_va, _, _, caller_mask) in &s.ret_escape_deps {
+                        if dep_va == tva {
+                            eg |= caller_mask;
+                        }
+                    }
+                }
+            }
+        }
+        mod_gprs.insert(va, mg);
+        need_gprs.insert(va, ng);
+        escape_gprs.insert(va, eg);
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (&va, s) in summaries {
+            let mut add_mg = Vec::new();
+            for &(g, tva) in &s.ret_gpr_call_deps {
+                if summaries.contains_key(&tva)
+                    && mod_gprs[&tva].contains(&g)
+                    && !mod_gprs[&va].contains(&g)
+                {
+                    add_mg.push(g);
+                }
+            }
+            if !add_mg.is_empty() {
+                mod_gprs.get_mut(&va).unwrap().extend(add_mg);
+                changed = true;
+            }
+            let mut add_ng = Vec::new();
+            for &(tva, cg, ref src_gprs) in &s.call_gpr_sources {
+                if summaries.contains_key(&tva) && need_gprs[&tva].contains(&cg) {
+                    for &g in src_gprs {
+                        if !need_gprs[&va].contains(&g) {
+                            add_ng.push(g);
+                        }
+                    }
+                }
+            }
+            if !add_ng.is_empty() {
+                need_gprs.get_mut(&va).unwrap().extend(add_ng);
+                changed = true;
+            }
+            let mut add_eg = 0u16;
+            for &(tva, cg, caller_mask) in &s.call_escape_deps {
+                if summaries.contains_key(&tva)
+                    && (escape_gprs[&tva] & (1u16 << (cg as u8))) != 0
+                {
+                    add_eg |= caller_mask;
+                }
+            }
+            for &(tva, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+                if summaries.contains_key(&tva)
+                    && mod_gprs[&tva].contains(&out_g)
+                    && opt_arg_g.map_or(true, |ag| need_gprs[&tva].contains(&ag))
+                {
+                    add_eg |= caller_mask;
+                }
+            }
+            let cur_eg = escape_gprs[&va];
+            if (cur_eg | add_eg) != cur_eg {
+                escape_gprs.insert(va, cur_eg | add_eg);
+                changed = true;
+            }
+        }
+    }
+
+    let mut result: BTreeMap<u64, u16> = BTreeMap::new();
+    for (&va, &eg) in &escape_gprs {
+        let no_esc = !eg;
+        if no_esc != 0 {
+            result.insert(va, no_esc);
+        }
+    }
+    for &va in inline_memop_targets {
+        result.insert(va, u16::MAX);
+    }
+    result
+}
+
 /// Builds the intra-module or cross-shard `V2FastCallee` table from pre-extracted
 /// `FnSummary` records with explicit external ABI roots (Unknown #119/#139) and
 /// freestanding inline-memop targets (`memcpy`/`memset`/`memmove`, Unknown #144/#153).
@@ -1454,8 +1693,8 @@ pub fn build_v2_fast_callees_from_summaries_full(
                                 mg.insert(g);
                             }
                         }
-                        for &(dep_va, out_g, caller_mask) in &s.ret_escape_deps {
-                            if dep_va == tva && out_g == Gpr::Rax {
+                        for &(dep_va, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+                            if dep_va == tva && out_g == Gpr::Rax && opt_arg_g.map_or(true, |ag| ag == Gpr::Rcx) {
                                 eg |= caller_mask;
                             }
                         }
@@ -1480,7 +1719,7 @@ pub fn build_v2_fast_callees_from_summaries_full(
                                 eg |= caller_mask;
                             }
                         }
-                        for &(dep_va, _, caller_mask) in &s.ret_escape_deps {
+                        for &(dep_va, _, _, caller_mask) in &s.ret_escape_deps {
                             if dep_va == tva {
                                 eg |= caller_mask;
                             }
@@ -1604,8 +1843,11 @@ pub fn build_v2_fast_callees_from_summaries_full(
                         add_eg |= caller_mask;
                     }
                 }
-                for &(tva, out_g, caller_mask) in &s.ret_escape_deps {
-                    if active.contains(&tva) && mod_gprs[&tva].contains(&out_g) {
+                for &(tva, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+                    if active.contains(&tva)
+                        && mod_gprs[&tva].contains(&out_g)
+                        && opt_arg_g.map_or(true, |ag| need_gprs[&tva].contains(&ag))
+                    {
                         add_eg |= caller_mask;
                     }
                 }

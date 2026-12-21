@@ -2643,9 +2643,12 @@ pub fn lift_function_with_rodata(
                         .iter()
                         .map(|&g| (g, builder.read_gpr_full(g)))
                         .collect();
+                    // Unknown #151: Include any XMM already read OR written (`cur_xmm`), not just
+                    // `written_xmms`, so pass-through FP arguments (e.g. `stbtt__tesselate_curve`
+                    // forwarding `xmm2`/`xmm3` unmodified to its recursive call) are never dropped.
                     let in_xmms: Vec<(Xmm, ValueId)> = Xmm::ALL
                         .iter()
-                        .filter(|&&x| builder.written_xmms.contains(&x))
+                        .filter(|&&x| builder.written_xmms.contains(&x) || builder.cur_xmm.contains_key(&x))
                         .map(|&x| (x, builder.read_xmm(x)))
                         .collect();
                     let call_tok = if matches!(
