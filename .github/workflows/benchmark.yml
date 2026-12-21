@@ -2,7 +2,8 @@ name: AOT Benchmark (matrix across backends, TSO modes, ISA profiles, and dual-s
 
 # Benchmarks a Windows test .exe across valid combinations of:
 #   - backends: `aot-jit`, `llvm` (v1), `v2` (aot-llvmv2)
-#   - TSO modes: `strict` and `relaxed` (both run in the same workflow execution)
+#   - TSO modes: `strict` and `relaxed` (both run in the same workflow execution),
+#     plus `selective` and `selective-store-release` on `v2`
 #   - strict-only variants:
 #       - `android-2020` (`--target-profile=android-2020`) on `llvm` and `v2`
 #       - `android-2022` (`--target-profile=android-2022`) on `llvm` and `v2`
@@ -81,6 +82,8 @@ env:
     aot-llvm-O2-strict-android2024
     aot-llvmv2-O2-strict
     aot-llvmv2-O2-relaxed
+    aot-llvmv2-O2-selective
+    aot-llvmv2-O2-selective-store-release
     aot-llvmv2-O2-strict-android2020
     aot-llvmv2-O2-strict-android2022
     aot-llvmv2-O2-strict-android2024
@@ -264,6 +267,18 @@ jobs:
             backend: v2
             opt_level: 2
             tso_mode: relaxed
+            target_profile: generic
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-selective
+            backend: v2
+            opt_level: 2
+            tso_mode: selective
+            target_profile: generic
+            extra_flags: ""
+          - mode: aot-llvmv2-O2-selective-store-release
+            backend: v2
+            opt_level: 2
+            tso_mode: selective-store-release
             target_profile: generic
             extra_flags: ""
           - mode: aot-llvmv2-O2-strict-android2020
@@ -680,6 +695,10 @@ jobs:
               ("aot-jit-strict", "aot-jit-relaxed"),
               ("aot-llvm-O2-strict", "aot-llvm-O2-relaxed"),
               ("aot-llvmv2-O2-strict", "aot-llvmv2-O2-relaxed"),
+              ("aot-llvmv2-O2-selective", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-selective", "aot-llvmv2-O2-relaxed"),
+              ("aot-llvmv2-O2-selective-store-release", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-selective-store-release", "aot-llvmv2-O2-relaxed"),
           ]
           for num, den in pairs:
               nm, dm = med(num), med(den)
