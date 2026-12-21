@@ -143,20 +143,35 @@ impl InlineMemOp {
                 "define internal fastcc i64 @__c86_inline_memcpy(i64 %dst, i64 %src, i64 %len) noinline nounwind uwtable \"no-builtins\" {\n",
                 "entry:\n",
                 "  %z = icmp eq i64 %len, 0\n",
-                "  br i1 %z, label %done, label %loop.pre\n",
-                "loop.pre:\n",
+                "  %eq = icmp eq i64 %dst, %src\n",
+                "  %skip = or i1 %z, %eq\n",
+                "  br i1 %skip, label %done, label %chk\n",
+                "chk:\n",
                 "  %dp = inttoptr i64 %dst to ptr\n",
                 "  %sp = inttoptr i64 %src to ptr\n",
-                "  br label %loop\n",
-                "loop:\n",
-                "  %i = phi i64 [ 0, %loop.pre ], [ %i1, %loop ]\n",
-                "  %sp_i = getelementptr inbounds i8, ptr %sp, i64 %i\n",
-                "  %b = load i8, ptr %sp_i, align 1\n",
-                "  %dp_i = getelementptr inbounds i8, ptr %dp, i64 %i\n",
-                "  store i8 %b, ptr %dp_i, align 1\n",
-                "  %i1 = add nuw i64 %i, 1\n",
-                "  %c = icmp ult i64 %i1, %len\n",
-                "  br i1 %c, label %loop, label %done\n",
+                "  %gt = icmp ugt i64 %dst, %src\n",
+                "  %diff = sub i64 %dst, %src\n",
+                "  %ov = icmp ult i64 %diff, %len\n",
+                "  %bwd = and i1 %gt, %ov\n",
+                "  br i1 %bwd, label %bwd.loop, label %fwd.loop\n",
+                "fwd.loop:\n",
+                "  %fi = phi i64 [ 0, %chk ], [ %fi1, %fwd.loop ]\n",
+                "  %fsp = getelementptr inbounds i8, ptr %sp, i64 %fi\n",
+                "  %fb = load i8, ptr %fsp, align 1\n",
+                "  %fdp = getelementptr inbounds i8, ptr %dp, i64 %fi\n",
+                "  store i8 %fb, ptr %fdp, align 1\n",
+                "  %fi1 = add nuw i64 %fi, 1\n",
+                "  %fc = icmp ult i64 %fi1, %len\n",
+                "  br i1 %fc, label %fwd.loop, label %done\n",
+                "bwd.loop:\n",
+                "  %bi = phi i64 [ %len, %chk ], [ %bi1, %bwd.loop ]\n",
+                "  %bi1 = sub nuw i64 %bi, 1\n",
+                "  %bsp = getelementptr inbounds i8, ptr %sp, i64 %bi1\n",
+                "  %bb = load i8, ptr %bsp, align 1\n",
+                "  %bdp = getelementptr inbounds i8, ptr %dp, i64 %bi1\n",
+                "  store i8 %bb, ptr %bdp, align 1\n",
+                "  %bc = icmp ne i64 %bi1, 0\n",
+                "  br i1 %bc, label %bwd.loop, label %done\n",
                 "done:\n",
                 "  ret i64 %dst\n",
                 "}\n",
@@ -612,9 +627,11 @@ fn compute_omitted_v2_entry_vals(
     func: &X86Function,
     sig: &V2FastCallee,
     v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
+    inline_memop_toks: &BTreeSet<ValueId>,
 ) -> BTreeSet<ValueId> {
     let mut omitted: BTreeSet<ValueId> = BTreeSet::new();
     let mut call_direct_info: BTreeMap<ValueId, (u64, &[(Gpr, ValueId)], &[(Xmm, ValueId)])> = BTreeMap::new();
+    let mut call_ext_info: BTreeMap<ValueId, (&[(Gpr, ValueId)], &[(Xmm, ValueId)])> = BTreeMap::new();
     for b in &func.blocks {
         for inst in &b.insts {
             if let Some(dst) = inst.dst {
@@ -627,6 +644,9 @@ fn compute_omitted_v2_entry_vals(
                     }
                     X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
                         call_direct_info.insert(dst, (*target_va, in_gprs.as_slice(), in_xmms.as_slice()));
+                    }
+                    X86Op::CallExternal { deopt, in_xmms, .. } if inline_memop_toks.contains(&dst) => {
+                        call_ext_info.insert(dst, (deopt.live_gprs.as_slice(), in_xmms.as_slice()));
                     }
                     _ => {}
                 }
@@ -670,26 +690,52 @@ fn compute_omitted_v2_entry_vals(
                     X86Op::Copy(_, src) => omitted.contains(src),
                     X86Op::CallResultGpr { call_id, gpr } => {
                         if let Some(&(target_va, in_gprs, _)) = call_direct_info.get(call_id) {
-                            v2_fast_callees.get(&target_va).map_or(false, |callee| {
+                            if let Some(callee) = v2_fast_callees.get(&target_va) {
                                 !callee.out_gprs.contains(gpr)
                                     && in_gprs
                                         .iter()
                                         .find(|(g, _)| g == gpr)
                                         .map_or(false, |(_, v)| omitted.contains(v))
-                            })
+                            } else if inline_memop_toks.contains(call_id) {
+                                *gpr != Gpr::Rax
+                                    && in_gprs
+                                        .iter()
+                                        .find(|(g, _)| g == gpr)
+                                        .map_or(false, |(_, v)| omitted.contains(v))
+                            } else {
+                                false
+                            }
+                        } else if let Some(&(in_gprs, _)) = call_ext_info.get(call_id) {
+                            *gpr != Gpr::Rax
+                                && in_gprs
+                                    .iter()
+                                    .find(|(g, _)| g == gpr)
+                                    .map_or(false, |(_, v)| omitted.contains(v))
                         } else {
                             false
                         }
                     }
                     X86Op::CallResultXmm { call_id, xmm } => {
                         if let Some(&(target_va, _, in_xmms)) = call_direct_info.get(call_id) {
-                            v2_fast_callees.get(&target_va).map_or(false, |callee| {
+                            if let Some(callee) = v2_fast_callees.get(&target_va) {
                                 !callee.out_xmms.contains(xmm)
                                     && in_xmms
                                         .iter()
                                         .find(|(x, _)| x == xmm)
                                         .map_or(false, |(_, v)| omitted.contains(v))
-                            })
+                            } else if inline_memop_toks.contains(call_id) {
+                                in_xmms
+                                    .iter()
+                                    .find(|(x, _)| x == xmm)
+                                    .map_or(false, |(_, v)| omitted.contains(v))
+                            } else {
+                                false
+                            }
+                        } else if let Some(&(_, in_xmms)) = call_ext_info.get(call_id) {
+                            in_xmms
+                                .iter()
+                                .find(|(x, _)| x == xmm)
+                                .map_or(false, |(_, v)| omitted.contains(v))
                         } else {
                             false
                         }
@@ -1675,15 +1721,6 @@ fn emit_ir_impl(
         EmitMode::V2FastInner { sig } => Some(sig),
         _ => None,
     };
-    let omitted_v2_entry_vals: BTreeSet<ValueId> = match v2_inner_sig {
-        Some(sig) => compute_omitted_v2_entry_vals(func, sig, v2_fast_callees),
-        None => BTreeSet::new(),
-    };
-    let (call_needed_gprs, call_needed_xmms) = if v2_inner_sig.is_some() {
-        compute_call_needed_results(func)
-    } else {
-        (BTreeMap::new(), BTreeMap::new())
-    };
     let rip_iat_load_va: BTreeMap<ValueId, u64> = if !opts.memop_targets.is_empty() {
         let mut map = BTreeMap::new();
         for b in &func.blocks {
@@ -1708,6 +1745,46 @@ fn emit_ir_impl(
         map
     } else {
         BTreeMap::new()
+    };
+    // Unknown #150: Single source of truth for which CallDirect / CallExternal instructions
+    // lower to freestanding `@__c86_inline_{memcpy,memset,memmove}`. Shared identically across
+    // StateSync, compute_omitted_v2_entry_vals, and IR emission so StateSync never falsely
+    // treats inline memops as `%state`-flushing external calls.
+    let mut inline_memop_calls: BTreeMap<ValueId, InlineMemOp> = BTreeMap::new();
+    if !opts.memop_targets.is_empty() && !opts.single_thread_guarded {
+        for b in &func.blocks {
+            for inst in &b.insts {
+                let Some(tok) = inst.dst else { continue };
+                if opts.eh_spec.as_ref().and_then(|e| e.find_site(inst.guest_rip)).is_some() {
+                    continue;
+                }
+                match &inst.op {
+                    X86Op::CallDirect { target_va, .. } => {
+                        if !v2_fast_callees.contains_key(target_va) {
+                            if let Some(&memop) = opts.memop_targets.get(target_va) {
+                                inline_memop_calls.insert(tok, memop);
+                            }
+                        }
+                    }
+                    X86Op::CallExternal { target, .. } => {
+                        if let Some(&memop) = rip_iat_load_va.get(target).and_then(|va| opts.memop_targets.get(va)) {
+                            inline_memop_calls.insert(tok, memop);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let inline_memop_toks: BTreeSet<ValueId> = inline_memop_calls.keys().copied().collect();
+    let omitted_v2_entry_vals: BTreeSet<ValueId> = match v2_inner_sig {
+        Some(sig) => compute_omitted_v2_entry_vals(func, sig, v2_fast_callees, &inline_memop_toks),
+        None => BTreeSet::new(),
+    };
+    let (call_needed_gprs, call_needed_xmms) = if v2_inner_sig.is_some() {
+        compute_call_needed_results(func)
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
     };
 
     // Precompute each block's LLVM exit label so PHI nodes match predecessors even
@@ -1802,11 +1879,11 @@ fn emit_ir_impl(
 
     let is_guest_context = matches!(mode, EmitMode::GuestContext { .. });
     let block_entry_sync = if has_state_ptr {
-        state_sync::compute_block_entry_sync(func, is_guest_context, v2_fast_callees)
+        state_sync::compute_block_entry_sync(func, is_guest_context, v2_fast_callees, &inline_memop_toks)
     } else {
         BTreeMap::new()
     };
-    let mut sync_calls = state_sync::StateSyncCalls::build(func, v2_fast_callees);
+    let mut sync_calls = state_sync::StateSyncCalls::build(func, v2_fast_callees, &inline_memop_toks);
 
     // Pre-scan flag_phis: map each predecessor block -> list of (phi_dst, incoming_tok)
     // to materialize right before that predecessor's terminator, and pre-register all
@@ -4458,11 +4535,7 @@ fn emit_ir_impl(
                                 pre_xmms,
                             },
                         );
-                    } else if let Some(&memop) = (!opts.single_thread_guarded
-                        && opts.eh_spec.as_ref().and_then(|e| e.find_site(inst.guest_rip)).is_none())
-                        .then(|| opts.memop_targets.get(target_va))
-                        .flatten()
-                    {
+                    } else if let Some(&memop) = inline_memop_calls.get(&tok) {
                         let rcx_v = in_gprs.iter().find(|(g, _)| *g == Gpr::Rcx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
                         let rdx_v = in_gprs.iter().find(|(g, _)| *g == Gpr::Rdx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
                         let r8_v = in_gprs.iter().find(|(g, _)| *g == Gpr::R8).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
@@ -4634,11 +4707,7 @@ fn emit_ir_impl(
                 }
                 X86Op::CallExternal { target, next_rip, deopt, in_xmms } => {
                     let tok = inst.dst.unwrap();
-                    if let Some(&memop) = (!opts.single_thread_guarded
-                        && opts.eh_spec.as_ref().and_then(|e| e.find_site(inst.guest_rip)).is_none())
-                        .then(|| rip_iat_load_va.get(target).and_then(|va| opts.memop_targets.get(va)))
-                        .flatten()
-                    {
+                    if let Some(&memop) = inline_memop_calls.get(&tok) {
                         let rcx_v = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rcx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
                         let rdx_v = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rdx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
                         let r8_v = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::R8).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
@@ -4669,11 +4738,9 @@ fn emit_ir_impl(
                                 pre_xmms,
                             },
                         );
-                        continue;
-                    }
-                    if !has_state_ptr {
+                    } else if !has_state_ptr {
                         return Err(EmitError::UnsupportedOp("CallExternal requires %state".to_string()));
-                    }
+                    } else {
                     em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
                     let rsp_pre = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rsp).map(|(_, v)| *v).unwrap();
                     let rsp_call = em.next_tmp();
@@ -4807,6 +4874,7 @@ fn emit_ir_impl(
                         em.call_sources.insert(tok, CallResultSource::FromCapturedState { gprs: cap_gprs, xmms: cap_xmms });
                     } else {
                         em.call_sources.insert(tok, CallResultSource::FromState);
+                    }
                     }
                 }
                 X86Op::CallResultGpr { call_id, gpr } => {
@@ -6174,4 +6242,46 @@ WITH_EH:
         assert_zero_forbidden_ec_regs(&disasm);
     }
 
+
+    #[test]
+    fn unknown150_inline_memop_preserves_unsynced_state_for_subsequent_ext_call() {
+        // Reproduces Unknown #150 (zstd BMK_benchFunction & KittyToy 0x3a0fe0 crash):
+        //   mov rbx, rcx            (modify callee-saved rbx -> now UNSYNCED vs %state.rbx!)
+        //   call rel32(memset)      (lowered to @__c86_inline_memset, does NOT write %state)
+        //   call rel32(ext_fn)      (lowered to @__c86_ext_call -> MUST flush rbx to %state.rbx!)
+        //   mov rax, rbx            (uses post-ext_call rbx reloaded from %state.rbx)
+        //   ret
+        let code: &[u8] = &[
+            0x48, 0x89, 0xcb,                   // mov rbx, rcx
+            0xe8, 0x00, 0x10, 0x00, 0x00,       // call +0x1000 (memset)
+            0xe8, 0x00, 0x20, 0x00, 0x00,       // call +0x2000 (external fn)
+            0x48, 0x89, 0xd8,                   // mov rax, rbx
+            0xc3,                               // ret
+        ];
+        let entry_va = 0x140040000u64;
+        let memset_va = entry_va + 3 + 5 + 0x1000;
+        let mut func = lift_function("u150_memop_then_ext", entry_va, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let mut opts = EmitOptions::default();
+        opts.memop_targets.insert(memset_va, InlineMemOp::Memset);
+        let (ir, _intr, _deopt) = emit_guest_context_function_ir_with_callees(
+            &func, "u150_memop_then_ext", &opts, false, &BTreeMap::new(),
+        ).expect("emit");
+        assert!(ir.contains("@__c86_inline_memset"), "must inline memset:
+{ir}");
+        assert!(ir.contains("@__c86_ext_call"), "must call @__c86_ext_call for second call:
+{ir}");
+        // Between @__c86_inline_memset and @__c86_ext_call, %state.rbx (slot 3 = gep i64, ptr %state, i64 3)
+        // MUST be stored so @__c86_ext_call does not reload stale pre-prologue %state.rbx!
+        let pos_memset = ir.find("@__c86_inline_memset(").expect("memset call");
+        let pos_ext = ir.find("@__c86_ext_call(").expect("ext_call");
+        assert!(pos_memset < pos_ext);
+        let between = &ir[pos_memset..pos_ext];
+        assert!(
+            between.contains("getelementptr inbounds i64, ptr %state, i64 3"),
+            "Unknown #150: modified rbx MUST be flushed to %state slot 3 before @__c86_ext_call after inline memset!
+Between calls:
+{between}"
+        );
+    }
 }
