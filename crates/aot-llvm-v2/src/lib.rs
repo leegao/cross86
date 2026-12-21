@@ -23,6 +23,11 @@ use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+thread_local! {
+    static TLS_SMT_CACHE: std::cell::RefCell<aot_x86_ir::passes::tso_smt::SmtScheduleCache> =
+        std::cell::RefCell::new(aot_x86_ir::passes::tso_smt::SmtScheduleCache::new());
+}
+
 use aot_x86_ir::{
     AddrExpr, AluKind, BitOpKind, BlockId, DeoptState, FenceKind, FlagTokenId,
     FpBinOp, FpWidth, Gpr, MemOrder, MemProvenance, MemType, Terminator, ValueId, VecBitOp,
@@ -551,6 +556,76 @@ pub fn emit_guest_context_function_ir_with_callees(
     }
 }
 
+/// Unknown #137: Builds a deduplicated `cold noinline` slow-path tail thunk for cross-page
+/// `_v2fast` calls when `smc_epoch != 0`. Keyed ONLY by `(out_gprs, out_xmms)` (~5-10 unique
+/// shapes across an entire binary!) so every callsite shares the exact same `cold noinline`
+/// return-address push + `@__c86_ext_call` + output-reload epilogue without exploding thunk
+/// count across `in_gpr` subsets, while still marking the caller's `smc_slow` block cold for
+/// LLVM `BranchProbabilityInfo` and register allocation.
+fn build_smc_slow_thunk_ir(
+    out_gprs: &[Gpr],
+    out_xmms: &[Xmm],
+    rty: &str,
+) -> (String, String) {
+    let mut sig = String::from("og");
+    for &g in out_gprs {
+        let _ = write!(sig, "_{}", g as u8);
+    }
+    sig.push_str("_ox");
+    for &x in out_xmms {
+        let _ = write!(sig, "_{}", x.0);
+    }
+    let sym = format!("@__c86_v2_smc_slow_{sig}");
+
+    let mut ir = String::new();
+    let _ = writeln!(
+        ir,
+        "define internal fastcc {rty} {sym}(ptr %state, i64 %tgt, i64 %ra, i64 %rsp_call) cold noinline uwtable \"no-builtins\" {{"
+    );
+    let _ = writeln!(ir, "entry:");
+    let _ = writeln!(ir, "  %ra_p = inttoptr i64 %rsp_call to ptr");
+    let _ = writeln!(ir, "  store i64 %ra, ptr %ra_p, align 8");
+    let _ = writeln!(ir, "  %p_rsp = getelementptr inbounds i64, ptr %state, i64 {}", Gpr::Rsp as u8);
+    let _ = writeln!(ir, "  store i64 %rsp_call, ptr %p_rsp, align 8");
+    let _ = writeln!(ir, "  call void @__c86_ext_call(i64 %tgt, ptr %state)");
+    let n_outs = out_gprs.len() + out_xmms.len();
+    if n_outs == 0 {
+        let _ = writeln!(ir, "  ret void");
+    } else if n_outs == 1 {
+        if let Some(&og) = out_gprs.first() {
+            let _ = writeln!(ir, "  %po0 = getelementptr inbounds i64, ptr %state, i64 {}", og as u8);
+            let _ = writeln!(ir, "  %rv = load i64, ptr %po0, align 8");
+            let _ = writeln!(ir, "  ret i64 %rv");
+        } else if let Some(&ox) = out_xmms.first() {
+            let _ = writeln!(ir, "  %po0 = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + ox.0 as usize);
+            let _ = writeln!(ir, "  %rv = load <2 x i64>, ptr %po0, align 16");
+            let _ = writeln!(ir, "  ret <2 x i64> %rv");
+        }
+    } else {
+        let mut acc = "undef".to_string();
+        let mut fidx = 0usize;
+        for &og in out_gprs {
+            let _ = writeln!(ir, "  %po{fidx} = getelementptr inbounds i64, ptr %state, i64 {}", og as u8);
+            let _ = writeln!(ir, "  %vo{fidx} = load i64, ptr %po{fidx}, align 8");
+            let next_acc = format!("%acc{fidx}");
+            let _ = writeln!(ir, "  {next_acc} = insertvalue {rty} {acc}, i64 %vo{fidx}, {fidx}");
+            acc = next_acc;
+            fidx += 1;
+        }
+        for &ox in out_xmms {
+            let _ = writeln!(ir, "  %po{fidx} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + ox.0 as usize);
+            let _ = writeln!(ir, "  %vo{fidx} = load <2 x i64>, ptr %po{fidx}, align 16");
+            let next_acc = format!("%acc{fidx}");
+            let _ = writeln!(ir, "  {next_acc} = insertvalue {rty} {acc}, <2 x i64> %vo{fidx}, {fidx}");
+            acc = next_acc;
+            fidx += 1;
+        }
+        let _ = writeln!(ir, "  ret {rty} {acc}");
+    }
+    let _ = writeln!(ir, "}}");
+    (sym, ir)
+}
+
 fn emit_ir_impl(
     func: &X86Function,
     opts: &EmitOptions,
@@ -789,6 +864,7 @@ fn emit_ir_impl(
 
     let caller_page_span = fast_abi::function_guest_page_span(func);
     let mut uses_gs = false;
+    let mut uses_smc_guard = false;
     let mut rip_rel_count: usize = 0;
     for b in &func.blocks {
         for inst in &b.insts {
@@ -803,6 +879,7 @@ fn emit_ir_impl(
                             callee.guest_page_span(),
                         );
                         if cross_page && !opts.allow_cross_page_v2_inlining {
+                            uses_smc_guard = true;
                             rip_rel_count += 2;
                         }
                     } else {
@@ -1049,7 +1126,21 @@ fn emit_ir_impl(
         }
     }
 
-    let tso_plan = aot_x86_ir::passes::tso_delay_set::analyze(func, opts.features.contains("+rcpc-immo"));
+    let has_rcpc_immo = opts.features.contains("+rcpc-immo");
+    let has_lse2 = opts.features.contains("+lse2");
+    let align_map = aot_x86_ir::passes::align_provenance::analyze(func);
+    let tier4_plan = aot_x86_ir::passes::tso_delay_set::analyze_with_align(func, &align_map, has_rcpc_immo, has_lse2);
+    let tso_plan = TLS_SMT_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        aot_x86_ir::passes::tso_smt::refine_barrier_plan(
+            func,
+            &align_map,
+            &tier4_plan,
+            has_rcpc_immo,
+            has_lse2,
+            &mut cache,
+        )
+    });
     for b in &func.blocks {
         let mut cur_sync = block_entry_sync.get(&b.id).cloned().unwrap_or_default();
         let mut local_split_idx = 0usize;
@@ -1062,6 +1153,11 @@ fn emit_ir_impl(
             if uses_rip_rel {
                 let _ = writeln!(em.ir, "  %p_sl = getelementptr inbounds i64, ptr %state, i64 21");
                 let _ = writeln!(em.ir, "  %image_slide = load i64, ptr %p_sl, align 8");
+            }
+            if uses_smc_guard {
+                let _ = writeln!(em.ir, "  %p_smc = getelementptr inbounds i64, ptr %state, i64 23");
+                let _ = writeln!(em.ir, "  %smc_ptr_i = load i64, ptr %p_smc, align 8");
+                let _ = writeln!(em.ir, "  %smc_has = icmp ne i64 %smc_ptr_i, 0");
             }
         }
         if b.id == BlockId(0) {
@@ -1676,8 +1772,12 @@ fn emit_ir_impl(
                                 );
                             }
                             MemOrder::TsoAcquire => {
-                                let allow_atomic = *ty == MemType::I8
-                                    || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                                let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                    *ty,
+                                    align_map.inst_addr_align(b.id, inst_idx),
+                                    has_rcpc_immo,
+                                    has_lse2,
+                                );
                                 if allow_atomic {
                                     let _ = writeln!(
                                         em.ir,
@@ -1699,8 +1799,12 @@ fn emit_ir_impl(
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
-                                let allow_atomic = *ty == MemType::I8
-                                    || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                                let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                    *ty,
+                                    align_map.inst_addr_align(b.id, inst_idx),
+                                    has_rcpc_immo,
+                                    has_lse2,
+                                );
                                 if allow_atomic {
                                     let _ = writeln!(
                                         em.ir,
@@ -1736,8 +1840,12 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            let allow_atomic = *ty == MemType::I8
-                                || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                            let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                *ty,
+                                align_map.inst_addr_align(b.id, inst_idx),
+                                has_rcpc_immo,
+                                has_lse2,
+                            );
                             if allow_atomic {
                                 let _ = writeln!(
                                     em.ir,
@@ -1761,8 +1869,12 @@ fn emit_ir_impl(
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            let allow_atomic = *ty == MemType::I8
-                                || (*ty != MemType::V128 && opts.features.contains("+rcpc-immo"));
+                            let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                *ty,
+                                align_map.inst_addr_align(b.id, inst_idx),
+                                has_rcpc_immo,
+                                has_lse2,
+                            );
                             if allow_atomic {
                                 let _ = writeln!(
                                     em.ir,
@@ -2423,7 +2535,13 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1{inv}");
                             }
                             MemOrder::TsoAcquire => {
-                                if opts.features.contains("+rcpc-immo") {
+                                let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
+                                if aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                    fp_mty,
+                                    align_map.inst_addr_align(b.id, inst_idx),
+                                    has_rcpc_immo,
+                                    has_lse2,
+                                ) {
                                     let raw = em.next_tmp();
                                     let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
                                     let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
@@ -2435,7 +2553,13 @@ fn emit_ir_impl(
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
-                                if opts.features.contains("+rcpc-immo") {
+                                let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
+                                if aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                    fp_mty,
+                                    align_map.inst_addr_align(b.id, inst_idx),
+                                    has_rcpc_immo,
+                                    has_lse2,
+                                ) {
                                     let raw = em.next_tmp();
                                     let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} seq_cst, align {align}");
                                     let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
@@ -2472,7 +2596,13 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            if opts.features.contains("+rcpc-immo") {
+                            let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
+                            if aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                fp_mty,
+                                align_map.inst_addr_align(b.id, inst_idx),
+                                has_rcpc_immo,
+                                has_lse2,
+                            ) {
                                 let raw = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
                                 let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
@@ -2490,7 +2620,13 @@ fn emit_ir_impl(
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            if opts.features.contains("+rcpc-immo") {
+                            let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
+                            if aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                fp_mty,
+                                align_map.inst_addr_align(b.id, inst_idx),
+                                has_rcpc_immo,
+                                has_lse2,
+                            ) {
                                 let raw = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
                                 let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} seq_cst, align {align}");
@@ -3182,21 +3318,14 @@ fn emit_ir_impl(
                             let chk_lbl = format!("smc_chk_{smc_tag}");
                             let fast_lbl = format!("smc_fast_{smc_tag}");
                             let slow_lbl = format!("smc_slow_{smc_tag}");
-                            let slow_ret_lbl = format!("smc_slow_ret_{smc_tag}");
 
-                            let smc_slot = em.next_tmp();
-                            let smc_ptr_i = em.next_tmp();
-                            let smc_has = em.next_tmp();
-                            let _ = writeln!(em.ir, "  {smc_slot} = getelementptr inbounds i64, ptr %state, i64 23");
-                            let _ = writeln!(em.ir, "  {smc_ptr_i} = load i64, ptr {smc_slot}, align 8");
-                            let _ = writeln!(em.ir, "  {smc_has} = icmp ne i64 {smc_ptr_i}, 0");
-                            let _ = writeln!(em.ir, "  br i1 {smc_has}, label %{chk_lbl}, label %{fast_lbl}");
+                            let _ = writeln!(em.ir, "  br i1 %smc_has, label %{chk_lbl}, label %{fast_lbl}");
 
                             let _ = writeln!(em.ir, "{chk_lbl}:");
                             let smc_p = em.next_tmp();
                             let smc_val = em.next_tmp();
                             let smc_ok = em.next_tmp();
-                            let _ = writeln!(em.ir, "  {smc_p} = inttoptr i64 {smc_ptr_i} to ptr");
+                            let _ = writeln!(em.ir, "  {smc_p} = inttoptr i64 %smc_ptr_i to ptr");
                             let _ = writeln!(em.ir, "  {smc_val} = load atomic i64, ptr {smc_p} monotonic, align 8");
                             let _ = writeln!(em.ir, "  {smc_ok} = icmp eq i64 {smc_val}, 0");
                             let _ = writeln!(em.ir, "  br i1 {smc_ok}, label %{fast_lbl}, label %{slow_lbl}");
@@ -3238,89 +3367,75 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  br label %{cont_lbl}");
                             }
 
-                            // Cold slow path: spill live args to %state and call @__c86_ext_call
+                            // Unknown #137: Spill modified regs to %state, then call shared per-output-shape
+                            // `cold noinline` tail thunk (only ~5-10 unique thunks per shard!).
                             let _ = writeln!(em.ir, "{slow_lbl}:");
-                            let ra_v = em.emit_rip_va(*next_rip);
-                            let ra_p = em.next_tmp();
-                            let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
-                            let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                             for &(g, v) in in_gprs {
-                                if g != Gpr::Rsp && (omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v)) {
+                                if g == Gpr::Rsp || omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v) {
                                     continue;
                                 }
-                                let slot = g as u8;
                                 let p = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
-                                if g == Gpr::Rsp {
-                                    let _ = writeln!(em.ir, "  store i64 {rsp_call}, ptr {p}, align 8");
-                                } else {
-                                    let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
-                                }
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
                             }
                             for &(x, v) in in_xmms {
                                 if omitted_v2_entry_vals.contains(&v) || cur_sync.get_xmm(x) == Some(v) {
                                     continue;
                                 }
-                                let slot = 12 + (x.0 as usize);
                                 let p = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
                                 let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
                             }
+                            let ra_v = em.emit_rip_va(*next_rip);
                             let tgt = em.emit_rip_va(*target_va);
-                            let slow_pred_lbl = if let Some(lpad_lbl) = &lpad_lbl_opt {
-                                let _ = writeln!(
-                                    em.ir,
-                                    "  invoke void @__c86_ext_call(i64 {tgt}, ptr %state) to label %{slow_ret_lbl} unwind label %{lpad_lbl}"
-                                );
-                                let _ = writeln!(em.ir, "{slow_ret_lbl}:");
-                                &slow_ret_lbl
+                            let thunk_args: Vec<String> = vec![
+                                "ptr %state".to_string(),
+                                format!("i64 {tgt}"),
+                                format!("i64 {ra_v}"),
+                                format!("i64 {rsp_call}"),
+                            ];
+                            let (thunk_sym, thunk_ir) = build_smc_slow_thunk_ir(
+                                &callee.out_gprs,
+                                &callee.out_xmms,
+                                &rty,
+                            );
+                            em.needed_intrinsics.insert(thunk_ir);
+                            if let Some(lpad_lbl) = &lpad_lbl_opt {
+                                if rty == "void" {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  invoke fastcc void {thunk_sym}({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        thunk_args.join(", ")
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {res_slow} = invoke fastcc {rty} {thunk_sym}({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
+                                        thunk_args.join(", ")
+                                    );
+                                }
                             } else {
-                                let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt}, ptr %state)");
-                                &slow_lbl
-                            };
-                            // Pack @__c86_ext_call outputs from %state into `rty`
-                            let n_outs = callee.out_gprs.len() + callee.out_xmms.len();
-                            if n_outs == 1 {
-                                if let Some(&og) = callee.out_gprs.first() {
-                                    let p = em.next_tmp();
-                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", og as u8);
-                                    let _ = writeln!(em.ir, "  {res_slow} = load i64, ptr {p}, align 8");
-                                } else if let Some(&ox) = callee.out_xmms.first() {
-                                    let p = em.next_tmp();
-                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + ox.0 as usize);
-                                    let _ = writeln!(em.ir, "  {res_slow} = load <2 x i64>, ptr {p}, align 16");
+                                if rty == "void" {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  call fastcc void {thunk_sym}({}) cold",
+                                        thunk_args.join(", ")
+                                    );
+                                } else {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {res_slow} = call fastcc {rty} {thunk_sym}({}) cold",
+                                        thunk_args.join(", ")
+                                    );
                                 }
-                            } else if n_outs > 1 {
-                                let mut acc = "undef".to_string();
-                                let mut fidx = 0usize;
-                                for &og in &callee.out_gprs {
-                                    let p = em.next_tmp();
-                                    let v = em.next_tmp();
-                                    let next_acc = if fidx + 1 == n_outs { res_slow.clone() } else { em.next_tmp() };
-                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", og as u8);
-                                    let _ = writeln!(em.ir, "  {v} = load i64, ptr {p}, align 8");
-                                    let _ = writeln!(em.ir, "  {next_acc} = insertvalue {rty} {acc}, i64 {v}, {fidx}");
-                                    acc = next_acc;
-                                    fidx += 1;
-                                }
-                                for &ox in &callee.out_xmms {
-                                    let p = em.next_tmp();
-                                    let v = em.next_tmp();
-                                    let next_acc = if fidx + 1 == n_outs { res_slow.clone() } else { em.next_tmp() };
-                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + ox.0 as usize);
-                                    let _ = writeln!(em.ir, "  {v} = load <2 x i64>, ptr {p}, align 16");
-                                    let _ = writeln!(em.ir, "  {next_acc} = insertvalue {rty} {acc}, <2 x i64> {v}, {fidx}");
-                                    acc = next_acc;
-                                    fidx += 1;
-                                }
+                                let _ = writeln!(em.ir, "  br label %{cont_lbl}");
                             }
-                            let _ = writeln!(em.ir, "  br label %{cont_lbl}");
 
                             let _ = writeln!(em.ir, "{cont_lbl}:");
                             if rty != "void" {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {res_var} = phi {rty} [ {res_fast}, %{fast_lbl} ], [ {res_slow}, %{slow_pred_lbl} ]"
+                                    "  {res_var} = phi {rty} [ {res_fast}, %{fast_lbl} ], [ {res_slow}, %{slow_lbl} ]"
                                 );
                             }
 
@@ -4218,9 +4333,13 @@ mod tests {
     /// to native ARMv8.4 `ldapur`/`stlur` with 0 forbidden ARM64EC registers.
     #[test]
     fn layer5_tso_rcpc2_emits_ldapur_stlur_with_zero_forbidden_regs() {
+        // Unknown #136: prove 8-byte alignment on rcx/rdx via `and rcx, -8` / `and rdx, -8`
+        // so RCPC2 `ldapur`/`stlur` are hardware-sound even without FEAT_LSE2.
         let code: &[u8] = &[
-            0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+0x10] (heap acquire load with imm offset)
-            0x48, 0x89, 0x42, 0x18, // mov [rdx+0x18], rax (heap release store with imm offset)
+            0x48, 0x83, 0xe1, 0xf8, // and rcx, -8
+            0x48, 0x83, 0xe2, 0xf8, // and rdx, -8
+            0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+0x10] (proven 8B-aligned heap acquire load)
+            0x48, 0x89, 0x42, 0x18, // mov [rdx+0x18], rax (proven 8B-aligned heap release store)
             0xc3, // ret
         ];
         let mut func =
@@ -4242,6 +4361,55 @@ mod tests {
         #[cfg(not(target_arch = "aarch64"))]
         assert!(!host_supports_rcpc2(), "x86_64 host must never report RCPC2");
     }
+    /// Unknown #136 regression: unaligned/unknown-alignment multi-byte heap pointers MUST NOT
+    /// emit `ldapur`/`stlur`/`ldar`/`stlr` on `android-2020` (no LSE2) or `android-2024` (LSE2,
+    /// where 16B-crossing faults); a 16B-granule-safe offset (+3, i32) emits `ldapur` ONLY with `+lse2`.
+    #[test]
+    fn unknown136_alignment_provenance_gates_rcpc2_and_lse2_soundly() {
+        // 1. Unknown-alignment heap pointers -> MUST fall back to ldr/str + dmb on BOTH profiles.
+        let unaligned_code: &[u8] = &[
+            0x48, 0x8b, 0x41, 0x10, // mov rax, [rcx+0x10]
+            0x48, 0x89, 0x42, 0x18, // mov [rdx+0x18], rax
+            0xc3, // ret
+        ];
+        let mut func = lift_function("u136_unaligned", 0x140008100, unaligned_code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        for feats in ["+lse,+rcpc,+rcpc-immo", "+lse,+lse2,+rcpc,+rcpc-immo"] {
+            let opts = EmitOptions { features: feats.to_string(), ..Default::default() };
+            let (_ir, obj) = compile_function_arm64ec(&func, &opts).expect("compile");
+            let disasm = disassemble_coff(&obj, "u136_unaligned");
+            assert_zero_forbidden_ec_regs(&disasm);
+            assert!(
+                !disasm.contains("ldapur") && !disasm.contains("stlur") && !disasm.contains("ldar") && !disasm.contains("stlr"),
+                "unknown-alignment heap access MUST NOT emit faulting atomic load/store under {feats}:\n{disasm}"
+            );
+        }
+
+        // 2. 16B-aligned pointer + offset 3 (i32: bytes 3..7 within 16B granule):
+        //    android-2020 (no LSE2) -> MUST fall back; android-2024 (+lse2) -> emits `ldapur`!
+        let granule_code: &[u8] = &[
+            0x48, 0x83, 0xe1, 0xf0, // and rcx, -16
+            0x8b, 0x41, 0x03,       // mov eax, [rcx+3]
+            0xc3,                   // ret
+        ];
+        let mut gfunc = lift_function("u136_granule", 0x140008200, granule_code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut gfunc, &TsoConfig::default());
+        let (_ir20, obj20) = compile_function_arm64ec(&gfunc, &EmitOptions {
+            features: "+lse,+rcpc,+rcpc-immo".to_string(),
+            ..Default::default()
+        }).expect("compile android-2020");
+        let dis20 = disassemble_coff(&obj20, "u136_granule");
+        assert!(!dis20.contains("ldapur") && !dis20.contains("ldar"), "android-2020 without LSE2 must not emit ldapur on +3 offset:\n{dis20}");
+
+        let (_ir24, obj24) = compile_function_arm64ec(&gfunc, &EmitOptions {
+            features: "+lse,+lse2,+rcpc,+rcpc-immo".to_string(),
+            ..Default::default()
+        }).expect("compile android-2024");
+        let dis24 = disassemble_coff(&obj24, "u136_granule");
+        assert_zero_forbidden_ec_regs(&dis24);
+        assert!(dis24.contains("ldapur"), "android-2024 with LSE2 should emit ldapur on 16B-granule-safe +3 offset:\n{dis24}");
+    }
+
 
     /// Phase 5.3 end-to-end: static-depth SSA `double` x87 FPU modeling compiles
     /// `fld dword; fsqrt; fadd qword; fchs; fstp qword; ret` directly to native
@@ -4490,7 +4658,7 @@ WITH_EH:
         let opts = EmitOptions::default();
 
         let (ir_same, _, _) = emit_guest_context_function_ir_with_callees(&caller_same, "caller_same", &opts, true, &fast_map).unwrap();
-        let (ir_cross, _, _) = emit_guest_context_function_ir_with_callees(&caller_cross, "caller_cross", &opts, true, &fast_map).unwrap();
+        let (ir_cross, intr_cross, _) = emit_guest_context_function_ir_with_callees(&caller_cross, "caller_cross", &opts, true, &fast_map).unwrap();
 
         let same_call_line = ir_same.lines().find(|l| l.contains("@\"#callee_same_v2\"")).expect("same-page fast call");
         let cross_call_line = ir_cross.lines().find(|l| l.contains("@\"#callee_cross_v2\"")).expect("cross-page fast call");
@@ -4501,7 +4669,9 @@ WITH_EH:
         // same-page call must NOT emit the smc_epoch guard.
         assert!(!ir_same.contains("smc_chk_"), "same-page _v2 call should not emit smc_epoch guard");
         assert!(ir_cross.contains("smc_chk_"), "cross-page _v2 call MUST emit smc_epoch guard (Unknown #133C)");
-        assert!(ir_cross.contains("call void @__c86_ext_call"), "cross-page _v2 call MUST emit cold @__c86_ext_call fallback (Unknown #133C)");
+        assert!(ir_cross.contains("@__c86_v2_smc_slow_") && ir_cross.contains(") cold"), "cross-page _v2 call MUST emit outlined cold smc_slow thunk call (Unknown #137)");
+        let thunk_def = intr_cross.iter().find(|d| d.contains("@__c86_v2_smc_slow_") && d.contains("cold noinline")).expect("outlined cold noinline smc_slow thunk definition (Unknown #137)");
+        assert!(thunk_def.contains("call void @__c86_ext_call"), "outlined smc_slow thunk MUST call @__c86_ext_call (Unknown #133C/#137)");
 
         // Verify both Android-2020 and Android-2024 feature sets compile cleanly through LLVM 21
         // with zero forbidden ARM64EC registers.
@@ -4511,6 +4681,12 @@ WITH_EH:
         let (ir_callee, _, _) = emit_guest_context_function_ir_with_callees(&callee_cross, "callee_cross", &opts, true, &fast_map).unwrap();
         full_ir.push_str(&ir_callee);
         full_ir.push_str(&ir_cross);
+        for d in &intr_cross {
+            if !d.starts_with("declare void @__c86_ext_call") {
+                full_ir.push_str(d);
+                full_ir.push('\n');
+            }
+        }
         for feats in ["+lse,+rcpc,+rcpc-immo", "+lse,+lse2,+rcpc,+rcpc-immo,+rcpc3"] {
             let mut popts = EmitOptions::default();
             popts.features = feats.to_string();

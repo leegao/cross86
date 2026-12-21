@@ -1,6 +1,7 @@
 //! Pre-LLVM optimization and analysis passes over `x86-SSA` IR (Phase 4.1, 4.3 & Phase 2A).
 
 pub mod addr_fold;
+pub mod align_provenance;
 pub mod dead_flags;
 pub mod fresh_alloc_provenance;
 pub mod phi_simplify;
@@ -8,6 +9,7 @@ pub mod rdata_provenance;
 pub mod stack_provenance;
 pub mod tso_delay_set;
 pub mod tso_relax;
+pub mod tso_smt;
 pub mod win64_flag_clobber;
 
 use std::collections::BTreeMap;
@@ -54,4 +56,7 @@ pub fn run_pipeline_with_full_context(
     fresh_alloc_provenance::run(func, allocators, callee_no_escape);
     rdata_provenance::run(func, rdata_ranges);
     tso_relax::run(func, tso_cfg);
+    if !tso_cfg.relaxed_tso && !tso_cfg.hardware_tso {
+        tso_smt::unroll_hot_self_loops_2x(func);
+    }
 }

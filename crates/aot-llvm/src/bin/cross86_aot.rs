@@ -1782,7 +1782,7 @@ fn append_dedup_v2_intrinsics(ir: &mut String, v2_intrinsics: &BTreeSet<String>)
         .map(str::to_string)
         .collect();
     for decl in v2_intrinsics {
-        if decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit") {
+        if decl.starts_with("declare ") && (decl.contains("@__c86_ext_call") || decl.contains("@__c86_deopt_exit")) {
             continue;
         }
         if decl == "declare i32 @__gxx_personality_seh0(...)" {

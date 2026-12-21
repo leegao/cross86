@@ -1005,6 +1005,7 @@ pub fn lift_function_with_rodata(
 
             match m {
                 Mnemonic::Nop
+                | Mnemonic::Pause
                 | Mnemonic::Prefetcht0
                 | Mnemonic::Prefetcht1
                 | Mnemonic::Prefetcht2

@@ -32,7 +32,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{BlockId, FenceKind, MemOrder, MemType, X86Function, X86Op};
+use crate::ir::{BlockId, FenceKind, FpWidth, MemOrder, MemType, X86Function, X86Op};
+use crate::passes::align_provenance::{self, AlignMap, can_use_rcpc2_atomic};
 
 /// Leading barrier required before a non-atomic `MemOrder::TsoRelease` store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub struct TsoBarrierPlan {
     /// Set of non-atomic `TsoAcquire` loads whose trailing `fence acquire` (`dmb ishld`)
     /// is provably subsumed by a guaranteed upcoming `dmb ish` on all outgoing paths.
     pub elided_load_acquires: BTreeSet<(BlockId, usize)>,
+    /// Ops that Tier 5 Bounded-SMT proved can safely lower as Plain (`ldr`/`str`)
+    /// instead of atomic (`ldapur`/`stlur`/`ldarb`/`stlrb`) because surrounding
+    /// dependencies/barriers already satisfy all required x86-TSO edges.
+    pub plain_override_ops: BTreeSet<(BlockId, usize)>,
     /// Summary counters for diagnostics and unit tests.
     pub stores_full: usize,
     pub stores_store_only: usize,
@@ -70,6 +75,10 @@ impl TsoBarrierPlan {
 
     pub fn elide_load_acquire(&self, bb: BlockId, inst_idx: usize) -> bool {
         self.elided_load_acquires.contains(&(bb, inst_idx))
+    }
+
+    pub fn force_plain(&self, bb: BlockId, inst_idx: usize) -> bool {
+        self.plain_override_ops.contains(&(bb, inst_idx))
     }
 }
 
@@ -97,16 +106,21 @@ impl FwdState {
     }
 }
 
-/// Returns `true` if `aot-llvm-v2` will lower a TSO access of `ty` as an atomic instruction
-/// (`ldarb`/`stlrb`, or `ldapur`/`stlur` when `has_rcpc_immo` is true) rather than a plain
-/// load/store + `dmb` fence.
-#[inline]
-fn lowers_to_atomic_insn(ty: MemType, has_rcpc_immo: bool) -> bool {
-    ty == MemType::I8 || (ty != MemType::V128 && has_rcpc_immo)
+/// Runs whole-CFG forward + backward TSO delay-set analysis on `func`
+/// (computes alignment provenance internally; assumes `has_lse2 = false`).
+pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
+    let align_map = align_provenance::analyze(func);
+    analyze_with_align(func, &align_map, has_rcpc_immo, false)
 }
 
-/// Runs whole-CFG forward + backward TSO delay-set analysis on `func`.
-pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
+/// Runs whole-CFG forward + backward TSO delay-set analysis using a precomputed
+/// `AlignMap` and explicit `has_rcpc_immo` / `has_lse2` feature flags (Unknown #136).
+pub fn analyze_with_align(
+    func: &X86Function,
+    align_map: &AlignMap,
+    has_rcpc_immo: bool,
+    has_lse2: bool,
+) -> TsoBarrierPlan {
     let mut plan = TsoBarrierPlan::default();
     if func.blocks.is_empty() {
         return plan;
@@ -123,14 +137,24 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
         }
     }
 
+    let is_atomic_inst = |bb: BlockId, idx: usize, ty: MemType| -> bool {
+        can_use_rcpc2_atomic(ty, align_map.inst_addr_align(bb, idx), has_rcpc_immo, has_lse2)
+    };
+    let fp_mem_ty = |fp_w: FpWidth| -> MemType {
+        match fp_w {
+            FpWidth::F32 => MemType::F32,
+            FpWidth::F64 => MemType::F64,
+        }
+    };
+
     // Helper: forward transfer for a single instruction.
-    let fwd_transfer = |op: &X86Op, state: FwdState| -> (FwdState, Option<StoreBarrier>) {
+    let fwd_transfer = |bb: BlockId, idx: usize, op: &X86Op, state: FwdState| -> (FwdState, Option<StoreBarrier>) {
         match op {
             X86Op::Load { ty, order, .. } => match order {
                 MemOrder::Relaxed => (state, None),
                 MemOrder::TsoAcquire => (FwdState::Dirty, None),
                 MemOrder::TsoRelease | MemOrder::SeqCst => {
-                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                    if is_atomic_inst(bb, idx, *ty) {
                         (FwdState::Dirty, None)
                     } else {
                         // Emits `fence seq_cst; load; fence seq_cst` -> ends with full `dmb ish`.
@@ -138,17 +162,17 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
                     }
                 }
             },
-            X86Op::LoadScalarFp { order, .. } => match order {
+            X86Op::LoadScalarFp { fp_w, order, .. } => match order {
                 MemOrder::Relaxed => (state, None),
                 MemOrder::TsoAcquire => (FwdState::Dirty, None),
                 MemOrder::TsoRelease | MemOrder::SeqCst => {
-                    if has_rcpc_immo { (FwdState::Dirty, None) } else { (FwdState::CleanAfterFullFence, None) }
+                    if is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)) { (FwdState::Dirty, None) } else { (FwdState::CleanAfterFullFence, None) }
                 }
             },
             X86Op::Store { ty, order, .. } => match order {
                 MemOrder::Relaxed => (state, None),
                 MemOrder::TsoRelease => {
-                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                    if is_atomic_inst(bb, idx, *ty) {
                         // `stlr`/`stlur` does not act as a full barrier for subsequent ops.
                         (FwdState::Dirty, None)
                     } else {
@@ -161,7 +185,7 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
                     }
                 }
                 MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                    if is_atomic_inst(bb, idx, *ty) {
                         (FwdState::Dirty, None)
                     } else {
                         // Emits `fence seq_cst; store; fence seq_cst` -> ends with full `dmb ish`.
@@ -169,10 +193,10 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
                     }
                 }
             },
-            X86Op::StoreScalarFp { order, .. } => match order {
+            X86Op::StoreScalarFp { fp_w, order, .. } => match order {
                 MemOrder::Relaxed => (state, None),
                 MemOrder::TsoRelease => {
-                    if has_rcpc_immo {
+                    if is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)) {
                         (FwdState::Dirty, None)
                     } else {
                         let bar = match state {
@@ -184,7 +208,7 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
                     }
                 }
                 MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                    if has_rcpc_immo { (FwdState::Dirty, None) } else { (FwdState::CleanAfterFullFence, None) }
+                    if is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)) { (FwdState::Dirty, None) } else { (FwdState::CleanAfterFullFence, None) }
                 }
             },
             // Full barriers (`MFENCE`, `LOCK` atomics): reset to CleanAfterFullFence.
@@ -238,8 +262,8 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
                 }
             };
             let mut cur = in_st;
-            for inst in &b.insts {
-                let (next, _) = fwd_transfer(&inst.op, cur);
+            for (idx, inst) in b.insts.iter().enumerate() {
+                let (next, _) = fwd_transfer(b.id, idx, &inst.op, cur);
                 cur = next;
             }
             if fwd_in[&b.id] != in_st {
@@ -257,7 +281,7 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
     for b in &func.blocks {
         let mut cur = fwd_in[&b.id];
         for (idx, inst) in b.insts.iter().enumerate() {
-            let (next, bar) = fwd_transfer(&inst.op, cur);
+            let (next, bar) = fwd_transfer(b.id, idx, &inst.op, cur);
             if let Some(sb) = bar {
                 plan.store_barriers.insert((b.id, idx), sb);
                 match sb {
@@ -294,31 +318,31 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
                 MemOrder::TsoAcquire => false,
                 MemOrder::TsoRelease | MemOrder::SeqCst => {
                     // Non-atomic SeqCst load emits a LEADING `fence seq_cst` (`dmb ish`).
-                    !lowers_to_atomic_insn(*ty, has_rcpc_immo)
+                    !is_atomic_inst(bb, idx, *ty)
                 }
             },
-            X86Op::LoadScalarFp { order, .. } => match order {
+            X86Op::LoadScalarFp { fp_w, order, .. } => match order {
                 MemOrder::Relaxed => after,
                 MemOrder::TsoAcquire => false,
-                MemOrder::TsoRelease | MemOrder::SeqCst => !has_rcpc_immo,
+                MemOrder::TsoRelease | MemOrder::SeqCst => !is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)),
             },
             X86Op::Store { ty, order, .. } => match order {
                 MemOrder::Relaxed => after,
                 MemOrder::TsoRelease => {
-                    if lowers_to_atomic_insn(*ty, has_rcpc_immo) {
+                    if is_atomic_inst(bb, idx, *ty) {
                         false
                     } else {
                         store_barriers.get(&(bb, idx)).copied().unwrap_or(StoreBarrier::Full) == StoreBarrier::Full
                     }
                 }
                 MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                    !lowers_to_atomic_insn(*ty, has_rcpc_immo)
+                    !is_atomic_inst(bb, idx, *ty)
                 }
             },
-            X86Op::StoreScalarFp { order, .. } => match order {
+            X86Op::StoreScalarFp { fp_w, order, .. } => match order {
                 MemOrder::Relaxed => after,
-                MemOrder::TsoRelease => !has_rcpc_immo && store_barriers.get(&(bb, idx)).copied().unwrap_or(StoreBarrier::Full) == StoreBarrier::Full,
-                MemOrder::TsoAcquire | MemOrder::SeqCst => !has_rcpc_immo,
+                MemOrder::TsoRelease => !is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)) && store_barriers.get(&(bb, idx)).copied().unwrap_or(StoreBarrier::Full) == StoreBarrier::Full,
+                MemOrder::TsoAcquire | MemOrder::SeqCst => !is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)),
             },
             // Atomics emit full seq_cst barriers (`dmb ish` / `casal` / `ldaddal` / `swpal`).
             // Note: `casal`/`ldaddal` acquire-release atomics also order prior loads before
@@ -371,9 +395,11 @@ pub fn analyze(func: &X86Function, has_rcpc_immo: bool) -> TsoBarrierPlan {
         for (idx, inst) in b.insts.iter().enumerate().rev() {
             let is_non_atomic_tso_load = match &inst.op {
                 X86Op::Load { ty, order, .. } => {
-                    *order == MemOrder::TsoAcquire && !lowers_to_atomic_insn(*ty, has_rcpc_immo)
+                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, *ty)
                 }
-                X86Op::LoadScalarFp { order, .. } => *order == MemOrder::TsoAcquire && !has_rcpc_immo,
+                X86Op::LoadScalarFp { fp_w, order, .. } => {
+                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, fp_mem_ty(*fp_w))
+                }
                 _ => false,
             };
             if is_non_atomic_tso_load && cur {
