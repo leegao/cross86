@@ -1069,6 +1069,15 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 b"c86_ext_call_handler_ptr",
                 cross86_aot_to_jit_bridge as *const () as u64,
             );
+        let _cpuid_patched = patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_cpuid_handler_ptr",
+                cross86_aot_cpuid_bridge as *const () as u64,
+            );
         (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2, st_raw)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
@@ -2669,5 +2678,23 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
             );
             thunk_sp
         }
+    }
+}
+
+
+/// Checkpoint v39 (Unknown #144/#148): Live CPUID bridge patched into `.aot.dll`'s
+/// exported `c86_cpuid_handler_ptr` so AOT `CPUID` matches JIT `process.cpuid` 100%.
+extern "C" fn cross86_aot_cpuid_bridge(leaf: u32, subleaf: u32, out: *mut [u32; 4]) {
+    if out.is_null() {
+        return;
+    }
+    let (eax, ebx, ecx, edx) = if let Some(process) = crate::process::get() {
+        let r = process.cpuid.run(leaf, subleaf);
+        (r.eax, r.ebx, r.ecx, r.edx)
+    } else {
+        (0, 0, 0, 0)
+    };
+    unsafe {
+        *out = [eax, ebx, ecx, edx];
     }
 }

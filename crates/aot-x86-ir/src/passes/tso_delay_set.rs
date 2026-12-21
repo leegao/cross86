@@ -225,7 +225,7 @@ pub fn analyze_with_features(
                 }
             },
             // Full barriers (`MFENCE`, `LOCK` atomics): reset to CleanAfterFullFence.
-            X86Op::Fence(FenceKind::Mfence)
+            X86Op::Fence(FenceKind::Mfence) | X86Op::Cpuid { .. }
             | X86Op::AtomicCmpxchg { .. }
             | X86Op::AtomicXadd { .. }
             | X86Op::AtomicXchg { .. } => (FwdState::CleanAfterFullFence, None),
@@ -361,7 +361,7 @@ pub fn analyze_with_features(
             // Note: `casal`/`ldaddal` acquire-release atomics also order prior loads before
             // the atomic's store component, so conservatively `false` unless explicit `dmb ish`;
             // keeping `false` here is extra safe and costs virtually nothing.
-            X86Op::Fence(FenceKind::Mfence) => true,
+            X86Op::Fence(FenceKind::Mfence) | X86Op::Cpuid { .. } => true,
             X86Op::AtomicCmpxchg { .. }
             | X86Op::AtomicXadd { .. }
             | X86Op::AtomicXchg { .. } => false,
@@ -513,7 +513,7 @@ pub fn analyze_with_features(
                         }
                         break;
                     }
-                    X86Op::Fence(FenceKind::Mfence) => {
+                    X86Op::Fence(FenceKind::Mfence) | X86Op::Cpuid { .. } => {
                         elidable = true;
                         break;
                     }

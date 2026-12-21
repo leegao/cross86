@@ -716,6 +716,18 @@ pub enum X86Op {
         call_id: ValueId,
         xmm: Xmm,
     },
+    /// Checkpoint v39 (Unknown #144/#148): x86-64 `CPUID` instruction.
+    /// Produces a 128-bit (`<4 x i32>`) packed `{eax, ebx, ecx, edx}` vector and acts as a full
+    /// serializing TSO barrier.
+    Cpuid {
+        leaf: ValueId,
+        subleaf: ValueId,
+    },
+    /// Extract lane `0..=3` (`eax`, `ebx`, `ecx`, `edx`) from a `Cpuid` result, zero-extended to `i64`.
+    CpuidExtract {
+        vec: ValueId,
+        lane: u8,
+    },
     /// Explicit carry flag constant (`STC` = true, `CLC` = false), preserving other flags from `prev`.
     ConstFlag {
         cf: bool,
@@ -973,6 +985,13 @@ impl X86Inst {
             X86Op::CallResultGpr { call_id, .. } | X86Op::CallResultXmm { call_id, .. } => {
                 out.push(*call_id);
             }
+            X86Op::Cpuid { leaf, subleaf } => {
+                out.push(*leaf);
+                out.push(*subleaf);
+            }
+            X86Op::CpuidExtract { vec, .. } => {
+                out.push(*vec);
+            }
             X86Op::DeoptExit { target_rip, deopt } => {
                 out.push(*target_rip);
                 out.extend(deopt.live_gprs.iter().map(|(_, v)| *v));
@@ -1154,6 +1173,13 @@ impl X86Inst {
             }
             X86Op::CallResultGpr { call_id, .. } | X86Op::CallResultXmm { call_id, .. } => {
                 f(call_id);
+            }
+            X86Op::Cpuid { leaf, subleaf } => {
+                f(leaf);
+                f(subleaf);
+            }
+            X86Op::CpuidExtract { vec, .. } => {
+                f(vec);
             }
             X86Op::DeoptExit { target_rip, deopt } => {
                 f(target_rip);

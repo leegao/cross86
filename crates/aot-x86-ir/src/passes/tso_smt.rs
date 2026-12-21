@@ -1007,7 +1007,7 @@ pub fn refine_barrier_plan_with_rcpc3(
                             break;
                         }
                     },
-                    X86Op::Fence(FenceKind::Mfence) => {
+                    X86Op::Fence(FenceKind::Mfence) | X86Op::Cpuid { .. } => {
                         hit_full_fence_after = true;
                         break;
                     }

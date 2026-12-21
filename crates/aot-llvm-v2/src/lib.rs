@@ -222,6 +222,51 @@ impl InlineMemOp {
     }
 }
 
+/// Checkpoint v39 (Unknown #144/#148): Freestanding `"no-builtins"` `uwtable` LLVM IR helper
+/// implementing x86-64 `CPUID` (`<4 x i32> = {eax, ebx, ecx, edx}`).
+pub fn cpuid_helper_ir(with_handler_ptr: bool) -> String {
+    let linkage = if with_handler_ptr { "dso_local" } else { "internal" };
+    let mut s = String::new();
+    if with_handler_ptr {
+        s.push_str("@c86_cpuid_handler_ptr = dso_local dllexport global ptr null, align 8\n");
+    }
+    s.push_str(&format!(
+        "define {linkage} <4 x i32> @__c86_cpuid(i32 %leaf, i32 %subleaf) noinline nounwind uwtable \"no-builtins\" {{\n"
+    ));
+    s.push_str("entry:\n");
+    if with_handler_ptr {
+        s.push_str("  %h = load ptr, ptr @c86_cpuid_handler_ptr, align 8\n");
+        s.push_str("  %has_h = icmp ne ptr %h, null\n");
+        s.push_str("  br i1 %has_h, label %call_rt, label %fallback\n");
+        s.push_str("call_rt:\n");
+        s.push_str("  %out = alloca <4 x i32>, align 16\n");
+        s.push_str("  call void %h(i32 %leaf, i32 %subleaf, ptr %out)\n");
+        s.push_str("  %rt_res = load <4 x i32>, ptr %out, align 16\n");
+        s.push_str("  ret <4 x i32> %rt_res\n");
+        s.push_str("fallback:\n");
+    }
+    s.push_str("  switch i32 %leaf, label %def [\n");
+    s.push_str("    i32 0, label %l0\n");
+    s.push_str("    i32 1, label %l1\n");
+    s.push_str("    i32 7, label %l7\n");
+    s.push_str("    i32 -2147483648, label %le0\n");
+    s.push_str("    i32 -2147483647, label %le1\n");
+    s.push_str("    i32 -2147483646, label %le2\n");
+    s.push_str("    i32 -2147483645, label %le3\n");
+    s.push_str("    i32 -2147483644, label %le4\n");
+    s.push_str("  ]\n");
+    s.push_str("l0:\n  ret <4 x i32> <i32 13, i32 1970169159, i32 1818588270, i32 1231384169>\n");
+    s.push_str("l1:\n  ret <4 x i32> <i32 656993, i32 67584, i32 -2103959039, i32 126614527>\n");
+    s.push_str("l7:\n  ret <4 x i32> zeroinitializer\n");
+    s.push_str("le0:\n  ret <4 x i32> <i32 -2147483644, i32 0, i32 0, i32 0>\n");
+    s.push_str("le1:\n  ret <4 x i32> <i32 0, i32 0, i32 1, i32 739248128>\n");
+    s.push_str("le2:\n  ret <4 x i32> <i32 1936683619, i32 540424307, i32 1953655126, i32 543973749>\n");
+    s.push_str("le3:\n  ret <4 x i32> <i32 542462019, i32 538976288, i32 538976288, i32 538976288>\n");
+    s.push_str("le4:\n  ret <4 x i32> <i32 538976288, i32 538976288, i32 538976288, i32 538976288>\n");
+    s.push_str("def:\n  ret <4 x i32> zeroinitializer\n}\n");
+    s
+}
+
 #[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub triple: String,
@@ -258,6 +303,11 @@ pub struct EmitOptions {
     /// When `true` (TSO-enabled builds), emit boundary `fence release`/`fence acquire` around
     /// inline `@__c86_inline_mem*` helpers while keeping the inner loop barrier-free.
     pub tso_memop_fences: bool,
+    /// Checkpoint v39: When `true`, shards emit `declare <4 x i32> @__c86_cpuid(i32, i32)`
+    /// resolved by `meta.obj` (which also exports `@c86_cpuid_handler_ptr` for live runtime
+    /// `CpuidTable` parity). When `false`, standalone single-function modules emit an inline
+    /// freestanding `internal` `@__c86_cpuid` fallback.
+    pub external_cpuid_helper: bool,
 }
 
 impl Default for EmitOptions {
@@ -277,6 +327,7 @@ impl Default for EmitOptions {
             single_thread_guarded: false,
             memop_targets: BTreeMap::new(),
             tso_memop_fences: true,
+            external_cpuid_helper: false,
         }
     }
 }
@@ -470,7 +521,7 @@ fn next_mem_op_emits_leading_full_fence(
                 return !has_rcpc
                     && matches!(order, MemOrder::TsoRelease | MemOrder::SeqCst);
             }
-            X86Op::Fence(FenceKind::Mfence) => return true,
+            X86Op::Fence(FenceKind::Mfence) | X86Op::Cpuid { .. } => return true,
             X86Op::Fence(_)
             | X86Op::AtomicCmpxchg { .. }
             | X86Op::AtomicXadd { .. } | X86Op::AtomicXchg { .. }
@@ -784,6 +835,38 @@ impl Emitter {
     /// via inline asm (avoiding LLVM `align 4/8` UB and `__atomic_load` libcalls), folding
     /// `[-256, 255]` displacements directly into the instruction.
     fn emit_unaligned_ldapur(&mut self, ty: MemType, addr: &AddrExpr, dst_name: &str) {
+        if ty == MemType::V128 {
+            // Checkpoint v39 (Unknown #146): Unaligned 16-byte SIMD TSO load on FEAT_LSE2 +
+            // FEAT_LRCPC2 lowers to two 8-byte `ldapur` instructions (zero `dmb ishld`).
+            let lo = self.next_tmp();
+            let hi = self.next_tmp();
+            let v0 = self.next_tmp();
+            if let (Some(base), None, false, false) = (addr.base, addr.index, addr.rip_rel, addr.seg_gs) {
+                if (-256..=247).contains(&addr.disp) {
+                    let bv = val_name(base);
+                    if addr.disp == 0 {
+                        let _ = writeln!(self.ir, "  {lo} = call i64 asm sideeffect \"ldapur $0, [$1]\", \"=r,r,~{{memory}}\"(i64 {bv})");
+                    } else {
+                        let _ = writeln!(self.ir, "  {lo} = call i64 asm sideeffect \"ldapur $0, [$1, #{}]\", \"=r,r,~{{memory}}\"(i64 {bv})", addr.disp);
+                    }
+                    let d2 = addr.disp + 8;
+                    if d2 == 0 {
+                        let _ = writeln!(self.ir, "  {hi} = call i64 asm sideeffect \"ldapur $0, [$1]\", \"=r,r,~{{memory}}\"(i64 {bv})");
+                    } else {
+                        let _ = writeln!(self.ir, "  {hi} = call i64 asm sideeffect \"ldapur $0, [$1, #{}]\", \"=r,r,~{{memory}}\"(i64 {bv})", d2);
+                    }
+                    let _ = writeln!(self.ir, "  {v0} = insertelement <2 x i64> poison, i64 {lo}, i32 0");
+                    let _ = writeln!(self.ir, "  {dst_name} = insertelement <2 x i64> {v0}, i64 {hi}, i32 1");
+                    return;
+                }
+            }
+            let ptr = self.emit_addr(addr);
+            let _ = writeln!(self.ir, "  {lo} = call i64 asm sideeffect \"ldapur $0, [$1]\", \"=r,r,~{{memory}}\"(ptr {ptr})");
+            let _ = writeln!(self.ir, "  {hi} = call i64 asm sideeffect \"ldapur $0, [$1, #8]\", \"=r,r,~{{memory}}\"(ptr {ptr})");
+            let _ = writeln!(self.ir, "  {v0} = insertelement <2 x i64> poison, i64 {lo}, i32 0");
+            let _ = writeln!(self.ir, "  {dst_name} = insertelement <2 x i64> {v0}, i64 {hi}, i32 1");
+            return;
+        }
         let (mnemonic, reg_fmt, ity, is_fp) = match ty {
             MemType::I16 => ("ldapurh", "${0:w}", "i16", false),
             MemType::I32 => ("ldapur", "${0:w}", "i32", false),
@@ -831,6 +914,35 @@ impl Emitter {
     /// Unknown #146: Emits ARMv8.4-A `FEAT_LSE2 + FEAT_LRCPC2` unaligned-safe `stlur`/`stlurh`
     /// via inline asm, folding `[-256, 255]` displacements directly into the instruction.
     fn emit_unaligned_stlur(&mut self, ty: MemType, addr: &AddrExpr, val_str: &str) {
+        if ty == MemType::V128 {
+            // Checkpoint v39 (Unknown #146): Unaligned 16-byte SIMD TSO store on FEAT_LSE2 +
+            // FEAT_LRCPC2 lowers to two 8-byte `stlur` instructions (zero `dmb ish`).
+            let lo = self.next_tmp();
+            let hi = self.next_tmp();
+            let _ = writeln!(self.ir, "  {lo} = extractelement <2 x i64> {val_str}, i32 0");
+            let _ = writeln!(self.ir, "  {hi} = extractelement <2 x i64> {val_str}, i32 1");
+            if let (Some(base), None, false, false) = (addr.base, addr.index, addr.rip_rel, addr.seg_gs) {
+                if (-256..=247).contains(&addr.disp) {
+                    let bv = val_name(base);
+                    if addr.disp == 0 {
+                        let _ = writeln!(self.ir, "  call void asm sideeffect \"stlur $0, [$1]\", \"r,r,~{{memory}}\"(i64 {lo}, i64 {bv})");
+                    } else {
+                        let _ = writeln!(self.ir, "  call void asm sideeffect \"stlur $0, [$1, #{}]\", \"r,r,~{{memory}}\"(i64 {lo}, i64 {bv})", addr.disp);
+                    }
+                    let d2 = addr.disp + 8;
+                    if d2 == 0 {
+                        let _ = writeln!(self.ir, "  call void asm sideeffect \"stlur $0, [$1]\", \"r,r,~{{memory}}\"(i64 {hi}, i64 {bv})");
+                    } else {
+                        let _ = writeln!(self.ir, "  call void asm sideeffect \"stlur $0, [$1, #{}]\", \"r,r,~{{memory}}\"(i64 {hi}, i64 {bv})", d2);
+                    }
+                    return;
+                }
+            }
+            let ptr = self.emit_addr(addr);
+            let _ = writeln!(self.ir, "  call void asm sideeffect \"stlur $0, [$1]\", \"r,r,~{{memory}}\"(i64 {lo}, ptr {ptr})");
+            let _ = writeln!(self.ir, "  call void asm sideeffect \"stlur $0, [$1, #8]\", \"r,r,~{{memory}}\"(i64 {hi}, ptr {ptr})");
+            return;
+        }
         let (mnemonic, reg_fmt, ity, is_fp) = match ty {
             MemType::I16 => ("stlurh", "${0:w}", "i16", false),
             MemType::I32 => ("stlur", "${0:w}", "i32", false),
@@ -2896,6 +3008,32 @@ fn emit_ir_impl(
                     };
                     let _ = writeln!(em.ir, "  fence {ord}");
                 }
+                X86Op::Cpuid { leaf, subleaf } => {
+                    if opts.external_cpuid_helper {
+                        em.needed_intrinsics.insert("declare <4 x i32> @__c86_cpuid(i32, i32)".to_string());
+                    } else {
+                        em.needed_intrinsics.insert(cpuid_helper_ir(false));
+                    }
+                    let _ = writeln!(em.ir, "  fence seq_cst");
+                    let l32 = em.next_tmp();
+                    let s32 = em.next_tmp();
+                    let raw = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {l32} = trunc i64 {} to i32", val_name(*leaf));
+                    let _ = writeln!(em.ir, "  {s32} = trunc i64 {} to i32", val_name(*subleaf));
+                    let _ = writeln!(em.ir, "  {raw} = call <4 x i32> @__c86_cpuid(i32 {l32}, i32 {s32})");
+                    if let Some(dst) = inst.dst {
+                        let _ = writeln!(em.ir, "  {} = bitcast <4 x i32> {raw} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CpuidExtract { vec, lane } => {
+                    if let Some(dst) = inst.dst {
+                        let v4 = em.next_tmp();
+                        let e32 = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {v4} = bitcast <2 x i64> {} to <4 x i32>", val_name(*vec));
+                        let _ = writeln!(em.ir, "  {e32} = extractelement <4 x i32> {v4}, i32 {lane}");
+                        let _ = writeln!(em.ir, "  {} = zext i32 {e32} to i64", val_name(dst));
+                    }
+                }
                 X86Op::AtomicCmpxchg {
                     width,
                     addr,
@@ -4080,7 +4218,7 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  {smc_low} = trunc i64 {smc_val} to i32");
                                 let _ = writeln!(em.ir, "  {smc_ok} = icmp eq i32 {smc_low}, 0");
                             }
-                            let _ = writeln!(em.ir, "  br i1 {smc_ok}, label %{fast_lbl}, label %{slow_lbl}");
+                            let _ = writeln!(em.ir, "  br i1 {smc_ok}, label %{fast_lbl}, label %{slow_lbl}, !prof !98");
 
                             let res_fast = em.next_tmp();
                             let res_slow = em.next_tmp();
@@ -4991,7 +5129,7 @@ fn emit_ir_impl(
             let _ = writeln!(em.ir, "{decl}");
         }
         let _ = writeln!(em.ir, "\nattributes #0 = {{ nounwind uwtable }}\nattributes #1 = {{ cold noreturn }}");
-        let _ = writeln!(em.ir, "!99 = !{{}}");
+        let _ = writeln!(em.ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
     }
 
     Ok((em.ir, em.needed_intrinsics, em.needs_deopt_decl))
@@ -5731,6 +5869,7 @@ WITH_EH:
                 full_ir.push('\n');
             }
         }
+        full_ir.push_str("!98 = !{!\"branch_weights\", i32 100000, i32 1}\n");
         for feats in ["+lse,+rcpc,+rcpc-immo", "+lse,+lse2,+rcpc,+rcpc-immo,+rcpc3"] {
             let mut popts = EmitOptions::default();
             popts.features = feats.to_string();
@@ -5995,4 +6134,44 @@ WITH_EH:
         assert!(!call_line.contains("noinline"), "small pure cross-page helper should be inlineable with cross_page_inline_max_bytes=128: {call_line}");
         assert!(!ir.contains("smc_chk_"), "small pure cross-page helper should skip smc_chk_ when .c86deps enabled");
     }
+
+    #[test]
+    fn v39_cpuid_lowers_cleanly_without_fallback() {
+        // mov eax, 1; xor ecx, ecx; cpuid; ret
+        let code: &[u8] = &[
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0x31, 0xc9,                   // xor ecx, ecx
+            0x0f, 0xa2,                   // cpuid
+            0xc3,                         // ret
+        ];
+        let func = lift_function("v39_cpuid_fn", 0x140001000, code, &LiftConfig::default()).expect("lift cpuid");
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "v39_cpuid_fn", &opts, false).expect("emit cpuid");
+        assert!(ir.contains("call <4 x i32> @__c86_cpuid"), "expected @__c86_cpuid call:\n{ir}");
+        assert!(ir.contains("fence seq_cst"), "expected serializing fence seq_cst:\n{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile cpuid");
+        let disasm = disassemble_coff(&obj, "v39_cpuid_fn");
+        assert_zero_forbidden_ec_regs(&disasm);
+    }
+
+    #[test]
+    fn v39_v128_unaligned_tso_lowers_to_dual_ldapur_stlur_without_dmb() {
+        // movdqu xmm0, [rcx]; movdqu [rdx], xmm0; ret
+        let code: &[u8] = &[
+            0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+            0xf3, 0x0f, 0x7f, 0x02, // movdqu [rdx], xmm0
+            0xc3,                   // ret
+        ];
+        let func = lift_function("v39_v128_tso", 0x140001000, code, &LiftConfig::default()).expect("lift v128");
+        let mut opts = EmitOptions::default();
+        opts.features = "+lse,+lse2,+rcpc,+rcpc-immo".to_string();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "v39_v128_tso", &opts, false).expect("emit v128");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v128");
+        let disasm = disassemble_coff(&obj, "v39_v128_tso");
+        assert!(disasm.contains("ldapur"), "expected ldapur for unaligned V128 load:\n{disasm}\nIR:\n{ir}");
+        assert!(disasm.contains("stlur"), "expected stlur for unaligned V128 store:\n{disasm}\nIR:\n{ir}");
+        assert!(!disasm.contains("dmb"), "expected zero dmb barriers for V128 on LSE2+RCPC2:\n{disasm}");
+        assert_zero_forbidden_ec_regs(&disasm);
+    }
+
 }

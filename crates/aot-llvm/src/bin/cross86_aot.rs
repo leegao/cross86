@@ -812,6 +812,7 @@ fn run() -> Result<(), String> {
         eopts.allocators = v2_aligned_allocators.clone();
         eopts.memop_targets = v2_memop_targets;
         eopts.tso_memop_fences = !effective_relaxed_tso;
+        eopts.external_cpuid_helper = true;
         if v2_c86meta && !pe.has_writable_code_section {
             eopts.cross_page_inline_max_bytes = 128;
         }
@@ -1747,6 +1748,11 @@ fn emit_meta_sections(
         writeln!(ir, "  ret void").unwrap();
         writeln!(ir, "}}\n").unwrap();
     }
+    if emit_ext_call_stub {
+        // Checkpoint v39 (Unknown #144/#148): Cross-DLL CPUID handler pointer + freestanding helper.
+        ir.push_str(&aot_llvm_v2::cpuid_helper_ir(true));
+        ir.push('\n');
+    }
     if emit_decls && !v2_c86meta {
         for e in entries {
             if let Some(sym) = &e.sym {
@@ -1937,6 +1943,8 @@ fn emit_meta_sections(
     if emit_ext_call_stub {
         used_ptrs.push("ptr @c86_ext_call_handler_ptr");
         used_ptrs.push("ptr @__c86_ext_call");
+        used_ptrs.push("ptr @c86_cpuid_handler_ptr");
+        used_ptrs.push("ptr @__c86_cpuid");
     }
     writeln!(
         ir,
@@ -2517,7 +2525,7 @@ fn compile_shard(
             ir.push_str(&ext_decls);
             emit_llvm_declarations_with(&mut ir, true, true);
             if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") {
-                let _ = writeln!(ir, "!99 = !{{}}");
+                let _ = writeln!(ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
             }
             if ir.contains("@llvm.aarch64.dmb") {
                 let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
@@ -2564,7 +2572,7 @@ fn compile_shard(
         );
         emit_llvm_declarations_with(&mut ir, !ctx.v2_deopt, !emit_ext_call_stub);
         if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") {
-            let _ = writeln!(ir, "!99 = !{{}}");
+            let _ = writeln!(ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
         }
         if ir.contains("@llvm.aarch64.dmb") {
             let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");

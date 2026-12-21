@@ -1521,6 +1521,31 @@ pub fn lift_function_with_rodata(
                     };
                     builder.emit(None, false, X86Op::Fence(fk), rip);
                 }
+                Mnemonic::Cpuid => {
+                    let leaf = builder.read_gpr_full(Gpr::Rax);
+                    let subleaf = builder.read_gpr_full(Gpr::Rcx);
+                    let (vec_opt, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::Cpuid { leaf, subleaf },
+                        rip,
+                    );
+                    let vec = vec_opt.unwrap();
+                    for (lane, reg) in [
+                        (0u8, Register::RAX),
+                        (1u8, Register::RBX),
+                        (2u8, Register::RCX),
+                        (3u8, Register::RDX),
+                    ] {
+                        let (val_opt, _) = builder.emit(
+                            Some(Width::W64),
+                            false,
+                            X86Op::CpuidExtract { vec, lane },
+                            rip,
+                        );
+                        builder.write_reg(reg, val_opt.unwrap(), rip)?;
+                    }
+                }
                 Mnemonic::Pushfq => {
                     let flags = Some(builder.cur_flags).ok_or(LiftError::UnsupportedMnemonic {
                         rip,

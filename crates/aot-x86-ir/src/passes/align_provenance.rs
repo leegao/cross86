@@ -261,7 +261,12 @@ pub fn can_use_unaligned_rcpc2_asm(
         && has_rcpc_immo
         && matches!(
             ty,
-            MemType::I16 | MemType::I32 | MemType::I64 | MemType::F32 | MemType::F64
+            MemType::I16
+                | MemType::I32
+                | MemType::I64
+                | MemType::F32
+                | MemType::F64
+                | MemType::V128
         )
 }
 
@@ -274,6 +279,7 @@ pub fn can_use_tso_atomic(
 ) -> bool {
     if ty == MemType::V128 {
         can_use_rcpc3_v128_atomic(addr_align, has_rcpc3, has_lse2)
+            || can_use_unaligned_rcpc2_asm(ty, has_rcpc_immo, has_lse2)
     } else {
         can_use_rcpc2_atomic(ty, addr_align, has_rcpc_immo, has_lse2)
             || can_use_unaligned_rcpc2_asm(ty, has_rcpc_immo, has_lse2)
@@ -795,17 +801,21 @@ mod tests {
         assert!(can_use_rcpc3_pair_atomic(a16, true, true));
         assert!(can_use_tso_atomic(MemType::V128, a16, true, true, true));
 
-        // 8B alignment -> MUST reject (LLVM lowers atomic i128 align 8 to __atomic_load libcall!)
+        // 8B alignment -> MUST reject RCPC3 single-op (LLVM lowers atomic i128 align 8 to __atomic_load libcall!),
+        // while dual-8B LSE2+LRCPC2 TSO lowering (v39) remains sound for any alignment.
         assert!(!can_use_rcpc3_v128_atomic(a8, true, true));
         assert!(!can_use_rcpc3_pair_atomic(a8, true, true));
-        assert!(!can_use_tso_atomic(MemType::V128, a8, true, true, true));
+        assert!(can_use_tso_atomic(MemType::V128, a8, true, true, true));
         assert!(!can_use_rcpc3_v128_atomic(a4, true, true));
         assert!(!can_use_rcpc3_v128_atomic(AlignInfo::UNKNOWN, true, true));
 
-        // Missing either +rcpc3 or +lse2 -> MUST reject
+        // Missing either +rcpc3 or +lse2 -> MUST reject RCPC3 single-op
         assert!(!can_use_rcpc3_v128_atomic(a16, true, false));
         assert!(!can_use_rcpc3_v128_atomic(a16, false, true));
-        assert!(!can_use_tso_atomic(MemType::V128, a16, true, true, false));
+        // LSE2+LRCPC2 without RCPC3 still lowers V128 via dual 8B ldapur/stlur; missing LSE2 or LRCPC2 rejects
+        assert!(can_use_tso_atomic(MemType::V128, a16, true, true, false));
+        assert!(!can_use_tso_atomic(MemType::V128, a16, false, true, false));
+        assert!(!can_use_tso_atomic(MemType::V128, a16, true, false, false));
     }
 
     #[test]

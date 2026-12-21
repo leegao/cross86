@@ -26,16 +26,27 @@ pub struct DualStCandidate {
     pub guest_bytes: u32,
     /// Number of shared (non-relaxed) memory ops (`TsoAcquire`, `TsoRelease`, `SeqCst`).
     pub shared_mem_ops: u32,
+    /// Shared memory ops inside loop blocks (blocks covered by a CFG backedge).
+    pub loop_shared_mem_ops: u32,
     /// Whether the CFG contains at least one backedge (`succ <= cur`).
     pub has_loop: bool,
 }
 
 impl DualStCandidate {
-    /// Deterministic priority score favoring barrier-dense loops.
+    /// Deterministic density-weighted priority score favoring compact, barrier-dense loops:
+    /// `(loop_shared_mem_ops * 8 + shared_mem_ops) * 1024 / isqrt(guest_bytes.max(1))`.
     #[inline]
     pub fn priority_score(&self) -> u64 {
-        let weight = if self.has_loop { 4u64 } else { 1u64 };
-        (self.shared_mem_ops as u64) * weight
+        let loop_ops = if self.loop_shared_mem_ops > 0 {
+            self.loop_shared_mem_ops as u64
+        } else if self.has_loop {
+            self.shared_mem_ops as u64
+        } else {
+            0
+        };
+        let weighted = loop_ops.saturating_mul(8).saturating_add(self.shared_mem_ops as u64);
+        let denom = (self.guest_bytes.max(1) as u64).isqrt().max(1);
+        weighted.saturating_mul(1024) / denom
     }
 }
 
@@ -46,21 +57,33 @@ pub fn score_function_for_dual_st(
     guest_bytes: u32,
 ) -> DualStCandidate {
     let mut shared_mem_ops: u32 = 0;
+    let mut loop_shared_mem_ops: u32 = 0;
     let mut has_loop = false;
 
+    let mut loop_spans: Vec<(u32, u32)> = Vec::new();
     for blk in &func.blocks {
+        for s in blk.term.successors() {
+            if s.0 <= blk.id.0 {
+                has_loop = true;
+                loop_spans.push((s.0, blk.id.0));
+            }
+        }
+    }
+
+    for blk in &func.blocks {
+        let in_loop = loop_spans.iter().any(|&(lo, hi)| blk.id.0 >= lo && blk.id.0 <= hi);
         for inst in &blk.insts {
             match &inst.op {
                 X86Op::Load { order, .. } | X86Op::Store { order, .. } => {
                     if !matches!(order, MemOrder::Relaxed) {
                         shared_mem_ops = shared_mem_ops.saturating_add(1);
+                        if in_loop {
+                            loop_shared_mem_ops = loop_shared_mem_ops.saturating_add(1);
+                        }
                     }
                 }
                 _ => {}
             }
-        }
-        if blk.term.successors().iter().any(|s| s.0 <= blk.id.0) {
-            has_loop = true;
         }
     }
 
@@ -68,6 +91,7 @@ pub fn score_function_for_dual_st(
         rva,
         guest_bytes,
         shared_mem_ops,
+        loop_shared_mem_ops,
         has_loop,
     }
 }
@@ -132,6 +156,7 @@ mod tests {
                 rva: 0x1000,
                 guest_bytes: 50_000,
                 shared_mem_ops: 20,
+                loop_shared_mem_ops: 0,
                 has_loop: false,
             },
             // Hot loop with 15 shared ops -> score 60 > 20
@@ -139,6 +164,7 @@ mod tests {
                 rva: 0x2000,
                 guest_bytes: 15_000,
                 shared_mem_ops: 15,
+                loop_shared_mem_ops: 15,
                 has_loop: true,
             },
             // Tiny loop with 2 shared ops -> eligible via loop threshold
@@ -146,6 +172,7 @@ mod tests {
                 rva: 0x3000,
                 guest_bytes: 2_000,
                 shared_mem_ops: 2,
+                loop_shared_mem_ops: 2,
                 has_loop: true,
             },
             // Cold function with only 1 shared op -> ineligible
@@ -153,6 +180,7 @@ mod tests {
                 rva: 0x4000,
                 guest_bytes: 33_000,
                 shared_mem_ops: 1,
+                loop_shared_mem_ops: 0,
                 has_loop: false,
             },
         ];
@@ -171,6 +199,7 @@ mod tests {
             rva: 0x1000,
             guest_bytes: 100,
             shared_mem_ops: 10,
+            loop_shared_mem_ops: 10,
             has_loop: true,
         }];
         assert!(select_dual_st_rvas(&cands, 0, 4).is_empty());
