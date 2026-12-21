@@ -343,6 +343,8 @@ fn run() -> Result<(), String> {
     let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
     let mut tso_relaxed = false;
+    let mut selective_tso_mode = aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off;
+    let mut tso_strict_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_dual_st = false;
     let mut tso_dual_budget_pct: u32 = 12;
     let mut keep_objs = false;
@@ -415,9 +417,27 @@ fn run() -> Result<(), String> {
                 .min(100);
         } else if let Some(m) = a.strip_prefix("--tso-mode=") {
             match m.to_ascii_lowercase().as_str() {
-                "relaxed" | "none" | "off" => tso_relaxed = true,
-                "strict" | "acqrel" | "tso" => tso_relaxed = false,
-                _ => return Err(format!("invalid --tso-mode='{m}' (expected relaxed|strict|acqrel)")),
+                "relaxed" | "none" | "off" => {
+                    tso_relaxed = true;
+                    selective_tso_mode = aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off;
+                }
+                "strict" | "acqrel" | "tso" => {
+                    tso_relaxed = false;
+                    selective_tso_mode = aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off;
+                }
+                "selective" | "smart" => {
+                    tso_relaxed = false;
+                    selective_tso_mode = aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Selective;
+                }
+                "selective-store-release" | "selective-half" => {
+                    tso_relaxed = false;
+                    selective_tso_mode = aot_x86_ir::passes::tso_classify::SelectiveTsoMode::SelectiveStoreRelease;
+                }
+                _ => return Err(format!("invalid --tso-mode='{m}' (expected strict|relaxed|selective|selective-store-release)")),
+            }
+        } else if let Some(raw) = a.strip_prefix("--tso-strict-rva=") {
+            for tok in raw.split(',').filter(|t| !t.trim().is_empty()) {
+                tso_strict_rvas.insert(parse_hex_rva(tok)?);
             }
         } else if a == "--backend=v2" {
             use_aot_jit = false;
@@ -520,7 +540,11 @@ fn run() -> Result<(), String> {
         || (shard_bytes > 0 && total_guest_bytes > shard_bytes && funcs.len() > 1);
     let backend_name = if use_aot_jit { "aot-jit" } else if use_v2_ir { "v2" } else { "llvm" };
     let effective_relaxed_tso = pe.has_volatile_metadata || tso_relaxed;
-    let tso_mode_name = if tso_relaxed { "relaxed" } else { "strict" };
+    let tso_mode_name = match selective_tso_mode {
+        aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Selective => "selective",
+        aot_x86_ir::passes::tso_classify::SelectiveTsoMode::SelectiveStoreRelease => "selective-store-release",
+        aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off => if tso_relaxed { "relaxed" } else { "strict" },
+    };
     eprintln!(
         "=== cross86-aot: loaded {} ({} bytes, {} logical funcs [{} pdata + {} leaf], exports={}, vol_meta={}, tso={}, writable_code={}, backend={}, profile={}, isa_flags=0x{:x} [{}], sharded={}, shard_size={}, shard_bytes={}, jobs={}, triple={}, features='{}', opt=O{}, llvm={}, lld='{}') ===",
         input_pe,
@@ -691,6 +715,7 @@ fn run() -> Result<(), String> {
             },
             hardware_tso: false,
             relaxed_tso: tso_relaxed,
+            store_release_non_loop_scalars: false,
             max_layer: tso_max_layer,
         })
     } else {
@@ -716,6 +741,7 @@ fn run() -> Result<(), String> {
     };
     let mut v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
     let mut v2_callee_no_escape: BTreeMap<u64, u16> = BTreeMap::new();
+    let mut v2_selective_strict_vas: BTreeSet<u64> = BTreeSet::new();
     let v2_allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet = {
         let mut set = aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default();
         let alloc_iat_rvas = pe.import_iat_rvas_matching(
@@ -829,6 +855,7 @@ fn run() -> Result<(), String> {
         let mut summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
         let mut allowed_rvas: BTreeSet<u32> = BTreeSet::new();
         let mut dual_st_cands: Vec<aot_llvm_v2::DualStCandidate> = Vec::new();
+        let mut sync_summaries: Vec<aot_x86_ir::passes::tso_classify::FunctionSyncSummary> = Vec::new();
         let mut v2_fallback_reasons: BTreeMap<String, usize> = BTreeMap::new();
         let mut v2_sharded_rai_cnt: usize = 0;
         let mut v2_sharded_bare_ret_cnt: usize = 0;
@@ -872,6 +899,14 @@ fn run() -> Result<(), String> {
                     &v2_allocators,
                 );
                 allowed_rvas.insert(root_rva);
+                if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+                    sync_summaries.push(aot_x86_ir::passes::tso_classify::summarize_function_sync(
+                        &v2_fn,
+                        guest_size,
+                        pe.image_base,
+                        &pe.volatile_info_ranges,
+                    ));
+                }
                 let has_normal_ret = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Ret { .. }));
                 let has_ind_jmp = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Deopt { .. }));
                 let has_call = v2_fn.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, aot_x86_ir::X86Op::CallDirect { .. } | aot_x86_ir::X86Op::CallExternal { .. })));
@@ -997,6 +1032,27 @@ fn run() -> Result<(), String> {
                 dual_st_cands.len(),
             );
         }
+        if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+            let (classes, st) = aot_x86_ir::passes::tso_classify::classify_whole_program_tso(
+                &sync_summaries,
+                &tso_strict_rvas,
+                pe.image_base,
+            );
+            for (va, (cls, _)) in &classes {
+                if *cls == aot_x86_ir::passes::tso_classify::TsoClass::StrictTso {
+                    v2_selective_strict_vas.insert(*va);
+                }
+            }
+            let pct = if st.total_funcs > 0 {
+                (st.strict_funcs as f64) * 100.0 / (st.total_funcs as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[v2] Phase B1 selective-tso (sharded, mode={tso_mode_name}): {}/{} funcs strict ({pct:.2}%) [atomic={}, spin={}, vol={}, 1hop={}, rva={}], {}/{} relaxed",
+                st.strict_funcs, st.total_funcs, st.by_explicit_sync, st.by_spin_loop, st.by_vol_meta, st.by_1hop_helper, st.by_explicit_rva, st.relaxed_funcs, st.total_funcs,
+            );
+        }
         v2_sharded_allowed_rvas = Some(allowed_rvas);
     }
     if use_v2_ir && !pe.has_writable_code_section && !sharded {
@@ -1088,11 +1144,57 @@ fn run() -> Result<(), String> {
         } else {
             BTreeMap::new()
         };
-        if !sharded && !v2_callee_no_escape.is_empty() {
-            for (_, _, _, v2_fn) in &mut v2_lifted_fns {
-                aot_x86_ir::passes::stack_provenance::run_with_callees(v2_fn, &v2_callee_no_escape);
-                aot_x86_ir::passes::fresh_alloc_provenance::run(v2_fn, &v2_allocators, &v2_callee_no_escape);
-                aot_x86_ir::passes::tso_relax::run(v2_fn, v2_tso_cfg);
+        if !sharded && selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+            let sync_summaries: Vec<_> = v2_lifted_fns
+                .iter()
+                .map(|(rva, _, _, f)| {
+                    let gsz = funcs
+                        .iter()
+                        .find(|pf| pf.root_rva == *rva)
+                        .and_then(|pf| pf.spans.first().map(|(b, e)| e.saturating_sub(*b)))
+                        .unwrap_or(64);
+                    aot_x86_ir::passes::tso_classify::summarize_function_sync(
+                        f,
+                        gsz,
+                        pe.image_base,
+                        &pe.volatile_info_ranges,
+                    )
+                })
+                .collect();
+            let (classes, st) = aot_x86_ir::passes::tso_classify::classify_whole_program_tso(
+                &sync_summaries,
+                &tso_strict_rvas,
+                pe.image_base,
+            );
+            for (va, (cls, _)) in &classes {
+                if *cls == aot_x86_ir::passes::tso_classify::TsoClass::StrictTso {
+                    v2_selective_strict_vas.insert(*va);
+                }
+            }
+            let pct = if st.total_funcs > 0 {
+                (st.strict_funcs as f64) * 100.0 / (st.total_funcs as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[v2] Phase B1 selective-tso (non-sharded, mode={tso_mode_name}): {}/{} funcs strict ({pct:.2}%) [atomic={}, spin={}, vol={}, 1hop={}, rva={}], {}/{} relaxed",
+                st.strict_funcs, st.total_funcs, st.by_explicit_sync, st.by_spin_loop, st.by_vol_meta, st.by_1hop_helper, st.by_explicit_rva, st.relaxed_funcs, st.total_funcs,
+            );
+        }
+        if !sharded && (!v2_callee_no_escape.is_empty() || selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off) {
+            for (_, guest_va, _, v2_fn) in &mut v2_lifted_fns {
+                if !v2_callee_no_escape.is_empty() {
+                    aot_x86_ir::passes::stack_provenance::run_with_callees(v2_fn, &v2_callee_no_escape);
+                    aot_x86_ir::passes::fresh_alloc_provenance::run(v2_fn, &v2_allocators, &v2_callee_no_escape);
+                }
+                let mut fn_tcfg = v2_tso_cfg.clone();
+                if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+                    let is_strict = v2_selective_strict_vas.contains(guest_va);
+                    fn_tcfg.relaxed_tso = !is_strict;
+                    fn_tcfg.store_release_non_loop_scalars = !is_strict
+                        && selective_tso_mode == aot_x86_ir::passes::tso_classify::SelectiveTsoMode::SelectiveStoreRelease;
+                }
+                aot_x86_ir::passes::tso_relax::run(v2_fn, &fn_tcfg);
             }
         }
         let active_v2_fns: Vec<&(u32, u64, String, aot_x86_ir::X86Function)> = v2_lifted_fns
@@ -1389,6 +1491,8 @@ fn run() -> Result<(), String> {
         v2_lifted_ir: &v2_lifted_ir,
         v2_lifted_st_ir: &v2_lifted_st_ir,
         v2_dual_st_rvas: &v2_dual_st_rvas,
+        selective_tso_mode,
+        v2_selective_strict_vas: &v2_selective_strict_vas,
         v2_intrinsics: &v2_intrinsics,
         v2_direct_call_edges: &v2_direct_call_edges,
         v2_lift_cfg: v2_lift_cfg_opt.as_ref(),
@@ -1967,6 +2071,8 @@ struct ShardCompileContext<'a> {
     v2_lifted_ir: &'a BTreeMap<u64, String>,
     v2_lifted_st_ir: &'a BTreeMap<u64, String>,
     v2_dual_st_rvas: &'a BTreeSet<u32>,
+    selective_tso_mode: aot_x86_ir::passes::tso_classify::SelectiveTsoMode,
+    v2_selective_strict_vas: &'a BTreeSet<u64>,
     v2_intrinsics: &'a BTreeSet<String>,
     v2_direct_call_edges: &'a BTreeMap<u32, Vec<u32>>,
     v2_lift_cfg: Option<&'a aot_x86_ir::lift::LiftConfig>,
@@ -2195,9 +2301,16 @@ fn compile_shard(
                             lcfg,
                             ctx.v2_rodata_slices,
                         ) {
+                            let mut fn_tcfg = tcfg.clone();
+                            if ctx.selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+                                let is_strict = ctx.v2_selective_strict_vas.contains(&guest_va);
+                                fn_tcfg.relaxed_tso = !is_strict;
+                                fn_tcfg.store_release_non_loop_scalars = !is_strict
+                                    && ctx.selective_tso_mode == aot_x86_ir::passes::tso_classify::SelectiveTsoMode::SelectiveStoreRelease;
+                            }
                             aot_x86_ir::passes::run_pipeline_with_full_context(
                                 &mut v2_fn,
-                                tcfg,
+                                &fn_tcfg,
                                 ctx.v2_callee_no_escape,
                                 &lcfg.rdata_ranges,
                                 ctx.v2_allocators,

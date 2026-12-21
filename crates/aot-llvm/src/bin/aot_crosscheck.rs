@@ -647,6 +647,7 @@ fn main() {
                 volatile_meta: None,
                 hardware_tso: false,
             relaxed_tso: false,
+                store_release_non_loop_scalars: false,
                 max_layer: 4,
             };
             match aot_x86_ir::lift::lift_function(&fn_name, 0x2000_0000, &v2_bytes, &v2_cfg) {

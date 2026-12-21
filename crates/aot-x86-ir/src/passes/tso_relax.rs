@@ -53,6 +53,10 @@ pub struct TsoConfig {
     /// Explicit relaxed-TSO mode (`--tso-mode=relaxed`): relaxes all normal
     /// loads/stores to `MemOrder::Relaxed` while preserving `MemOrder::SeqCst` (`LOCK`/`MFENCE`).
     pub relaxed_tso: bool,
+    /// Phase B1 (`--tso-mode=selective-store-release`): when `relaxed_tso` is true, keep
+    /// `MemOrder::TsoRelease` on non-loop scalar `HeapOrGlobal` stores (closing non-looping
+    /// pointer/flag publish `MP` patterns while keeping loads, loops, and vectors relaxed).
+    pub store_release_non_loop_scalars: bool,
     /// Highest relaxation layer enabled (`0` = strict TSO everywhere, `1..=5`).
     pub max_layer: u8,
 }
@@ -64,6 +68,7 @@ impl Default for TsoConfig {
             volatile_meta: None,
             hardware_tso: false,
             relaxed_tso: false,
+            store_release_non_loop_scalars: false,
             max_layer: 4,
         }
     }
@@ -83,17 +88,28 @@ pub struct TsoRelaxStats {
 
 pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
     let mut stats = TsoRelaxStats::default();
+    let loop_bbs: std::collections::BTreeSet<crate::ir::BlockId> =
+        if cfg.relaxed_tso && cfg.store_release_non_loop_scalars {
+            crate::passes::tso_classify::detect_natural_loops(func)
+                .into_values()
+                .flatten()
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
 
     for b in &mut func.blocks {
+        let in_loop = loop_bbs.contains(&b.id);
         for inst in &mut b.insts {
             let guest_rip = inst.guest_rip;
-            let (prov, order, is_store) = match &mut inst.op {
+            let (prov, order, is_store, is_scalar_store) = match &mut inst.op {
                 X86Op::Load { prov, order, .. } | X86Op::LoadScalarFp { prov, order, .. } => {
-                    (*prov, order, false)
+                    (*prov, order, false, false)
                 }
-                X86Op::Store { prov, order, .. } | X86Op::StoreScalarFp { prov, order, .. } => {
-                    (*prov, order, true)
+                X86Op::Store { ty, prov, order, .. } => {
+                    (*prov, order, true, *ty != crate::ir::MemType::V128)
                 }
+                X86Op::StoreScalarFp { prov, order, .. } => (*prov, order, true, true),
                 _ => continue,
             };
 
@@ -104,8 +120,17 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
             }
 
             if cfg.relaxed_tso {
-                *order = MemOrder::Relaxed;
-                stats.relaxed_tso_override += 1;
+                if cfg.store_release_non_loop_scalars
+                    && is_scalar_store
+                    && !in_loop
+                    && matches!(prov, MemProvenance::HeapOrGlobal)
+                {
+                    *order = MemOrder::TsoRelease;
+                    stats.remaining_tso += 1;
+                } else {
+                    *order = MemOrder::Relaxed;
+                    stats.relaxed_tso_override += 1;
+                }
                 continue;
             }
 
@@ -212,6 +237,7 @@ mod tests {
             volatile_meta: Some(vm),
             hardware_tso: false,
             relaxed_tso: false,
+            store_release_non_loop_scalars: false,
             max_layer: 1,
         };
         let stats = run(&mut func, &cfg);
@@ -284,5 +310,77 @@ mod tests {
         };
         assert_eq!(ord0, MemOrder::Relaxed);
         assert_eq!(ord1, MemOrder::SeqCst);
+    }
+
+    #[test]
+    fn test_selective_store_release_keeps_non_loop_scalar_stores_and_relaxes_loads_and_vectors() {
+        let mut func = X86Function {
+            name: "test_sel_sr".into(),
+            entry_rip: 0x14000_3000,
+            blocks: vec![BasicBlock {
+                id: BlockId(0),
+                guest_rip: 0x14000_3000,
+                phis: vec![],
+                flag_phis: vec![],
+                insts: vec![
+                    X86Inst {
+                        dst: Some(ValueId(1)),
+                        dst_width: Some(Width::W64),
+                        op: X86Op::Load {
+                            addr: AddrExpr::abs(0x2000),
+                            ty: MemType::I64,
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoAcquire,
+                        },
+                        guest_rip: 0x14000_3000,
+                        flag_def: None,
+                    },
+                    X86Inst {
+                        dst: None,
+                        dst_width: None,
+                        op: X86Op::Store {
+                            addr: AddrExpr::abs(0x2008),
+                            val: ValueId(1),
+                            ty: MemType::I64,
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoRelease,
+                        },
+                        guest_rip: 0x14000_3004,
+                        flag_def: None,
+                    },
+                    X86Inst {
+                        dst: None,
+                        dst_width: None,
+                        op: X86Op::Store {
+                            addr: AddrExpr::abs(0x2010),
+                            val: ValueId(2),
+                            ty: MemType::V128,
+                            prov: MemProvenance::HeapOrGlobal,
+                            order: MemOrder::TsoRelease,
+                        },
+                        guest_rip: 0x14000_3008,
+                        flag_def: None,
+                    },
+                ],
+                term: Terminator::Ret {
+                    ret_val: None,
+                    rsp_out: ValueId(0),
+                    out_gprs: vec![],
+                    out_xmms: vec![],
+                },
+            }],
+            next_value_id: 3,
+            next_flag_id: 0,
+        };
+        let cfg = TsoConfig {
+            relaxed_tso: true,
+            store_release_non_loop_scalars: true,
+            ..TsoConfig::default()
+        };
+        let stats = run(&mut func, &cfg);
+        assert_eq!(stats.remaining_tso, 1);
+        assert!(matches!(func.blocks[0].insts[0].op, X86Op::Load { order: MemOrder::Relaxed, .. }));
+        assert!(matches!(func.blocks[0].insts[1].op, X86Op::Store { order: MemOrder::TsoRelease, .. }));
+        assert!(matches!(func.blocks[0].insts[2].op, X86Op::Store { order: MemOrder::Relaxed, .. }));
     }
 }

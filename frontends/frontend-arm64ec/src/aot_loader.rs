@@ -1245,6 +1245,45 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
     }
 
     let deopt_bytes = deopt_table.as_ref().map_or(0, |b| b.len());
+    // Phase B2: Optional runtime per-RVA strict-TSO override (`CROSS86_TSO_STRICT_RVA=0x...,0x...`).
+    // Forces listed RVAs to fall back to JIT strict-TSO via `invalid_bits` without recompiling.
+    if let Some(raw_val) = windows_aarch64::config::environment_variable_ascii(b"CROSS86_TSO_STRICT_RVA") {
+        let decoded = String::from_utf16_lossy(&raw_val);
+        let mut forced = 0usize;
+        for tok in decoded
+            .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
+            .split(',')
+        {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+            if let Ok(target_rva) = u32::from_str_radix(hex, 16) {
+                for idx in 0..entry_count {
+                    let rva = match table {
+                        C86MetaTable::V1 { entries_ptr } => unsafe { (*entries_ptr.add(idx)).guest_rva },
+                        C86MetaTable::V2 { entries_ptr, .. } => unsafe { (*entries_ptr.add(idx)).guest_rva },
+                    };
+                    if rva == target_rva {
+                        let word = idx >> 6;
+                        let bit = 1u64 << (idx & 63);
+                        if word < inv_vec.len() {
+                            inv_vec[word].fetch_or(bit, Ordering::Release);
+                            forced += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if forced > 0 {
+            let mut omsg = String::new();
+            let _ = write!(&mut omsg, "AOT CROSS86_TSO_STRICT_RVA: forced {} RVA(s) to JIT strict-TSO", forced);
+            ntdll::debug_print(&omsg);
+        }
+    }
+
     let mut msg = String::new();
     let _ = write!(
         &mut msg,

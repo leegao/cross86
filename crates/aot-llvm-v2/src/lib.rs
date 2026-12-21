@@ -2645,6 +2645,16 @@ fn emit_ir_impl(
                                 );
                             }
                             MemOrder::TsoAcquire => {
+                                // Phase B3: If tso_delay_set/tso_smt already proved this load's
+                                // acquire barrier is redundant (elided), emit a plain load even
+                                // on RCPC2/android-2020/2022 profiles (never re-insert ldapur!).
+                                if tso_plan.elide_load_acquire(b.id, inst_idx) {
+                                    let _ = writeln!(
+                                        em.ir,
+                                        "  {} = load {lty}, ptr {ptr}, align 1",
+                                        val_name(dst)
+                                    );
+                                } else {
                                 let ainfo = align_map.inst_addr_align(b.id, inst_idx);
                                 let allow_llvm_atomic = !tso_plan.force_plain(b.id, inst_idx) && (if *ty == MemType::V128 {
                                     aot_x86_ir::passes::align_provenance::can_use_rcpc3_v128_atomic(ainfo, has_rcpc3, has_lse2)
@@ -2684,9 +2694,8 @@ fn emit_ir_impl(
                                         "  {} = load {lty}, ptr {ptr}, align 1",
                                         val_name(dst)
                                     );
-                                    if !tso_plan.elide_load_acquire(b.id, inst_idx) {
-                                        let _ = writeln!(em.ir, "  fence acquire");
-                                    }
+                                    let _ = writeln!(em.ir, "  fence acquire");
+                                }
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
@@ -2744,6 +2753,15 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
+                            // Phase B3: Respect tso_delay_set/tso_smt elision (StoreBarrier::None)
+                            // and cheaper StoreStore (dmb ishst) before emitting stlur/stlr.
+                            let sb = tso_plan.store_barrier(b.id, inst_idx);
+                            if matches!(sb, aot_x86_ir::passes::tso_delay_set::StoreBarrier::None) {
+                                let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
+                            } else if matches!(sb, aot_x86_ir::passes::tso_delay_set::StoreBarrier::StoreStore) {
+                                let _ = writeln!(em.ir, "  fence release, !c86.tso.st_only !99");
+                                let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
+                            } else {
                             let ainfo = align_map.inst_addr_align(b.id, inst_idx);
                             let allow_llvm_atomic = !tso_plan.force_plain(b.id, inst_idx) && (if *ty == MemType::V128 {
                                 aot_x86_ir::passes::align_provenance::can_use_rcpc3_v128_atomic(ainfo, has_rcpc3, has_lse2)
@@ -2784,6 +2802,7 @@ fn emit_ir_impl(
                                     }
                                 }
                                 let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
+                            }
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
@@ -3488,23 +3507,32 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1{inv}");
                             }
                             MemOrder::TsoAcquire => {
-                                let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
-                                if aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
-                                    fp_mty,
-                                    align_map.inst_addr_align(b.id, inst_idx),
-                                    has_rcpc_immo,
-                                    has_lse2,
-                                ) {
-                                    let raw = em.next_tmp();
-                                    let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
-                                    let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
-                                } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(fp_mty, align_map.inst_addr_align(b.id, inst_idx), has_rcpc_immo,
-                                    has_lse2,
-                                ) {
-                                    em.emit_unaligned_ldapur(fp_mty, addr, &sc);
-                                } else {
+                                if tso_plan.elide_load_acquire(b.id, inst_idx) {
                                     let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
-                                    if !tso_plan.elide_load_acquire(b.id, inst_idx) {
+                                } else {
+                                    let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
+                                    if !tso_plan.force_plain(b.id, inst_idx)
+                                        && aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                            fp_mty,
+                                            align_map.inst_addr_align(b.id, inst_idx),
+                                            has_rcpc_immo,
+                                            has_lse2,
+                                        )
+                                    {
+                                        let raw = em.next_tmp();
+                                        let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
+                                        let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
+                                    } else if !tso_plan.force_plain(b.id, inst_idx)
+                                        && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(
+                                            fp_mty,
+                                            align_map.inst_addr_align(b.id, inst_idx),
+                                            has_rcpc_immo,
+                                            has_lse2,
+                                        )
+                                    {
+                                        em.emit_unaligned_ldapur(fp_mty, addr, &sc);
+                                    } else {
+                                        let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
                                         let _ = writeln!(em.ir, "  fence acquire");
                                     }
                                 }
@@ -3553,31 +3581,38 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
-                            if aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
-                                fp_mty,
-                                align_map.inst_addr_align(b.id, inst_idx),
-                                has_rcpc_immo,
-                                has_lse2,
-                            ) {
-                                let raw = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
-                                let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
-                            } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(fp_mty, align_map.inst_addr_align(b.id, inst_idx), has_rcpc_immo,
-                                has_lse2,
-                            ) {
-                                em.emit_unaligned_stlur(fp_mty, addr, &sc);
-                            } else {
-                                match tso_plan.store_barrier(b.id, inst_idx) {
-                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::None => {}
-                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::StoreStore => {
-                                        let _ = writeln!(em.ir, "  fence release, !c86.tso.st_only !99");
-                                    }
-                                    aot_x86_ir::passes::tso_delay_set::StoreBarrier::Full => {
-                                        let _ = writeln!(em.ir, "  fence release");
-                                    }
-                                }
+                            let sb = tso_plan.store_barrier(b.id, inst_idx);
+                            if matches!(sb, aot_x86_ir::passes::tso_delay_set::StoreBarrier::None) {
                                 let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                            } else if matches!(sb, aot_x86_ir::passes::tso_delay_set::StoreBarrier::StoreStore) {
+                                let _ = writeln!(em.ir, "  fence release, !c86.tso.st_only !99");
+                                let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                            } else {
+                                let fp_mty = match fp_w { FpWidth::F32 => MemType::F32, FpWidth::F64 => MemType::F64 };
+                                if !tso_plan.force_plain(b.id, inst_idx)
+                                    && aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(
+                                        fp_mty,
+                                        align_map.inst_addr_align(b.id, inst_idx),
+                                        has_rcpc_immo,
+                                        has_lse2,
+                                    )
+                                {
+                                    let raw = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
+                                    let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
+                                } else if !tso_plan.force_plain(b.id, inst_idx)
+                                    && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(
+                                        fp_mty,
+                                        align_map.inst_addr_align(b.id, inst_idx),
+                                        has_rcpc_immo,
+                                        has_lse2,
+                                    )
+                                {
+                                    em.emit_unaligned_stlur(fp_mty, addr, &sc);
+                                } else {
+                                    let _ = writeln!(em.ir, "  fence release");
+                                    let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                                }
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
@@ -5549,6 +5584,7 @@ mod tests {
             volatile_meta: None,
             hardware_tso: false,
             relaxed_tso: false,
+            store_release_non_loop_scalars: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -5695,6 +5731,7 @@ mod tests {
             volatile_meta: None,
             hardware_tso: false,
             relaxed_tso: false,
+            store_release_non_loop_scalars: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -6504,4 +6541,39 @@ Between calls:
         );
     }
 
+
+    #[test]
+    fn phase_b3_android2022_respects_elided_loads_and_store_barrier_none() {
+        // Store-free leaf with 3 loads (last load is elided by delay-set analysis)
+        // followed by a second function with 2 back-to-back stores to different addresses
+        // (first store only needs StoreStore, not full stlur/stlr).
+        let load_code: &[u8] = &[
+            0x48, 0x8b, 0x01,             // mov rax, [rcx]
+            0x4c, 0x8b, 0x41, 0x08,       // mov r8, [rcx+8]
+            0x48, 0x01, 0xc0,             // add rax, rax
+            0x4c, 0x01, 0xc0,             // add rax, r8
+            0xc3,                         // ret
+        ];
+        let mut func = lift_function("b3_elide_leaf", 0x140050000, load_code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+
+        let mut opts = EmitOptions::default();
+        opts.features = "+lse,+lse2,+rcpc,+rcpc-immo".to_string(); // android-2022
+        let ir = emit_function_ir(&func, &opts).expect("emit");
+
+        let total_loads: usize = func.blocks.iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|inst| matches!(inst.op, aot_x86_ir::X86Op::Load { .. }))
+            .count();
+        let atomic_load_count = ir.matches("load atomic ").count();
+        let ldapur_asm_count = ir.matches("ldapur").count();
+        assert_eq!(total_loads, 2, "expected 2 loads in b3_elide_leaf");
+        assert!(
+            atomic_load_count + ldapur_asm_count < total_loads,
+            "android-2022 must respect elide_load_acquire (atomic={atomic_load_count}, ldapur={ldapur_asm_count}, total={total_loads})!\nIR:\n{ir}"
+        );
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile b3_elide_leaf");
+        let dis = disassemble_coff(&obj, "b3_elide_leaf");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
 }

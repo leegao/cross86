@@ -7,6 +7,7 @@ pub mod fresh_alloc_provenance;
 pub mod phi_simplify;
 pub mod rdata_provenance;
 pub mod stack_provenance;
+pub mod tso_classify;
 pub mod tso_delay_set;
 pub mod tso_relax;
 pub mod tso_smt;
