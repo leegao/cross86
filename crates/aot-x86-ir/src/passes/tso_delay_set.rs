@@ -423,6 +423,142 @@ pub fn analyze_with_features(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Phase 3: Linear Dataflow Unbounded Address-Dependency Load->Load Elision
+    // -------------------------------------------------------------------------
+    // Under ARMv8-A `aarch64.cat`, `addr-dep` (`dob`) is in `ob`, `dmb.ld` (`bob`)
+    // and `ldapur` (`Q`) are in `ob`, and `ob+` is transitive. Scanning each block
+    // in reverse order elides `dmb ishld` on `L1` whenever the very next shared
+    // memory op in the block is a load `L2` whose address is syntactically data-
+    // dependent on `L1` (excluding self-canceling ops like `xor x, x` / `sub x, x`)
+    // and `L2` itself has an acquire/barrier (or chains via addr-dep to one).
+    for b in &func.blocks {
+        let mut chain_ok: BTreeSet<usize> = BTreeSet::new();
+        for idx in (0..b.insts.len()).rev() {
+            let inst = &b.insts[idx];
+            let (is_non_atomic_tso_load, dst_opt) = match &inst.op {
+                X86Op::Load { ty, order, .. } => (
+                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, *ty),
+                    inst.dst,
+                ),
+                X86Op::LoadScalarFp { fp_w, order, .. } => (
+                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, fp_mem_ty(*fp_w)),
+                    inst.dst,
+                ),
+                _ => (false, None),
+            };
+            if !is_non_atomic_tso_load || plan.elided_load_acquires.contains(&(b.id, idx)) {
+                continue;
+            }
+            let Some(v1) = dst_opt else { continue };
+            let mut deps: BTreeSet<crate::ir::ValueId> = BTreeSet::new();
+            deps.insert(v1);
+            let mut elidable = false;
+            for j in (idx + 1)..b.insts.len() {
+                let nxt = &b.insts[j];
+                match &nxt.op {
+                    X86Op::Load { ty, addr, order, .. } => {
+                        if *order == MemOrder::Relaxed {
+                            continue;
+                        }
+                        if *order == MemOrder::TsoAcquire {
+                            let addr_dep = addr.base.map_or(false, |v| deps.contains(&v))
+                                || addr.index.map_or(false, |(v, _)| deps.contains(&v));
+                            let l2_ordered = is_atomic_inst(b.id, j, *ty)
+                                || !plan.elided_load_acquires.contains(&(b.id, j))
+                                || chain_ok.contains(&j);
+                            if addr_dep && l2_ordered {
+                                elidable = true;
+                            }
+                        }
+                        break;
+                    }
+                    X86Op::LoadScalarFp { fp_w, addr, order, .. } => {
+                        if *order == MemOrder::Relaxed {
+                            continue;
+                        }
+                        if *order == MemOrder::TsoAcquire {
+                            let addr_dep = addr.base.map_or(false, |v| deps.contains(&v))
+                                || addr.index.map_or(false, |(v, _)| deps.contains(&v));
+                            let l2_ordered = is_atomic_inst(b.id, j, fp_mem_ty(*fp_w))
+                                || !plan.elided_load_acquires.contains(&(b.id, j))
+                                || chain_ok.contains(&j);
+                            if addr_dep && l2_ordered {
+                                elidable = true;
+                            }
+                        }
+                        break;
+                    }
+                    X86Op::Store { ty, order, .. } => {
+                        if *order == MemOrder::Relaxed {
+                            continue;
+                        }
+                        if *order == MemOrder::TsoRelease
+                            && !is_atomic_inst(b.id, j, *ty)
+                            && plan.store_barrier(b.id, j) == StoreBarrier::Full
+                        {
+                            elidable = true;
+                        }
+                        break;
+                    }
+                    X86Op::StoreScalarFp { fp_w, order, .. } => {
+                        if *order == MemOrder::Relaxed {
+                            continue;
+                        }
+                        if *order == MemOrder::TsoRelease
+                            && !is_atomic_inst(b.id, j, fp_mem_ty(*fp_w))
+                            && plan.store_barrier(b.id, j) == StoreBarrier::Full
+                        {
+                            elidable = true;
+                        }
+                        break;
+                    }
+                    X86Op::Fence(FenceKind::Mfence) => {
+                        elidable = true;
+                        break;
+                    }
+                    X86Op::CallDirect { .. }
+                    | X86Op::CallExternal { .. }
+                    | X86Op::DeoptExit { .. }
+                    | X86Op::RepMovs { .. }
+                    | X86Op::RepStos { .. }
+                    | X86Op::RepScas { .. }
+                    | X86Op::AtomicCmpxchg { .. }
+                    | X86Op::AtomicXadd { .. }
+                    | X86Op::AtomicXchg { .. }
+                    | X86Op::Div { .. }
+                    | X86Op::Fence(_) => break,
+                    _ => {
+                        // Propagate syntactic data dependency through pure ALU/address ops,
+                        // excluding self-canceling binary ops (`xor x, x`, `sub x, x`) that
+                        // LLVM can fold to a constant 0 and sever hardware address dependency.
+                        let self_cancel = matches!(
+                            &nxt.op,
+                            X86Op::Alu {
+                                kind: crate::ir::AluKind::Xor | crate::ir::AluKind::Sub,
+                                lhs,
+                                rhs: Some(rhs),
+                                ..
+                            } if lhs == rhs
+                        );
+                        if !self_cancel {
+                            if let Some(d) = nxt.dst {
+                                if nxt.used_values().iter().any(|u| deps.contains(u)) {
+                                    deps.insert(d);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if elidable {
+                plan.elided_load_acquires.insert((b.id, idx));
+                plan.loads_elided += 1;
+                chain_ok.insert(idx);
+            }
+        }
+    }
+
     plan
 }
 
@@ -654,5 +790,29 @@ mod tests {
         let plan = analyze(&f, false);
         assert_eq!(plan.store_barrier(BlockId(0), 0), StoreBarrier::Full);
         assert_eq!(plan.store_barrier(BlockId(1), 0), StoreBarrier::StoreStore);
+    }
+
+    #[test]
+    fn phase3_unbounded_addr_dep_chain_elides_intermediate_dmb_ishld() {
+        // L1: mov rax, [rcx]
+        // L2: mov rax, [rax + 8]
+        // L3: mov rax, [rax + 16]
+        // L4: mov rax, [rax + 24]
+        // ret
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x01,             // mov rax, [rcx]
+            0x48, 0x8b, 0x40, 0x08,       // mov rax, [rax+8]
+            0x48, 0x8b, 0x40, 0x10,       // mov rax, [rax+16]
+            0x48, 0x8b, 0x40, 0x18,       // mov rax, [rax+24]
+            0xc3,                         // ret
+        ];
+        let mut func = crate::lift::lift_function("addr_dep_chain", 0x140009000, code, &crate::lift::LiftConfig::default()).expect("lift");
+        crate::passes::run_default_pipeline(&mut func, &crate::passes::tso_relax::TsoConfig::default());
+        let plan = analyze(&func, false);
+        assert!(
+            plan.loads_elided >= 3,
+            "3 intermediate loads in 4-hop addr-dep chain must have dmb ishld elided, got {}",
+            plan.loads_elided
+        );
     }
 }

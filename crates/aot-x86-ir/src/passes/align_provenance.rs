@@ -247,7 +247,24 @@ pub fn can_use_rcpc3_pair_atomic(addr_align: AlignInfo, has_rcpc3: bool, has_lse
 /// Unified hardware soundness predicate shared identically by `tso_delay_set`, `tso_smt`,
 /// and `aot-llvm-v2` so barrier analysis and IR emission never disagree across all widths
 /// (1B..8B RCPC2/LSE2 + 16B V128 RCPC3/LSE2).
+/// Unknown #146: On ARMv8.4-A (`FEAT_LSE2` + `FEAT_LRCPC2`, `SCTLR_EL1.nAA == 1`),
+/// unaligned 2B/4B/8B `ldapur`/`stlur` never generate alignment faults on Normal memory
+/// and preserve full acquirePC/release TSO ordering. Emitting them via inline asm avoids
+/// LLVM `align 4/8` UB and `__atomic_load`/`__atomic_store` libcalls.
 #[inline]
+pub fn can_use_unaligned_rcpc2_asm(
+    ty: MemType,
+    has_rcpc_immo: bool,
+    has_lse2: bool,
+) -> bool {
+    has_lse2
+        && has_rcpc_immo
+        && matches!(
+            ty,
+            MemType::I16 | MemType::I32 | MemType::I64 | MemType::F32 | MemType::F64
+        )
+}
+
 pub fn can_use_tso_atomic(
     ty: MemType,
     addr_align: AlignInfo,
@@ -259,6 +276,7 @@ pub fn can_use_tso_atomic(
         can_use_rcpc3_v128_atomic(addr_align, has_rcpc3, has_lse2)
     } else {
         can_use_rcpc2_atomic(ty, addr_align, has_rcpc_immo, has_lse2)
+            || can_use_unaligned_rcpc2_asm(ty, has_rcpc_immo, has_lse2)
     }
 }
 

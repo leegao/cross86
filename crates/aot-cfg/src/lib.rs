@@ -510,9 +510,11 @@ impl PeImage {
         };
 
         let mut leaf_seeds: BTreeSet<u32> = BTreeSet::new();
+        let mut lea_only_seeds: BTreeSet<u32> = BTreeSet::new();
         let mut seed_wl: VecDeque<u32> = VecDeque::new();
-        let enqueue_seed = |rva: u32, seeds: &mut BTreeSet<u32>, wl: &mut VecDeque<u32>| {
+        let enqueue_seed = |rva: u32, seeds: &mut BTreeSet<u32>, lea_only: &mut BTreeSet<u32>, wl: &mut VecDeque<u32>| {
             if rva != 0 && self.exec_section_end(rva).is_some() && !is_in_pdata(rva) {
+                lea_only.remove(&rva);
                 if seeds.insert(rva) {
                     wl.push_back(rva);
                 }
@@ -520,12 +522,14 @@ impl PeImage {
         };
 
         // 1. Entry point & PE exports
-        enqueue_seed(self.entry_point_rva, &mut leaf_seeds, &mut seed_wl);
+        enqueue_seed(self.entry_point_rva, &mut leaf_seeds, &mut lea_only_seeds, &mut seed_wl);
         for &exp_rva in &self.export_rvas {
-            enqueue_seed(exp_rva, &mut leaf_seeds, &mut seed_wl);
+            enqueue_seed(exp_rva, &mut leaf_seeds, &mut lea_only_seeds, &mut seed_wl);
         }
 
-        // 2. Scan all `.pdata` spans for direct CALL targets
+        // 2. Scan all `.pdata` spans for direct CALL targets and RIP-relative LEA code pointers
+        // (Unknown #148: discovers `.pdata`-less asm helpers like HUF_decompress4X1/4X2_fast_asm_loop
+        // invoked via function pointer).
         for &(beg, end) in &pdata_spans {
             let Some(bytes) = self.read_bytes_rva(beg, (end - beg) as usize) else {
                 continue;
@@ -539,7 +543,28 @@ impl PeImage {
                 if insn.flow_control() == FlowControl::Call {
                     let t = insn.near_branch_target();
                     if t >= self.image_base && t < self.image_base + self.image_size {
-                        enqueue_seed((t - self.image_base) as u32, &mut leaf_seeds, &mut seed_wl);
+                        enqueue_seed((t - self.image_base) as u32, &mut leaf_seeds, &mut lea_only_seeds, &mut seed_wl);
+                    }
+                } else if insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand() {
+                    let t = insn.ip_rel_memory_address();
+                    if t >= self.image_base && t < self.image_base + self.image_size {
+                        let trva = (t - self.image_base) as u32;
+                        if trva != 0 && self.exec_section_end(trva).is_some() && !is_in_pdata(trva) {
+                            if let Some(b4) = self.read_bytes_rva(trva, 4) {
+                                if b4[0] != 0xcc && !(b4[0] == 0x00 && b4[1] == 0x00) {
+                                    let mut probe = Decoder::with_ip(64, b4, t, DecoderOptions::NONE);
+                                    let first = probe.decode();
+                                    if !first.is_invalid()
+                                        && !matches!(first.mnemonic(), Mnemonic::Int3 | Mnemonic::Ud2 | Mnemonic::Hlt | Mnemonic::Nop)
+                                    {
+                                        if leaf_seeds.insert(trva) {
+                                            lea_only_seeds.insert(trva);
+                                            seed_wl.push_back(trva);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -562,6 +587,8 @@ impl PeImage {
             bb_wl.push_back(root_rva);
             let mut max_end: u32 = root_rva;
             let mut valid_first = false;
+            let mut saw_valid_exit = false;
+            let mut saw_invalid = false;
 
             while let Some(bb_rva) = bb_wl.pop_front() {
                 if !visited.insert(bb_rva) || bb_rva < root_rva || bb_rva >= hard_limit {
@@ -574,10 +601,12 @@ impl PeImage {
                 while dec.can_decode() {
                     let insn = dec.decode();
                     if insn.is_invalid() {
+                        saw_invalid = true;
                         break;
                     }
                     let mn = insn.mnemonic();
                     if matches!(mn, Mnemonic::Int3 | Mnemonic::Ud2 | Mnemonic::Hlt) {
+                        saw_invalid = true;
                         break;
                     }
                     if bb_rva == root_rva && !valid_first {
@@ -615,7 +644,7 @@ impl PeImage {
                                     bb_wl.push_back(trva);
                                 } else {
                                     // External tail-call target -> enqueue as separate leaf seed
-                                    enqueue_seed(trva, &mut leaf_seeds, &mut seed_wl);
+                                    enqueue_seed(trva, &mut leaf_seeds, &mut lea_only_seeds, &mut seed_wl);
                                 }
                             }
                             break;
@@ -624,16 +653,17 @@ impl PeImage {
                             let t = insn.near_branch_target();
                             if t >= self.image_base && t < self.image_base + self.image_size {
                                 let trva = (t - self.image_base) as u32;
-                                enqueue_seed(trva, &mut leaf_seeds, &mut seed_wl);
+                                enqueue_seed(trva, &mut leaf_seeds, &mut lea_only_seeds, &mut seed_wl);
                             }
                             if next_rva >= hard_limit || is_in_pdata(next_rva) || (next_rva != root_rva && leaf_seeds.contains(&next_rva)) {
                                 break;
                             }
                         }
-                        FlowControl::Return
-                        | FlowControl::IndirectBranch
-                        | FlowControl::Exception
-                        | FlowControl::Interrupt => {
+                        FlowControl::Return | FlowControl::IndirectBranch => {
+                            saw_valid_exit = true;
+                            break;
+                        }
+                        FlowControl::Exception | FlowControl::Interrupt => {
                             break;
                         }
                         FlowControl::IndirectCall => {
@@ -644,7 +674,8 @@ impl PeImage {
                     }
                 }
             }
-            if valid_first && max_end > root_rva {
+            let lea_ok = !lea_only_seeds.contains(&root_rva) || (saw_valid_exit && !saw_invalid);
+            if valid_first && max_end > root_rva && lea_ok {
                 raw_spans.insert(root_rva, max_end);
             }
         }

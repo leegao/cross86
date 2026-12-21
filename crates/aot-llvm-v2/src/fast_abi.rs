@@ -22,6 +22,8 @@ pub struct V2FastCallee {
     /// spanned by this callee's lifted x86-64 instructions (Unknown #133A SMC guard).
     pub guest_page_start: u64,
     pub guest_page_end: u64,
+    /// Approximate guest x86-64 code byte span of this callee (Unknown #147).
+    pub guest_bytes: u32,
     pub needs_state: bool,
     /// True iff the callee may write to `%state` on a returning path (e.g. calls `@__c86_ext_call`).
     /// False when `%state` is only read for `image_slide` (`rip_rel`) or `teb` (`seg_gs`).
@@ -79,6 +81,14 @@ impl V2FastCallee {
     #[inline]
     pub fn guest_page_span(&self) -> (u64, u64) {
         (self.guest_page_start, self.guest_page_end)
+    }
+
+    /// Unknown #147: True iff this callee is a small pure helper (`<= max_bytes`,
+    /// no external state-clobbering calls) safe for SMC-sound cross-4KiB inlining
+    /// when the caller's `.c86deps` includes this callee's page bits.
+    #[inline]
+    pub fn is_small_smc_inlineable(&self, max_bytes: u32) -> bool {
+        max_bytes > 0 && self.guest_bytes <= max_bytes && !self.clobbers_state
     }
 
     pub fn is_cross_shard_eligible(&self) -> bool {
@@ -143,6 +153,7 @@ pub struct FnSummary {
     pub sym: String,
     guest_page_start: u64,
     guest_page_end: u64,
+    guest_bytes: u32,
     local_needs_state: bool,
     local_clobbers_state: bool,
     local_mod_gprs: BTreeSet<Gpr>,
@@ -851,6 +862,14 @@ fn compute_local_gpr_escapes(
                     }
                 }
             }
+            Terminator::TailJump { target_rip, out_gprs, .. } => {
+                local_escape_gprs |= get_t(target_rip);
+                for &(g, v) in out_gprs {
+                    if !matches!(g, Gpr::Rsp | Gpr::Rbp) {
+                        local_escape_gprs |= get_t(&v);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -941,7 +960,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
     let (saved_gpr_slots, saved_xmm_slots, prologue_bb_idx, gpr_save_insts, xmm_save_insts) =
         find_saved_callee_slots(func, &defs);
     let has_mid_fn_deopt = func.blocks.iter().any(|b| {
-        matches!(b.term, Terminator::Deopt { .. } | Terminator::Switch { .. })
+        matches!(b.term, Terminator::Deopt { .. } | Terminator::TailJump { .. } | Terminator::Switch { .. })
             || b.insts.iter().any(|i| matches!(i.op, X86Op::Div { .. } | X86Op::DeoptExit { .. }))
     });
 
@@ -1156,6 +1175,17 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
     let (local_escape_gprs, call_escape_deps) =
         compute_local_gpr_escapes(func, &defs, &call_in_gprs, &saved_gpr_slots);
     let (guest_page_start, guest_page_end) = function_guest_page_span(func);
+    let mut min_rip = func.entry_rip;
+    let mut max_rip = func.entry_rip;
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if inst.guest_rip != 0 {
+                min_rip = min_rip.min(inst.guest_rip);
+                max_rip = max_rip.max(inst.guest_rip);
+            }
+        }
+    }
+    let guest_bytes = max_rip.saturating_sub(min_rip).saturating_add(16).min(u32::MAX as u64) as u32;
     let local_align_map = align_provenance::analyze_with_params(func, &BTreeMap::new(), allocators);
     let call_arg_aligns = align_provenance::extract_call_arg_aligns(func, &local_align_map);
     let lea_taken_vas = align_provenance::extract_lea_taken_vas(func);
@@ -1163,6 +1193,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         sym,
         guest_page_start,
         guest_page_end,
+        guest_bytes,
         local_needs_state,
         local_clobbers_state,
         local_mod_gprs,
@@ -1491,6 +1522,7 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
                         sym: s.sym.clone(),
                         guest_page_start: s.guest_page_start,
                         guest_page_end: s.guest_page_end,
+                        guest_bytes: s.guest_bytes,
                         needs_state: needs_state[&va],
                         clobbers_state: clobbers_state[&va],
                         entry_gprs: need_gprs[&va].iter().copied().collect(),

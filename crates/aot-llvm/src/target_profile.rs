@@ -55,6 +55,10 @@ pub enum TargetProfile {
     /// Android 2020+ flagship/midrange baseline (Snapdragon 865 / Dimensity 1000 / Tensor G1+):
     /// ARMv8.2-A + `FEAT_LSE` + `FEAT_LRCPC` + `FEAT_LRCPC2`.
     Android2020,
+    /// Android 2022+ / ARMv8.4-A server baseline (Snapdragon 8 Gen 1+, Tensor G2+,
+    /// Neoverse N1/N2 / `ubuntu-24.04-arm`):
+    /// ARMv8.4-A + `FEAT_LSE` + `FEAT_LSE2` + `FEAT_LRCPC` + `FEAT_LRCPC2` (no `FEAT_LRCPC3`).
+    Android2022,
     /// Android 2024+ flagship baseline (Snapdragon 8 Gen 3 / 8 Elite / Dimensity 9300+):
     /// ARMv9.2-A + `FEAT_LSE` + `FEAT_LSE2` + `FEAT_LRCPC` + `FEAT_LRCPC2` + `FEAT_LRCPC3`.
     Android2024,
@@ -78,9 +82,10 @@ impl TargetProfile {
         match raw.to_ascii_lowercase().as_str() {
             "generic" | "armv8.0" | "baseline" => Ok(Self::Generic),
             "android-2020" | "android2020" => Ok(Self::Android2020),
+            "android-2022" | "android2022" => Ok(Self::Android2022),
             "android-2024" | "android2024" => Ok(Self::Android2024),
             _ => Err(format!(
-                "invalid --target-profile='{raw}' (expected generic|android-2020|android-2024)"
+                "invalid --target-profile='{raw}' (expected generic|android-2020|android-2022|android-2024)"
             )),
         }
     }
@@ -90,6 +95,7 @@ impl TargetProfile {
         match self {
             Self::Generic => "generic",
             Self::Android2020 => "android-2020",
+            Self::Android2022 => "android-2022",
             Self::Android2024 => "android-2024",
         }
     }
@@ -129,6 +135,15 @@ impl TargetProfile {
                 profile: self,
                 llvm_features: "+lse,+rcpc,+rcpc-immo",
                 required_meta_flags: C86_GLOBAL_FLAG_REQUIRES_LSE
+                    | C86_GLOBAL_FLAG_REQUIRES_RCPC
+                    | C86_GLOBAL_FLAG_REQUIRES_RCPC2,
+                enable_rcpc2: true,
+            },
+            Self::Android2022 => ResolvedTargetIsa {
+                profile: self,
+                llvm_features: "+lse,+lse2,+rcpc,+rcpc-immo",
+                required_meta_flags: C86_GLOBAL_FLAG_REQUIRES_LSE
+                    | C86_GLOBAL_FLAG_REQUIRES_LSE2
                     | C86_GLOBAL_FLAG_REQUIRES_RCPC
                     | C86_GLOBAL_FLAG_REQUIRES_RCPC2,
                 enable_rcpc2: true,
@@ -220,5 +235,23 @@ mod tests {
         assert_eq!(C86_GLOBAL_FLAG_VOLATILE_META & C86_GLOBAL_ISA_REQUIRED_MASK, 0);
         assert_eq!(C86_GLOBAL_FLAG_TSO_RELAXED & C86_GLOBAL_ISA_REQUIRED_MASK, 0);
         assert_eq!(C86_GLOBAL_FLAG_TSO_DUAL_ST & C86_GLOBAL_ISA_REQUIRED_MASK, 0);
+    }
+
+    #[test]
+    fn android_2022_profile_matches_neoverse_lse2_rcpc2_without_rcpc3() {
+        let p = TargetProfile::parse("android-2022").expect("parse");
+        assert_eq!(p, TargetProfile::Android2022);
+        assert_eq!(p.as_str(), "android-2022");
+        let r = p.resolve(false, false, 5);
+        assert_eq!(r.llvm_features, "+lse,+lse2,+rcpc,+rcpc-immo");
+        assert!(r.enable_rcpc2);
+        assert_eq!(
+            r.required_meta_flags,
+            C86_GLOBAL_FLAG_REQUIRES_LSE
+                | C86_GLOBAL_FLAG_REQUIRES_LSE2
+                | C86_GLOBAL_FLAG_REQUIRES_RCPC
+                | C86_GLOBAL_FLAG_REQUIRES_RCPC2
+        );
+        assert_eq!(r.required_meta_flags & C86_GLOBAL_FLAG_REQUIRES_RCPC3, 0);
     }
 }

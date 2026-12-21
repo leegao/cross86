@@ -146,6 +146,9 @@ impl StateSync {
         v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
         calls: &mut StateSyncCalls,
     ) {
+        if !is_guest_context {
+            return;
+        }
         match op {
             X86Op::EntryGpr(g) if is_guest_context => {
                 if let Some(d) = dst {
@@ -215,7 +218,7 @@ pub(crate) fn compute_block_entry_sync(
     v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
 ) -> BTreeMap<BlockId, StateSync> {
     let n = func.blocks.len();
-    if n == 0 {
+    if n == 0 || !is_guest_context {
         return BTreeMap::new();
     }
 
@@ -239,7 +242,7 @@ pub(crate) fn compute_block_entry_sync(
                 v.push(*default);
                 v
             }
-            Terminator::Ret { .. } | Terminator::Deopt { .. } => vec![],
+            Terminator::Ret { .. } | Terminator::Deopt { .. } | Terminator::TailJump { .. } => vec![],
         };
         for s_id in raw_succs {
             if let Some(&s_idx) = id_to_idx.get(&s_id) {
@@ -690,6 +693,7 @@ mod tests {
                 sym: "ro_state_callee".to_string(),
                 guest_page_start: 0x1,
                 guest_page_end: 0x1,
+                guest_bytes: 32,
                 needs_state: true,
                 clobbers_state: false,
                 entry_gprs: vec![Gpr::Rsp],

@@ -513,7 +513,7 @@ fn run() -> Result<(), String> {
         shard_size = 250;
     }
     if use_v2_ir && !shard_bytes_explicit {
-        shard_bytes = 131_072; // 128 KB guest .text cap per shard (Unknown #128)
+        shard_bytes = 524_288; // 512 KB guest .text cap per shard (Unknown #147)
     }
     let total_guest_bytes: usize = funcs.iter().map(function_guest_bytes).sum();
     let sharded = funcs.len() > shard_size
@@ -709,6 +709,7 @@ fn run() -> Result<(), String> {
             param_aligns: BTreeMap::new(),
             allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
             single_thread_guarded: false,
+            ..Default::default()
         })
     } else {
         None
@@ -770,8 +771,50 @@ fn run() -> Result<(), String> {
         }
         set
     };
+    let v2_memop_targets: BTreeMap<u64, aot_llvm_v2::InlineMemOp> = {
+        let mut map = BTreeMap::new();
+        for (op, names) in [
+            (aot_llvm_v2::InlineMemOp::Memcpy, &["memcpy"][..]),
+            (aot_llvm_v2::InlineMemOp::Memset, &["memset"][..]),
+            (aot_llvm_v2::InlineMemOp::Memmove, &["memmove"][..]),
+        ] {
+            let iat_rvas = pe.import_iat_rvas_matching(|sym| {
+                let low = sym.to_ascii_lowercase();
+                names.iter().any(|&n| low == n)
+            });
+            for &rva in &iat_rvas {
+                map.insert(pe.image_base + rva as u64, op);
+            }
+            if !iat_rvas.is_empty() {
+                for f in &funcs {
+                    let rva = f.root_rva;
+                    if let Some(b6) = pe.read_bytes_rva(rva, 6) {
+                        if b6[0] == 0xff && b6[1] == 0x25 {
+                            let disp = i32::from_le_bytes([b6[2], b6[3], b6[4], b6[5]]) as i64;
+                            let target_rva = (rva as i64 + 6 + disp) as u32;
+                            if iat_rvas.contains(&target_rva) {
+                                map.insert(pe.image_base + rva as u64, op);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !map.is_empty() {
+            eprintln!(
+                "[v2] Unknown #144 inline memop discovery: {} IAT/thunk target(s)",
+                map.len(),
+            );
+        }
+        map
+    };
     if let Some(ref mut eopts) = v2_emit_opts_opt {
         eopts.allocators = v2_aligned_allocators.clone();
+        eopts.memop_targets = v2_memop_targets;
+        eopts.tso_memop_fences = !effective_relaxed_tso;
+        if v2_c86meta && !pe.has_writable_code_section {
+            eopts.cross_page_inline_max_bytes = 128;
+        }
     }
     let mut v2_external_align_roots = collect_pe_external_alignment_roots(&pe);
     let mut v2_sharded_allowed_rvas: Option<BTreeSet<u32>> = None;

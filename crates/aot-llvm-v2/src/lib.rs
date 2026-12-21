@@ -119,6 +119,109 @@ impl EhSpec {
     }
 }
 
+/// Unknown #144: Win64 CRT memory operations eligible for freestanding inline
+/// `"no-builtins"` LLVM IR lowering (eliminating `@__c86_ext_call` bridge overhead).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineMemOp {
+    Memcpy,
+    Memset,
+    Memmove,
+}
+
+impl InlineMemOp {
+    fn sym_name(self) -> &'static str {
+        match self {
+            InlineMemOp::Memcpy => "@__c86_inline_memcpy",
+            InlineMemOp::Memset => "@__c86_inline_memset",
+            InlineMemOp::Memmove => "@__c86_inline_memmove",
+        }
+    }
+
+    fn helper_ir(self) -> String {
+        match self {
+            InlineMemOp::Memcpy => concat!(
+                "define internal fastcc i64 @__c86_inline_memcpy(i64 %dst, i64 %src, i64 %len) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %z = icmp eq i64 %len, 0\n",
+                "  br i1 %z, label %done, label %loop.pre\n",
+                "loop.pre:\n",
+                "  %dp = inttoptr i64 %dst to ptr\n",
+                "  %sp = inttoptr i64 %src to ptr\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %loop.pre ], [ %i1, %loop ]\n",
+                "  %sp_i = getelementptr inbounds i8, ptr %sp, i64 %i\n",
+                "  %b = load i8, ptr %sp_i, align 1\n",
+                "  %dp_i = getelementptr inbounds i8, ptr %dp, i64 %i\n",
+                "  store i8 %b, ptr %dp_i, align 1\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  %c = icmp ult i64 %i1, %len\n",
+                "  br i1 %c, label %loop, label %done\n",
+                "done:\n",
+                "  ret i64 %dst\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Memset => concat!(
+                "define internal fastcc i64 @__c86_inline_memset(i64 %dst, i64 %val, i64 %len) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %z = icmp eq i64 %len, 0\n",
+                "  br i1 %z, label %done, label %loop.pre\n",
+                "loop.pre:\n",
+                "  %dp = inttoptr i64 %dst to ptr\n",
+                "  %b = trunc i64 %val to i8\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %loop.pre ], [ %i1, %loop ]\n",
+                "  %dp_i = getelementptr inbounds i8, ptr %dp, i64 %i\n",
+                "  store i8 %b, ptr %dp_i, align 1\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  %c = icmp ult i64 %i1, %len\n",
+                "  br i1 %c, label %loop, label %done\n",
+                "done:\n",
+                "  ret i64 %dst\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Memmove => concat!(
+                "define internal fastcc i64 @__c86_inline_memmove(i64 %dst, i64 %src, i64 %len) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %z = icmp eq i64 %len, 0\n",
+                "  %eq = icmp eq i64 %dst, %src\n",
+                "  %skip = or i1 %z, %eq\n",
+                "  br i1 %skip, label %done, label %chk\n",
+                "chk:\n",
+                "  %dp = inttoptr i64 %dst to ptr\n",
+                "  %sp = inttoptr i64 %src to ptr\n",
+                "  %gt = icmp ugt i64 %dst, %src\n",
+                "  %diff = sub i64 %dst, %src\n",
+                "  %ov = icmp ult i64 %diff, %len\n",
+                "  %bwd = and i1 %gt, %ov\n",
+                "  br i1 %bwd, label %bwd.loop, label %fwd.loop\n",
+                "fwd.loop:\n",
+                "  %fi = phi i64 [ 0, %chk ], [ %fi1, %fwd.loop ]\n",
+                "  %fsp = getelementptr inbounds i8, ptr %sp, i64 %fi\n",
+                "  %fb = load i8, ptr %fsp, align 1\n",
+                "  %fdp = getelementptr inbounds i8, ptr %dp, i64 %fi\n",
+                "  store i8 %fb, ptr %fdp, align 1\n",
+                "  %fi1 = add nuw i64 %fi, 1\n",
+                "  %fc = icmp ult i64 %fi1, %len\n",
+                "  br i1 %fc, label %fwd.loop, label %done\n",
+                "bwd.loop:\n",
+                "  %bi = phi i64 [ %len, %chk ], [ %bi1, %bwd.loop ]\n",
+                "  %bi1 = sub nuw i64 %bi, 1\n",
+                "  %bsp = getelementptr inbounds i8, ptr %sp, i64 %bi1\n",
+                "  %bb = load i8, ptr %bsp, align 1\n",
+                "  %bdp = getelementptr inbounds i8, ptr %dp, i64 %bi1\n",
+                "  store i8 %bb, ptr %bdp, align 1\n",
+                "  %bc = icmp ne i64 %bi1, 0\n",
+                "  br i1 %bc, label %bwd.loop, label %done\n",
+                "done:\n",
+                "  ret i64 %dst\n",
+                "}\n",
+            ).to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub triple: String,
@@ -136,6 +239,9 @@ pub struct EmitOptions {
     /// any 4 KiB guest page outside the caller's own page range are marked `noinline` so LLVM
     /// cannot bake a cross-page callee body into the caller. Same-page helpers remain inlineable.
     pub allow_cross_page_v2_inlining: bool,
+    /// Unknown #147: Maximum guest byte span for SMC-sound cross-4KiB inlining of pure
+    /// leaf helpers (`!clobbers_state`) when `.c86deps` propagates callee page bits (0 = disabled).
+    pub cross_page_inline_max_bytes: u32,
     /// Unknown #139: Proven interprocedural entry GPR alignment facts (empty for external roots).
     pub param_aligns: BTreeMap<Gpr, aot_x86_ir::passes::align_provenance::AlignInfo>,
     /// Unknown #139: Known 16-byte-aligned Win64 allocator IAT/thunk VAs.
@@ -146,6 +252,12 @@ pub struct EmitOptions {
     /// so in-flight `_st` frames immediately resume in strict mode after `CreateThread`
     /// or `NtMapViewOfSection`.
     pub single_thread_guarded: bool,
+    /// Unknown #144: Map from Win64 IAT slot VA or 6-byte `ff 25` thunk VA to an inlineable
+    /// freestanding `"no-builtins"` memory operation (`memcpy`/`memset`/`memmove`).
+    pub memop_targets: BTreeMap<u64, InlineMemOp>,
+    /// When `true` (TSO-enabled builds), emit boundary `fence release`/`fence acquire` around
+    /// inline `@__c86_inline_mem*` helpers while keeping the inner loop barrier-free.
+    pub tso_memop_fences: bool,
 }
 
 impl Default for EmitOptions {
@@ -159,9 +271,12 @@ impl Default for EmitOptions {
             eh_spec: None,
             external_v2_fast_abi: false,
             allow_cross_page_v2_inlining: false,
+            cross_page_inline_max_bytes: 0,
             param_aligns: BTreeMap::new(),
             allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
             single_thread_guarded: false,
+            memop_targets: BTreeMap::new(),
+            tso_memop_fences: true,
         }
     }
 }
@@ -417,6 +532,13 @@ fn block_split_count(op: &X86Op) -> usize {
 #[derive(Debug, Clone)]
 enum CallResultSource {
     FromState,
+    /// Unknown #149: In `V2FastInner`, call results from `@__c86_ext_call` are captured
+    /// from `%state` immediately after the call, right before the outer caller's saved
+    /// `%state` slots are restored.
+    FromCapturedState {
+        gprs: BTreeMap<Gpr, String>,
+        xmms: BTreeMap<Xmm, String>,
+    },
     FromFastStruct {
         res_var: String,
         ret_ty: String,
@@ -425,6 +547,209 @@ enum CallResultSource {
         pre_gprs: BTreeMap<Gpr, ValueId>,
         pre_xmms: BTreeMap<Xmm, ValueId>,
     },
+}
+
+const WIN64_VOLATILE_GPRS: [Gpr; 7] = [
+    Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::R8, Gpr::R9, Gpr::R10, Gpr::R11,
+];
+
+/// Unknown #149: Computes the transitive set of `ValueId`s in a `V2FastInner` function
+/// that originate solely from `EntryGpr`/`EntryXmm` registers omitted from `sig`.
+/// Those values are emitted as dummy `0` inside `V2FastInner` and must never be
+/// flushed into `%state` (which holds the outer caller's real live register values).
+fn compute_omitted_v2_entry_vals(
+    func: &X86Function,
+    sig: &V2FastCallee,
+    v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
+) -> BTreeSet<ValueId> {
+    let mut omitted: BTreeSet<ValueId> = BTreeSet::new();
+    let mut call_direct_info: BTreeMap<ValueId, (u64, &[(Gpr, ValueId)], &[(Xmm, ValueId)])> = BTreeMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let Some(dst) = inst.dst {
+                match &inst.op {
+                    X86Op::EntryGpr(g) if !sig.entry_gprs.contains(g) => {
+                        omitted.insert(dst);
+                    }
+                    X86Op::EntryXmm(x) if !sig.entry_xmms.contains(x) => {
+                        omitted.insert(dst);
+                    }
+                    X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
+                        call_direct_info.insert(dst, (*target_va, in_gprs.as_slice(), in_xmms.as_slice()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if omitted.is_empty() {
+        return omitted;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if omitted.contains(&phi.dst) {
+                    continue;
+                }
+                let mut any_non_self = false;
+                let mut all_omitted = true;
+                for &(_, v) in &phi.incoming {
+                    if v == phi.dst {
+                        continue;
+                    }
+                    any_non_self = true;
+                    if !omitted.contains(&v) {
+                        all_omitted = false;
+                        break;
+                    }
+                }
+                if any_non_self && all_omitted {
+                    omitted.insert(phi.dst);
+                    changed = true;
+                }
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                if omitted.contains(&dst) {
+                    continue;
+                }
+                let is_omitted = match &inst.op {
+                    X86Op::Copy(_, src) => omitted.contains(src),
+                    X86Op::CallResultGpr { call_id, gpr } => {
+                        if let Some(&(target_va, in_gprs, _)) = call_direct_info.get(call_id) {
+                            v2_fast_callees.get(&target_va).map_or(false, |callee| {
+                                !callee.out_gprs.contains(gpr)
+                                    && in_gprs
+                                        .iter()
+                                        .find(|(g, _)| g == gpr)
+                                        .map_or(false, |(_, v)| omitted.contains(v))
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                    X86Op::CallResultXmm { call_id, xmm } => {
+                        if let Some(&(target_va, _, in_xmms)) = call_direct_info.get(call_id) {
+                            v2_fast_callees.get(&target_va).map_or(false, |callee| {
+                                !callee.out_xmms.contains(xmm)
+                                    && in_xmms
+                                        .iter()
+                                        .find(|(x, _)| x == xmm)
+                                        .map_or(false, |(_, v)| omitted.contains(v))
+                            })
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if is_omitted {
+                    omitted.insert(dst);
+                    changed = true;
+                }
+            }
+        }
+    }
+    omitted
+}
+
+/// Pre-scans `func` for which `CallResultGpr`/`CallResultXmm` registers are read
+/// from each call token so `V2FastInner` only captures needed outputs before restoring `%state`.
+fn compute_call_needed_results(
+    func: &X86Function,
+) -> (BTreeMap<ValueId, BTreeSet<Gpr>>, BTreeMap<ValueId, BTreeSet<Xmm>>) {
+    let mut gprs: BTreeMap<ValueId, BTreeSet<Gpr>> = BTreeMap::new();
+    let mut xmms: BTreeMap<ValueId, BTreeSet<Xmm>> = BTreeMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if inst.dst.is_none() {
+                continue;
+            }
+            match &inst.op {
+                X86Op::CallResultGpr { call_id, gpr } => {
+                    gprs.entry(*call_id).or_default().insert(*gpr);
+                }
+                X86Op::CallResultXmm { call_id, xmm } => {
+                    xmms.entry(*call_id).or_default().insert(*xmm);
+                }
+                _ => {}
+            }
+        }
+    }
+    (gprs, xmms)
+}
+
+/// Unknown #149: Tracks `%state` slots saved prior to an `@__c86_ext_call` inside
+/// `EmitMode::V2FastInner` so they are restored immediately after capturing call results.
+#[derive(Debug, Default)]
+struct SavedV2StateSlots {
+    gprs: Vec<(Gpr, String)>,
+    xmms: Vec<(Xmm, String)>,
+}
+
+impl SavedV2StateSlots {
+    fn is_empty(&self) -> bool {
+        self.gprs.is_empty() && self.xmms.is_empty()
+    }
+
+    fn save_gpr_slot(&mut self, em: &mut Emitter, g: Gpr) {
+        if self.gprs.iter().any(|(existing, _)| *existing == g) {
+            return;
+        }
+        let p = em.next_tmp();
+        let old = em.next_tmp();
+        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+        let _ = writeln!(em.ir, "  {old} = load i64, ptr {p}, align 8");
+        self.gprs.push((g, old));
+    }
+
+    fn save_xmm_slot(&mut self, em: &mut Emitter, x: Xmm) {
+        if self.xmms.iter().any(|(existing, _)| *existing == x) {
+            return;
+        }
+        let p = em.next_tmp();
+        let old = em.next_tmp();
+        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+        let _ = writeln!(em.ir, "  {old} = load <2 x i64>, ptr {p}, align 16");
+        self.xmms.push((x, old));
+    }
+
+    /// Saves any Win64 volatile slots not in `sig.out_gprs`/`sig.out_xmms` that an
+    /// external callee could clobber even when `V2FastInner` itself omitted them.
+    fn save_unreturned_volatiles(&mut self, em: &mut Emitter, sig: &V2FastCallee) {
+        for g in WIN64_VOLATILE_GPRS {
+            if !sig.out_gprs.contains(&g) {
+                self.save_gpr_slot(em, g);
+            }
+        }
+        for idx in 0..6u8 {
+            let x = Xmm(idx);
+            if !sig.out_xmms.contains(&x) {
+                self.save_xmm_slot(em, x);
+            }
+        }
+    }
+
+    fn emit_restore_into(&self, out: &mut String, em: &mut Emitter) {
+        for &(g, ref old) in &self.gprs {
+            let p = em.next_tmp();
+            let _ = writeln!(out, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+            let _ = writeln!(out, "  store i64 {old}, ptr {p}, align 8");
+        }
+        for &(x, ref old) in &self.xmms {
+            let p = em.next_tmp();
+            let _ = writeln!(out, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+            let _ = writeln!(out, "  store <2 x i64> {old}, ptr {p}, align 16");
+        }
+    }
+
+    fn emit_restore(&self, em: &mut Emitter) {
+        let mut buf = String::new();
+        self.emit_restore_into(&mut buf, em);
+        em.ir.push_str(&buf);
+    }
 }
 
 struct Emitter {
@@ -453,6 +778,98 @@ impl Emitter {
             call_sources: BTreeMap::new(),
             rip_anchor_base: None,
         }
+    }
+
+    /// Unknown #146: Emits ARMv8.4-A `FEAT_LSE2 + FEAT_LRCPC2` unaligned-safe `ldapur`/`ldapurh`
+    /// via inline asm (avoiding LLVM `align 4/8` UB and `__atomic_load` libcalls), folding
+    /// `[-256, 255]` displacements directly into the instruction.
+    fn emit_unaligned_ldapur(&mut self, ty: MemType, addr: &AddrExpr, dst_name: &str) {
+        let (mnemonic, reg_fmt, ity, is_fp) = match ty {
+            MemType::I16 => ("ldapurh", "${0:w}", "i16", false),
+            MemType::I32 => ("ldapur", "${0:w}", "i32", false),
+            MemType::I64 => ("ldapur", "$0", "i64", false),
+            MemType::F32 => ("ldapur", "${0:w}", "i32", true),
+            MemType::F64 => ("ldapur", "$0", "i64", true),
+            _ => unreachable!("emit_unaligned_ldapur called for unsupported type {:?}", ty),
+        };
+        let raw_dst = if is_fp { self.next_tmp() } else { dst_name.to_string() };
+        if let (Some(base), None, false, false) = (addr.base, addr.index, addr.rip_rel, addr.seg_gs) {
+            if (-256..=255).contains(&addr.disp) {
+                let bv = val_name(base);
+                if addr.disp == 0 {
+                    let _ = writeln!(
+                        self.ir,
+                        "  {raw_dst} = call {ity} asm sideeffect \"{mnemonic} {reg_fmt}, [$1]\", \"=r,r,~{{memory}}\"(i64 {bv})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.ir,
+                        "  {raw_dst} = call {ity} asm sideeffect \"{mnemonic} {reg_fmt}, [$1, #{}]\", \"=r,r,~{{memory}}\"(i64 {bv})",
+                        addr.disp
+                    );
+                }
+            } else {
+                let ptr = self.emit_addr(addr);
+                let _ = writeln!(
+                    self.ir,
+                    "  {raw_dst} = call {ity} asm sideeffect \"{mnemonic} {reg_fmt}, [$1]\", \"=r,r,~{{memory}}\"(ptr {ptr})"
+                );
+            }
+        } else {
+            let ptr = self.emit_addr(addr);
+            let _ = writeln!(
+                self.ir,
+                "  {raw_dst} = call {ity} asm sideeffect \"{mnemonic} {reg_fmt}, [$1]\", \"=r,r,~{{memory}}\"(ptr {ptr})"
+            );
+        }
+        if is_fp {
+            let fty = if ty == MemType::F32 { "float" } else { "double" };
+            let _ = writeln!(self.ir, "  {dst_name} = bitcast {ity} {raw_dst} to {fty}");
+        }
+    }
+
+    /// Unknown #146: Emits ARMv8.4-A `FEAT_LSE2 + FEAT_LRCPC2` unaligned-safe `stlur`/`stlurh`
+    /// via inline asm, folding `[-256, 255]` displacements directly into the instruction.
+    fn emit_unaligned_stlur(&mut self, ty: MemType, addr: &AddrExpr, val_str: &str) {
+        let (mnemonic, reg_fmt, ity, is_fp) = match ty {
+            MemType::I16 => ("stlurh", "${0:w}", "i16", false),
+            MemType::I32 => ("stlur", "${0:w}", "i32", false),
+            MemType::I64 => ("stlur", "$0", "i64", false),
+            MemType::F32 => ("stlur", "${0:w}", "i32", true),
+            MemType::F64 => ("stlur", "$0", "i64", true),
+            _ => unreachable!("emit_unaligned_stlur called for unsupported type {:?}", ty),
+        };
+        let raw_val = if is_fp {
+            let tmp = self.next_tmp();
+            let fty = if ty == MemType::F32 { "float" } else { "double" };
+            let _ = writeln!(self.ir, "  {tmp} = bitcast {fty} {val_str} to {ity}");
+            tmp
+        } else {
+            val_str.to_string()
+        };
+        if let (Some(base), None, false, false) = (addr.base, addr.index, addr.rip_rel, addr.seg_gs) {
+            if (-256..=255).contains(&addr.disp) {
+                let bv = val_name(base);
+                if addr.disp == 0 {
+                    let _ = writeln!(
+                        self.ir,
+                        "  call void asm sideeffect \"{mnemonic} {reg_fmt}, [$1]\", \"r,r,~{{memory}}\"({ity} {raw_val}, i64 {bv})"
+                    );
+                } else {
+                    let _ = writeln!(
+                        self.ir,
+                        "  call void asm sideeffect \"{mnemonic} {reg_fmt}, [$1, #{}]\", \"r,r,~{{memory}}\"({ity} {raw_val}, i64 {bv})",
+                        addr.disp
+                    );
+                }
+                return;
+            }
+        }
+        let ptr = self.emit_addr(addr);
+        let _ = writeln!(
+            self.ir,
+            "  call void asm sideeffect \"{mnemonic} {reg_fmt}, [$1]\", \"r,r,~{{memory}}\"({ity} {raw_val}, ptr {ptr})"
+        );
     }
 
     fn emit_rip_va(&mut self, va: u64) -> String {
@@ -1044,7 +1461,7 @@ fn emit_ir_impl(
                             caller_page_span,
                             callee.guest_page_span(),
                         );
-                        if cross_page && !opts.allow_cross_page_v2_inlining {
+                        if cross_page && !opts.allow_cross_page_v2_inlining && !callee.is_small_smc_inlineable(opts.cross_page_inline_max_bytes) {
                             uses_smc_guard = true;
                             rip_rel_count += 2;
                         }
@@ -1139,26 +1556,47 @@ fn emit_ir_impl(
         EmitMode::StandaloneSsa => false,
     };
 
-    // Track EntryGpr/EntryXmm ValueIds omitted from V2FastInner's signature so the cold
-    // Unknown #133C SMC slow path never overwrites untouched %state slots with dummy 0.
-    let mut omitted_v2_entry_vals: BTreeSet<ValueId> = BTreeSet::new();
-    if let EmitMode::V2FastInner { sig } = mode {
+    // Unknown #149: Transitively track EntryGpr/EntryXmm ValueIds omitted from V2FastInner's
+    // signature (through Copy, Phi, and passthrough CallResult) so external calls and cold
+    // SMC slow paths never overwrite untouched %state slots with dummy 0.
+    let v2_inner_sig: Option<&V2FastCallee> = match mode {
+        EmitMode::V2FastInner { sig } => Some(sig),
+        _ => None,
+    };
+    let omitted_v2_entry_vals: BTreeSet<ValueId> = match v2_inner_sig {
+        Some(sig) => compute_omitted_v2_entry_vals(func, sig, v2_fast_callees),
+        None => BTreeSet::new(),
+    };
+    let (call_needed_gprs, call_needed_xmms) = if v2_inner_sig.is_some() {
+        compute_call_needed_results(func)
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
+    let rip_iat_load_va: BTreeMap<ValueId, u64> = if !opts.memop_targets.is_empty() {
+        let mut map = BTreeMap::new();
         for b in &func.blocks {
             for inst in &b.insts {
                 if let Some(dst) = inst.dst {
                     match &inst.op {
-                        X86Op::EntryGpr(g) if !sig.entry_gprs.contains(g) => {
-                            omitted_v2_entry_vals.insert(dst);
+                        X86Op::Load { addr, .. } | X86Op::Lea(addr)
+                            if addr.rip_rel && !addr.seg_gs && addr.base.is_none() && addr.index.is_none() =>
+                        {
+                            map.insert(dst, addr.disp as u64);
                         }
-                        X86Op::EntryXmm(x) if !sig.entry_xmms.contains(x) => {
-                            omitted_v2_entry_vals.insert(dst);
+                        X86Op::Copy(_, src) => {
+                            if let Some(&va) = map.get(src) {
+                                map.insert(dst, va);
+                            }
                         }
                         _ => {}
                     }
                 }
             }
         }
-    }
+        map
+    } else {
+        BTreeMap::new()
+    };
 
     // Precompute each block's LLVM exit label so PHI nodes match predecessors even
     // when inline `X86Op::Div`, unaligned-safe atomics, EH invokes, or Unknown #133C
@@ -1194,7 +1632,7 @@ fn emit_ir_impl(
                             if !fast_abi::is_same_guest_page_span(
                                 caller_page_span,
                                 callee.guest_page_span(),
-                            ) {
+                            ) && !callee.is_small_smc_inlineable(opts.cross_page_inline_max_bytes) {
                                 1
                             } else {
                                 0
@@ -1246,7 +1684,7 @@ fn emit_ir_impl(
                     }
                 }
             }
-            Terminator::Ret { .. } | Terminator::Deopt { .. } => {}
+            Terminator::Ret { .. } | Terminator::Deopt { .. } | Terminator::TailJump { .. } => {}
         }
     }
 
@@ -2014,14 +2452,16 @@ fn emit_ir_impl(
                                 );
                             }
                             MemOrder::TsoAcquire => {
-                                let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
-                                    *ty,
-                                    align_map.inst_addr_align(b.id, inst_idx),
-                                    has_rcpc_immo,
-                                    has_lse2,
-                                    has_rcpc3,
-                                );
-                                if allow_atomic {
+                                let ainfo = align_map.inst_addr_align(b.id, inst_idx);
+                                let allow_llvm_atomic = !tso_plan.force_plain(b.id, inst_idx) && (if *ty == MemType::V128 {
+                                    aot_x86_ir::passes::align_provenance::can_use_rcpc3_v128_atomic(ainfo, has_rcpc3, has_lse2)
+                                } else {
+                                    aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(*ty, ainfo, has_rcpc_immo, has_lse2)
+                                });
+                                let allow_asm_rcpc2 = !tso_plan.force_plain(b.id, inst_idx)
+                                    && !allow_llvm_atomic
+                                    && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(*ty, has_rcpc_immo, has_lse2);
+                                if allow_llvm_atomic {
                                     if *ty == MemType::V128 {
                                         let raw = em.next_tmp();
                                         let _ = writeln!(
@@ -2040,6 +2480,8 @@ fn emit_ir_impl(
                                             val_name(dst)
                                         );
                                     }
+                                } else if allow_asm_rcpc2 {
+                                    em.emit_unaligned_ldapur(*ty, addr, &val_name(dst));
                                 } else {
                                     // Unknown #106 / #123: ARM64 ldar faults (SIGBUS) on unaligned multi-byte
                                     // addresses, and Wine NtContinueNative clobbers volatile q0 on fixup.
@@ -2055,13 +2497,12 @@ fn emit_ir_impl(
                                 }
                             }
                             MemOrder::TsoRelease | MemOrder::SeqCst => {
-                                let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
-                                    *ty,
-                                    align_map.inst_addr_align(b.id, inst_idx),
-                                    has_rcpc_immo,
-                                    has_lse2,
-                                    has_rcpc3,
-                                );
+                                let ainfo = align_map.inst_addr_align(b.id, inst_idx);
+                                let allow_atomic = if *ty == MemType::V128 {
+                                    aot_x86_ir::passes::align_provenance::can_use_rcpc3_v128_atomic(ainfo, has_rcpc3, has_lse2)
+                                } else {
+                                    aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(*ty, ainfo, has_rcpc_immo, has_lse2)
+                                };
                                 if allow_atomic {
                                     if *ty == MemType::V128 {
                                         let raw = em.next_tmp();
@@ -2110,14 +2551,16 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
                         }
                         MemOrder::TsoRelease => {
-                            let allow_atomic = !tso_plan.force_plain(b.id, inst_idx) && aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
-                                *ty,
-                                align_map.inst_addr_align(b.id, inst_idx),
-                                has_rcpc_immo,
-                                has_lse2,
-                                has_rcpc3,
-                            );
-                            if allow_atomic {
+                            let ainfo = align_map.inst_addr_align(b.id, inst_idx);
+                            let allow_llvm_atomic = !tso_plan.force_plain(b.id, inst_idx) && (if *ty == MemType::V128 {
+                                aot_x86_ir::passes::align_provenance::can_use_rcpc3_v128_atomic(ainfo, has_rcpc3, has_lse2)
+                            } else {
+                                aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(*ty, ainfo, has_rcpc_immo, has_lse2)
+                            });
+                            let allow_asm_rcpc2 = !tso_plan.force_plain(b.id, inst_idx)
+                                && !allow_llvm_atomic
+                                && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(*ty, has_rcpc_immo, has_lse2);
+                            if allow_llvm_atomic {
                                 if *ty == MemType::V128 {
                                     let raw = em.next_tmp();
                                     let _ = writeln!(em.ir, "  {raw} = bitcast <2 x i64> {v} to i128");
@@ -2131,6 +2574,8 @@ fn emit_ir_impl(
                                         "  store atomic {lty} {v}, ptr {ptr} release, align {align}"
                                     );
                                 }
+                            } else if allow_asm_rcpc2 {
+                                em.emit_unaligned_stlur(*ty, addr, &v);
                             } else {
                                 match tso_plan.store_barrier(b.id, inst_idx) {
                                     aot_x86_ir::passes::tso_delay_set::StoreBarrier::None => {}
@@ -2149,13 +2594,12 @@ fn emit_ir_impl(
                             }
                         }
                         MemOrder::TsoAcquire | MemOrder::SeqCst => {
-                            let allow_atomic = aot_x86_ir::passes::align_provenance::can_use_tso_atomic(
-                                *ty,
-                                align_map.inst_addr_align(b.id, inst_idx),
-                                has_rcpc_immo,
-                                has_lse2,
-                                has_rcpc3,
-                            );
+                            let ainfo = align_map.inst_addr_align(b.id, inst_idx);
+                            let allow_atomic = if *ty == MemType::V128 {
+                                aot_x86_ir::passes::align_provenance::can_use_rcpc3_v128_atomic(ainfo, has_rcpc3, has_lse2)
+                            } else {
+                                aot_x86_ir::passes::align_provenance::can_use_rcpc2_atomic(*ty, ainfo, has_rcpc_immo, has_lse2)
+                            };
                             if allow_atomic {
                                 if *ty == MemType::V128 {
                                     let raw = em.next_tmp();
@@ -2835,6 +3279,12 @@ fn emit_ir_impl(
                                     let raw = em.next_tmp();
                                     let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
                                     let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
+                                } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(
+                                    fp_mty,
+                                    has_rcpc_immo,
+                                    has_lse2,
+                                ) {
+                                    em.emit_unaligned_ldapur(fp_mty, addr, &sc);
                                 } else {
                                     let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1");
                                     if !tso_plan.elide_load_acquire(b.id, inst_idx) {
@@ -2896,6 +3346,12 @@ fn emit_ir_impl(
                                 let raw = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
                                 let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
+                            } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(
+                                fp_mty,
+                                has_rcpc_immo,
+                                has_lse2,
+                            ) {
+                                em.emit_unaligned_stlur(fp_mty, addr, &sc);
                             } else {
                                 match tso_plan.store_barrier(b.id, inst_idx) {
                                     aot_x86_ir::passes::tso_delay_set::StoreBarrier::None => {}
@@ -3593,7 +4049,7 @@ fn emit_ir_impl(
                             caller_page_span,
                             callee.guest_page_span(),
                         );
-                        let guard_smc = cross_page && !opts.allow_cross_page_v2_inlining;
+                        let guard_smc = cross_page && !opts.allow_cross_page_v2_inlining && !callee.is_small_smc_inlineable(opts.cross_page_inline_max_bytes);
                         let call_attrs = if guard_smc { " noinline" } else { "" };
                         let eh_site = opts.eh_spec.as_ref().and_then(|eh| eh.find_site(inst.guest_rip).map(|s| (eh, s)));
                         if guard_smc && has_state_ptr {
@@ -3663,12 +4119,21 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  br label %{cont_lbl}");
                             }
 
-                            // Unknown #137: Spill modified regs to %state, then call shared per-output-shape
+                            // Unknown #137 / #149: Spill modified regs to %state (saving & restoring outer
+                            // %state slots when inside V2FastInner), then call shared per-output-shape
                             // `cold noinline` tail thunk (only ~5-10 unique thunks per shard!).
                             let _ = writeln!(em.ir, "{slow_lbl}:");
+                            let mut saved_slow = SavedV2StateSlots::default();
+                            if let Some(sig) = v2_inner_sig {
+                                saved_slow.save_gpr_slot(&mut em, Gpr::Rsp);
+                                saved_slow.save_unreturned_volatiles(&mut em, sig);
+                            }
                             for &(g, v) in in_gprs {
                                 if g == Gpr::Rsp || omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v) {
                                     continue;
+                                }
+                                if v2_inner_sig.is_some() {
+                                    saved_slow.save_gpr_slot(&mut em, g);
                                 }
                                 let p = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
@@ -3677,6 +4142,9 @@ fn emit_ir_impl(
                             for &(x, v) in in_xmms {
                                 if omitted_v2_entry_vals.contains(&v) || cur_sync.get_xmm(x) == Some(v) {
                                     continue;
+                                }
+                                if v2_inner_sig.is_some() {
+                                    saved_slow.save_xmm_slot(&mut em, x);
                                 }
                                 let p = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
@@ -3696,8 +4164,28 @@ fn emit_ir_impl(
                                 &rty,
                             );
                             em.needed_intrinsics.insert(thunk_ir);
+                            let mut slow_phi_pred = slow_lbl.clone();
                             if let Some(lpad_lbl) = &lpad_lbl_opt {
-                                if rty == "void" {
+                                if !saved_slow.is_empty() {
+                                    let slow_ret_lbl = format!("smc_slow_ret_{smc_tag}");
+                                    if rty == "void" {
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  invoke fastcc void {thunk_sym}({}) to label %{slow_ret_lbl} unwind label %{lpad_lbl}",
+                                            thunk_args.join(", ")
+                                        );
+                                    } else {
+                                        let _ = writeln!(
+                                            em.ir,
+                                            "  {res_slow} = invoke fastcc {rty} {thunk_sym}({}) to label %{slow_ret_lbl} unwind label %{lpad_lbl}",
+                                            thunk_args.join(", ")
+                                        );
+                                    }
+                                    let _ = writeln!(em.ir, "{slow_ret_lbl}:");
+                                    saved_slow.emit_restore(&mut em);
+                                    let _ = writeln!(em.ir, "  br label %{cont_lbl}");
+                                    slow_phi_pred = slow_ret_lbl;
+                                } else if rty == "void" {
                                     let _ = writeln!(
                                         em.ir,
                                         "  invoke fastcc void {thunk_sym}({}) to label %{cont_lbl} unwind label %{lpad_lbl}",
@@ -3724,6 +4212,7 @@ fn emit_ir_impl(
                                         thunk_args.join(", ")
                                     );
                                 }
+                                saved_slow.emit_restore(&mut em);
                                 let _ = writeln!(em.ir, "  br label %{cont_lbl}");
                             }
 
@@ -3731,7 +4220,7 @@ fn emit_ir_impl(
                             if rty != "void" {
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {res_var} = phi {rty} [ {res_fast}, %{fast_lbl} ], [ {res_slow}, %{slow_lbl} ]"
+                                    "  {res_var} = phi {rty} [ {res_fast}, %{fast_lbl} ], [ {res_slow}, %{slow_phi_pred} ]"
                                 );
                             }
 
@@ -3831,15 +4320,57 @@ fn emit_ir_impl(
                                 pre_xmms,
                             },
                         );
+                    } else if let Some(&memop) = (!opts.single_thread_guarded
+                        && opts.eh_spec.as_ref().and_then(|e| e.find_site(inst.guest_rip)).is_none())
+                        .then(|| opts.memop_targets.get(target_va))
+                        .flatten()
+                    {
+                        let rcx_v = in_gprs.iter().find(|(g, _)| *g == Gpr::Rcx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
+                        let rdx_v = in_gprs.iter().find(|(g, _)| *g == Gpr::Rdx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
+                        let r8_v = in_gprs.iter().find(|(g, _)| *g == Gpr::R8).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
+                        em.needed_intrinsics.insert(memop.helper_ir());
+                        if opts.tso_memop_fences {
+                            let _ = writeln!(em.ir, "  fence release");
+                        }
+                        let res_var = em.next_tmp();
+                        let _ = writeln!(
+                            em.ir,
+                            "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
+                            memop.sym_name()
+                        );
+                        if opts.tso_memop_fences {
+                            let _ = writeln!(em.ir, "  fence acquire");
+                        }
+                        let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
+                        let pre_gprs: BTreeMap<Gpr, ValueId> = in_gprs.iter().copied().collect();
+                        let pre_xmms: BTreeMap<Xmm, ValueId> = in_xmms.iter().copied().collect();
+                        em.call_sources.insert(
+                            tok,
+                            CallResultSource::FromFastStruct {
+                                res_var,
+                                ret_ty: "i64".to_string(),
+                                out_gprs: vec![Gpr::Rax],
+                                out_xmms: vec![],
+                                pre_gprs,
+                                pre_xmms,
+                            },
+                        );
                     } else if has_state_ptr {
                         em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
                         let ra_v = em.emit_rip_va(*next_rip);
                         let ra_p = em.next_tmp();
                         let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                         let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
+                        let mut saved_ext = SavedV2StateSlots::default();
+                        if let Some(sig) = v2_inner_sig {
+                            saved_ext.save_unreturned_volatiles(&mut em, sig);
+                        }
                         for &(g, v) in in_gprs {
-                            if g != Gpr::Rsp && cur_sync.get_gpr(g) == Some(v) {
+                            if g != Gpr::Rsp && (omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v)) {
                                 continue;
+                            }
+                            if v2_inner_sig.is_some() {
+                                saved_ext.save_gpr_slot(&mut em, g);
                             }
                             let slot = g as u8;
                             let p = em.next_tmp();
@@ -3851,8 +4382,11 @@ fn emit_ir_impl(
                             }
                         }
                         for &(x, v) in in_xmms {
-                            if cur_sync.get_xmm(x) == Some(v) {
+                            if omitted_v2_entry_vals.contains(&v) || cur_sync.get_xmm(x) == Some(v) {
                                 continue;
+                            }
+                            if v2_inner_sig.is_some() {
+                                saved_ext.save_xmm_slot(&mut em, x);
                             }
                             let slot = 12 + (x.0 as usize);
                             let p = em.next_tmp();
@@ -3930,16 +4464,78 @@ fn emit_ir_impl(
                             cold_deopt_blocks.push(cb);
                         }
                         let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
-                        em.call_sources.insert(tok, CallResultSource::FromState);
+                        if v2_inner_sig.is_some() {
+                            let mut cap_gprs = BTreeMap::new();
+                            if let Some(needed) = call_needed_gprs.get(&tok) {
+                                for &g in needed {
+                                    let p = em.next_tmp();
+                                    let v = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                    let _ = writeln!(em.ir, "  {v} = load i64, ptr {p}, align 8");
+                                    cap_gprs.insert(g, v);
+                                }
+                            }
+                            let mut cap_xmms = BTreeMap::new();
+                            if let Some(needed) = call_needed_xmms.get(&tok) {
+                                for &x in needed {
+                                    let p = em.next_tmp();
+                                    let v = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                    let _ = writeln!(em.ir, "  {v} = load <2 x i64>, ptr {p}, align 16");
+                                    cap_xmms.insert(x, v);
+                                }
+                            }
+                            saved_ext.emit_restore(&mut em);
+                            em.call_sources.insert(tok, CallResultSource::FromCapturedState { gprs: cap_gprs, xmms: cap_xmms });
+                        } else {
+                            em.call_sources.insert(tok, CallResultSource::FromState);
+                        }
                     } else {
                         return Err(EmitError::UnsupportedOp("CallDirect to external callee without %state".to_string()));
                     }
                 }
                 X86Op::CallExternal { target, next_rip, deopt, in_xmms } => {
+                    let tok = inst.dst.unwrap();
+                    if let Some(&memop) = (!opts.single_thread_guarded
+                        && opts.eh_spec.as_ref().and_then(|e| e.find_site(inst.guest_rip)).is_none())
+                        .then(|| rip_iat_load_va.get(target).and_then(|va| opts.memop_targets.get(va)))
+                        .flatten()
+                    {
+                        let rcx_v = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rcx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
+                        let rdx_v = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rdx).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
+                        let r8_v = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::R8).map(|(_, v)| val_name(*v)).unwrap_or_else(|| "0".to_string());
+                        em.needed_intrinsics.insert(memop.helper_ir());
+                        if opts.tso_memop_fences {
+                            let _ = writeln!(em.ir, "  fence release");
+                        }
+                        let res_var = em.next_tmp();
+                        let _ = writeln!(
+                            em.ir,
+                            "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
+                            memop.sym_name()
+                        );
+                        if opts.tso_memop_fences {
+                            let _ = writeln!(em.ir, "  fence acquire");
+                        }
+                        let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
+                        let pre_gprs: BTreeMap<Gpr, ValueId> = deopt.live_gprs.iter().copied().collect();
+                        let pre_xmms: BTreeMap<Xmm, ValueId> = in_xmms.iter().copied().collect();
+                        em.call_sources.insert(
+                            tok,
+                            CallResultSource::FromFastStruct {
+                                res_var,
+                                ret_ty: "i64".to_string(),
+                                out_gprs: vec![Gpr::Rax],
+                                out_xmms: vec![],
+                                pre_gprs,
+                                pre_xmms,
+                            },
+                        );
+                        continue;
+                    }
                     if !has_state_ptr {
                         return Err(EmitError::UnsupportedOp("CallExternal requires %state".to_string()));
                     }
-                    let tok = inst.dst.unwrap();
                     em.needed_intrinsics.insert("declare void @__c86_ext_call(i64, ptr)".to_string());
                     let rsp_pre = deopt.live_gprs.iter().find(|(g, _)| *g == Gpr::Rsp).map(|(_, v)| *v).unwrap();
                     let rsp_call = em.next_tmp();
@@ -3948,9 +4544,16 @@ fn emit_ir_impl(
                     let ra_p = em.next_tmp();
                     let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                     let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
+                    let mut saved_ext = SavedV2StateSlots::default();
+                    if let Some(sig) = v2_inner_sig {
+                        saved_ext.save_unreturned_volatiles(&mut em, sig);
+                    }
                     for &(g, v) in &deopt.live_gprs {
-                        if g != Gpr::Rsp && cur_sync.get_gpr(g) == Some(v) {
+                        if g != Gpr::Rsp && (omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v)) {
                             continue;
+                        }
+                        if v2_inner_sig.is_some() {
+                            saved_ext.save_gpr_slot(&mut em, g);
                         }
                         let slot = g as u8;
                         let p = em.next_tmp();
@@ -3962,8 +4565,11 @@ fn emit_ir_impl(
                         }
                     }
                     for &(x, v) in in_xmms {
-                        if cur_sync.get_xmm(x) == Some(v) {
+                        if omitted_v2_entry_vals.contains(&v) || cur_sync.get_xmm(x) == Some(v) {
                             continue;
+                        }
+                        if v2_inner_sig.is_some() {
+                            saved_ext.save_xmm_slot(&mut em, x);
                         }
                         let slot = 12 + (x.0 as usize);
                         let p = em.next_tmp();
@@ -4038,7 +4644,32 @@ fn emit_ir_impl(
                         cold_deopt_blocks.push(cb);
                     }
                     let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
-                    em.call_sources.insert(tok, CallResultSource::FromState);
+                    if v2_inner_sig.is_some() {
+                        let mut cap_gprs = BTreeMap::new();
+                        if let Some(needed) = call_needed_gprs.get(&tok) {
+                            for &g in needed {
+                                let p = em.next_tmp();
+                                let v = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                let _ = writeln!(em.ir, "  {v} = load i64, ptr {p}, align 8");
+                                cap_gprs.insert(g, v);
+                            }
+                        }
+                        let mut cap_xmms = BTreeMap::new();
+                        if let Some(needed) = call_needed_xmms.get(&tok) {
+                            for &x in needed {
+                                let p = em.next_tmp();
+                                let v = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                let _ = writeln!(em.ir, "  {v} = load <2 x i64>, ptr {p}, align 16");
+                                cap_xmms.insert(x, v);
+                            }
+                        }
+                        saved_ext.emit_restore(&mut em);
+                        em.call_sources.insert(tok, CallResultSource::FromCapturedState { gprs: cap_gprs, xmms: cap_xmms });
+                    } else {
+                        em.call_sources.insert(tok, CallResultSource::FromState);
+                    }
                 }
                 X86Op::CallResultGpr { call_id, gpr } => {
                     if let Some(dst) = inst.dst {
@@ -4048,6 +4679,16 @@ fn emit_ir_impl(
                                 let p = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
                                 let _ = writeln!(em.ir, "  {} = load i64, ptr {p}, align 8", val_name(dst));
+                            }
+                            Some(CallResultSource::FromCapturedState { gprs, .. }) => {
+                                if let Some(cap) = gprs.get(gpr) {
+                                    let _ = writeln!(em.ir, "  {} = add i64 {cap}, 0", val_name(dst));
+                                } else {
+                                    let slot = *gpr as u8;
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                    let _ = writeln!(em.ir, "  {} = load i64, ptr {p}, align 8", val_name(dst));
+                                }
                             }
                             Some(CallResultSource::FromFastStruct {
                                 res_var,
@@ -4091,6 +4732,16 @@ fn emit_ir_impl(
                                 let p = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
                                 let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
+                            }
+                            Some(CallResultSource::FromCapturedState { xmms, .. }) => {
+                                if let Some(cap) = xmms.get(xmm) {
+                                    let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> {cap} to <2 x i64>", val_name(dst));
+                                } else {
+                                    let slot = 12 + (xmm.0 as usize);
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                    let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
+                                }
                             }
                             Some(CallResultSource::FromFastStruct {
                                 res_var,
@@ -4282,6 +4933,37 @@ fn emit_ir_impl(
                 let tr = val_name(*target_rip);
                 em.emit_deopt_call(&tr, deopt);
                 let _ = writeln!(em.ir, "  unreachable");
+            }
+            Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
+                match mode {
+                    EmitMode::GuestContext { .. } => {
+                        for &(g, v) in out_gprs {
+                            if cur_sync.get_gpr(g) == Some(v) {
+                                continue;
+                            }
+                            let slot = g as u8;
+                            let p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                            let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                        }
+                        for &(x, v) in out_xmms {
+                            if cur_sync.get_xmm(x) == Some(v) {
+                                continue;
+                            }
+                            let slot = 12 + (x.0 as usize);
+                            let p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                            let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                        }
+                        let p_rip = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {p_rip} = getelementptr inbounds i64, ptr %state, i64 20");
+                        let _ = writeln!(em.ir, "  store i64 {}, ptr {p_rip}, align 8", val_name(*target_rip));
+                        let _ = writeln!(em.ir, "  ret void");
+                    }
+                    EmitMode::StandaloneSsa | EmitMode::V2FastInner { .. } => {
+                        return Err(EmitError::UnsupportedOp("TailJump requires GuestContext".to_string()));
+                    }
+                }
             }
         }
     }
@@ -4723,14 +5405,27 @@ mod tests {
         ];
         let mut func = lift_function("u136_unaligned", 0x140008100, unaligned_code, &LiftConfig::default()).expect("lift");
         passes::run_default_pipeline(&mut func, &TsoConfig::default());
-        for feats in ["+lse,+rcpc,+rcpc-immo", "+lse,+lse2,+rcpc,+rcpc-immo"] {
-            let opts = EmitOptions { features: feats.to_string(), ..Default::default() };
+        // android-2020 (no LSE2): unknown-alignment heap access MUST fall back to ldr/str + dmb.
+        {
+            let opts = EmitOptions { features: "+lse,+rcpc,+rcpc-immo".to_string(), ..Default::default() };
             let (_ir, obj) = compile_function_arm64ec(&func, &opts).expect("compile");
             let disasm = disassemble_coff(&obj, "u136_unaligned");
             assert_zero_forbidden_ec_regs(&disasm);
             assert!(
                 !disasm.contains("ldapur") && !disasm.contains("stlur") && !disasm.contains("ldar") && !disasm.contains("stlr"),
-                "unknown-alignment heap access MUST NOT emit faulting atomic load/store under {feats}:\n{disasm}"
+                "unknown-alignment heap access MUST NOT emit faulting atomic load/store without LSE2:\n{disasm}"
+            );
+        }
+        // Unknown #146 (android-2022 +lse2,+rcpc-immo): unaligned 2B/4B/8B TSO loads/stores
+        // lower to inline-asm ldapur/stlur with zero dmb barriers and zero LLVM align UB.
+        {
+            let opts = EmitOptions { features: "+lse,+lse2,+rcpc,+rcpc-immo".to_string(), ..Default::default() };
+            let (_ir, obj) = compile_function_arm64ec(&func, &opts).expect("compile");
+            let disasm = disassemble_coff(&obj, "u136_unaligned");
+            assert_zero_forbidden_ec_regs(&disasm);
+            assert!(
+                disasm.contains("ldapur") && disasm.contains("stlur") && !disasm.contains("dmb"),
+                "android-2022 (+lse2,+rcpc-immo) should lower unaligned 8B TSO load/store to ldapur/stlur with zero dmb:\n{disasm}"
             );
         }
 
@@ -5163,5 +5858,141 @@ WITH_EH:
         full_ir.push_str(&ir);
         let obj = compile_ir_to_arm64ec_obj(&full_ir, &opts).expect("LLVM 21.1.8 compile _st failed");
         assert!(!obj.is_empty());
+    }
+
+    #[test]
+    fn unknown149_v2fast_inner_saves_and_restores_state_around_ext_call() {
+        // Simulates KittyToy md5_process: push r14; mov r14, 0x1ce97079; call external_fn; pop r14; ret
+        // r15 is untouched (omitted from V2FastInner entry_gprs) and must never be overwritten with 0.
+        let code: &[u8] = &[
+            0x41, 0x56,                                     // push r14
+            0x41, 0xbe, 0x79, 0x70, 0xe9, 0x1c,             // mov r14d, 0x1ce97079
+            0xe8, 0x00, 0x10, 0x00, 0x00,                   // call +0x1000 (external)
+            0x41, 0x5e,                                     // pop r14
+            0xc3,                                           // ret
+        ];
+        let mut lcfg = LiftConfig::default();
+        lcfg.known_callees.insert(0x140010000 + 13 + 0x1000);
+        let mut func = lift_function("u149_md5_like", 0x140010000, code, &lcfg).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let mut fast_map = BTreeMap::new();
+        fast_map.insert(
+            func.entry_rip,
+            fast_abi::V2FastCallee {
+                sym: "u149_md5_like".to_string(),
+                guest_page_start: func.entry_rip >> 12,
+                guest_page_end: func.entry_rip >> 12,
+                guest_bytes: 32,
+                needs_state: true,
+                clobbers_state: true,
+                entry_gprs: vec![Gpr::Rcx, Gpr::Rdx, Gpr::Rsp],
+                entry_xmms: vec![],
+                out_gprs: vec![Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::Rsp, Gpr::R8, Gpr::R9, Gpr::R10, Gpr::R11],
+                out_xmms: vec![],
+                no_escape_gprs: 0,
+                param_aligns: BTreeMap::new(),
+            },
+        );
+        let opts = EmitOptions::default();
+        let (ir, _intr, _deopt) = emit_guest_context_function_ir_with_callees(
+            &func, "u149_md5_like", &opts, false, &fast_map,
+        ).expect("emit");
+        // Locate the V2FastInner body (define ... @"#u149_md5_like_v2")
+        let inner_start = ir.find("@\"#u149_md5_like_v2\"").expect("inner v2 body");
+        let inner_end = ir[inner_start..].find("\n}\n").map(|i| inner_start + i).unwrap_or(ir.len());
+        let inner_ir = &ir[inner_start..inner_end];
+        assert!(
+            inner_ir.contains("call void @__c86_ext_call"),
+            "inner body must invoke @__c86_ext_call:\n{inner_ir}"
+        );
+        // Slot 14 (r14) MUST be saved before and restored after @__c86_ext_call!
+        let ext_pos = inner_ir.find("call void @__c86_ext_call").unwrap();
+        let before_ext = &inner_ir[..ext_pos];
+        let after_ext = &inner_ir[ext_pos..];
+        assert!(
+            before_ext.contains("getelementptr inbounds i64, ptr %state, i64 14"),
+            "r14 slot must be saved before @__c86_ext_call:\n{before_ext}"
+        );
+        assert!(
+            after_ext.contains("getelementptr inbounds i64, ptr %state, i64 14"),
+            "r14 slot must be restored after @__c86_ext_call:\n{after_ext}"
+        );
+        // Untouched r15 (slot 15) must NOT be written with 0 before @__c86_ext_call.
+        assert!(
+            !before_ext.contains("getelementptr inbounds i64, ptr %state, i64 15"),
+            "untouched r15 slot must NOT be clobbered before @__c86_ext_call:\n{before_ext}"
+        );
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "u149_md5_like_v2");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn unknown148_indirect_tail_jump_emits_fast_tail_exit_without_deopt() {
+        // mov rax, rcx; jmp rax
+        let code: &[u8] = &[0x48, 0x89, 0xc8, 0xff, 0xe0];
+        let mut func = lift_function("u148_tail_jmp", 0x140020000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        assert!(
+            func.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::TailJump { .. })),
+            "indirect tail jump must lift to Terminator::TailJump"
+        );
+        let opts = EmitOptions::default();
+        let (ir, _intr, needs_deopt) = emit_guest_context_function_ir_with_callees(
+            &func, "u148_tail_jmp", &opts, false, &BTreeMap::new(),
+        ).expect("emit");
+        assert!(!needs_deopt, "TailJump must NOT require --v2-deopt");
+        assert!(!ir.contains("@__c86_deopt_exit"), "TailJump must NOT call @__c86_deopt_exit:\n{ir}");
+        assert!(ir.contains("getelementptr inbounds i64, ptr %state, i64 20"), "TailJump must write %state->rip:\n{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "u148_tail_jmp");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn unknown144_inline_memop_lowers_without_ext_call_or_libcalls() {
+        // call rel32(+0x1000) (registered as memcpy thunk); ret
+        let code: &[u8] = &[0xe8, 0x00, 0x10, 0x00, 0x00, 0xc3];
+        let entry_va = 0x140030000u64;
+        let thunk_va = entry_va + 5 + 0x1000;
+        let mut func = lift_function("u144_memcpy_caller", entry_va, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let mut opts = EmitOptions::default();
+        opts.memop_targets.insert(thunk_va, InlineMemOp::Memcpy);
+        let (ir, _intr, _deopt) = emit_guest_context_function_ir_with_callees(
+            &func, "u144_memcpy_caller", &opts, false, &BTreeMap::new(),
+        ).expect("emit");
+        assert!(ir.contains("@__c86_inline_memcpy"), "must call @__c86_inline_memcpy:\n{ir}");
+        assert!(!ir.contains("@__c86_ext_call"), "must NOT fall back to @__c86_ext_call:\n{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "u144_memcpy_caller");
+        assert_zero_forbidden_ec_regs(&dis);
+        // Verify no unresolved external `bl memcpy` libcall was emitted by LLVM LoopIdiomRecognize!
+        let dis_helper = disassemble_coff(&obj, "__c86_inline_memcpy");
+        let h_start = dis_helper.find("<__c86_inline_memcpy>:").expect("helper symbol");
+        let h_end = dis_helper[h_start..].find("\n\nDisassembly of section").map(|i| h_start + i).unwrap_or(dis_helper.len());
+        let helper_body = &dis_helper[h_start..h_end];
+        assert!(!helper_body.contains("bl\t"), "no-builtins inline memcpy must not emit bl libcall:\n{helper_body}");
+        assert!(helper_body.contains("ldp\tq0, q1"), "inline memcpy should vectorize to NEON ldp/stp:\n{helper_body}");
+    }
+
+    #[test]
+    fn unknown147_small_cross_page_helper_inlines_when_c86deps_enabled() {
+        let callee_code: &[u8] = &[0x48, 0x8d, 0x41, 0x07, 0xc3]; // lea rax, [rcx+7]; ret (5B <= 128B)
+        let cross_caller_code: &[u8] = &[0xe8, 0x00, 0x20, 0x00, 0x00, 0xc3]; // call +0x2000; ret
+        let mut lift_cfg = LiftConfig::default();
+        lift_cfg.known_callees.insert(0x140003005);
+        let mut callee = lift_function("u147_small", 0x140003005, callee_code, &lift_cfg).unwrap();
+        let mut caller = lift_function("u147_caller", 0x140001000, cross_caller_code, &lift_cfg).unwrap();
+        let tso = TsoConfig::default();
+        passes::run_default_pipeline(&mut callee, &tso);
+        passes::run_default_pipeline(&mut caller, &tso);
+        let fast_map = fast_abi::build_v2_fast_callees(&[(callee.entry_rip, "u147_small", &callee)]);
+        let mut opts = EmitOptions::default();
+        opts.cross_page_inline_max_bytes = 128;
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(&caller, "u147_caller", &opts, true, &fast_map).unwrap();
+        let call_line = ir.lines().find(|l| l.contains("@\"#u147_small_v2\"")).expect("fast call");
+        assert!(!call_line.contains("noinline"), "small pure cross-page helper should be inlineable with cross_page_inline_max_bytes=128: {call_line}");
+        assert!(!ir.contains("smc_chk_"), "small pure cross-page helper should skip smc_chk_ when .c86deps enabled");
     }
 }

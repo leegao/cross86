@@ -1957,15 +1957,29 @@ pub fn lift_function_with_rodata(
                             default,
                         });
                     } else {
-                        // Phase 5.1: Post-teardown indirect tail call (`jmp [rip+iat]`, `jmp rax`,
+                        // Unknown #148: Post-teardown indirect tail call (`jmp [rip+iat]`, `jmp rax`,
                         // `jmp [rcx+off]`). RSP already holds the caller's return address; exit cleanly
-                        // via Terminator::Deopt to the dynamic runtime target_rip without polluting
-                        // the intra-function CFG.
+                        // via Terminator::TailJump (flush live GPRs/XMMs + store target_rip + ret void)
+                        // without requiring `--v2-deopt` or host `RtlVirtualUnwind`.
                         let tv = builder.read_operand(inst, 0, Width::W64)?;
-                        let deopt = builder.snapshot_deopt(rip);
-                        term = Some(Terminator::Deopt {
+                        let out_gprs: Vec<(Gpr, ValueId)> = Gpr::ALL
+                            .iter()
+                            .filter_map(|&g| builder.cur_gpr.get(&g).copied().map(|v| (g, v)))
+                            .collect();
+                        let out_xmms: Vec<(Xmm, ValueId)> = Xmm::ALL
+                            .iter()
+                            .filter_map(|&x| {
+                                if builder.written_xmms.contains(&x) {
+                                    Some((x, builder.cur_xmm[&x]))
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        term = Some(Terminator::TailJump {
                             target_rip: tv,
-                            deopt,
+                            out_gprs,
+                            out_xmms,
                         });
                     }
                     break;

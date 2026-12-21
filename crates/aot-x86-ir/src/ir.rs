@@ -1211,6 +1211,14 @@ pub enum Terminator {
         target_rip: ValueId,
         deopt: DeoptState,
     },
+    /// Unknown #148: Fast AOT tail-jump exit (`jmp *%rax`, `jmp [rip+iat]`, `jmp [rcx+off]`).
+    /// Flushes live guest GPRs/XMMs to `%state`, writes `target_rip` to `%state->rip`,
+    /// and returns cleanly (`ret void`) without invoking `RtlVirtualUnwind`.
+    TailJump {
+        target_rip: ValueId,
+        out_gprs: Vec<(Gpr, ValueId)>,
+        out_xmms: Vec<(Xmm, ValueId)>,
+    },
 }
 
 impl Terminator {
@@ -1227,7 +1235,7 @@ impl Terminator {
                 v.push(*default);
                 v
             }
-            Terminator::Ret { .. } | Terminator::Deopt { .. } => Vec::new(),
+            Terminator::Ret { .. } | Terminator::Deopt { .. } | Terminator::TailJump { .. } => Vec::new(),
         }
     }
 
@@ -1255,6 +1263,12 @@ impl Terminator {
                 v.extend(deopt.live_gprs.iter().map(|(_, val)| *val));
                 v
             }
+            Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
+                let mut v = vec![*target_rip];
+                v.extend(out_gprs.iter().map(|(_, val)| *val));
+                v.extend(out_xmms.iter().map(|(_, val)| *val));
+                v
+            }
         }
     }
 
@@ -1278,6 +1292,15 @@ impl Terminator {
             Terminator::Deopt { target_rip, deopt } => {
                 f(target_rip);
                 for (_, val) in &mut deopt.live_gprs {
+                    f(val);
+                }
+            }
+            Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
+                f(target_rip);
+                for (_, val) in out_gprs {
+                    f(val);
+                }
+                for (_, val) in out_xmms {
                     f(val);
                 }
             }
