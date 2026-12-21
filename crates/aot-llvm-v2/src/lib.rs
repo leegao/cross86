@@ -21,7 +21,7 @@ pub use dual_st::{
     C86_TSO_MT_FLAG, DualStCandidate, score_function_for_dual_st, select_dual_st_rvas,
 };
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -1985,9 +1985,13 @@ fn emit_ir_impl(
             }
         }
         if b.id == BlockId(0) {
-            if let Some(anchor_base) = em.rip_anchor_base {
-                let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
-                let _ = writeln!(em.ir, "  %rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)");
+            if has_state_ptr && uses_rip_rel {
+                if let Some(anchor_base) = em.rip_anchor_base {
+                    let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
+                    let _ = writeln!(em.ir, "  %rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)");
+                }
+            } else {
+                em.rip_anchor_base = None;
             }
         }
 
@@ -2649,7 +2653,7 @@ fn emit_ir_impl(
                                 });
                                 let allow_asm_rcpc2 = !tso_plan.force_plain(b.id, inst_idx)
                                     && !allow_llvm_atomic
-                                    && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(*ty, has_rcpc_immo, has_lse2);
+                                    && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(*ty, ainfo, has_rcpc_immo, has_lse2);
                                 if allow_llvm_atomic {
                                     if *ty == MemType::V128 {
                                         let raw = em.next_tmp();
@@ -2748,7 +2752,7 @@ fn emit_ir_impl(
                             });
                             let allow_asm_rcpc2 = !tso_plan.force_plain(b.id, inst_idx)
                                 && !allow_llvm_atomic
-                                && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(*ty, has_rcpc_immo, has_lse2);
+                                && aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(*ty, ainfo, has_rcpc_immo, has_lse2);
                             if allow_llvm_atomic {
                                 if *ty == MemType::V128 {
                                     let raw = em.next_tmp();
@@ -3494,9 +3498,7 @@ fn emit_ir_impl(
                                     let raw = em.next_tmp();
                                     let _ = writeln!(em.ir, "  {raw} = load atomic {ity}, ptr {ptr} acquire, align {align}");
                                     let _ = writeln!(em.ir, "  {sc} = bitcast {ity} {raw} to {sty}");
-                                } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(
-                                    fp_mty,
-                                    has_rcpc_immo,
+                                } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(fp_mty, align_map.inst_addr_align(b.id, inst_idx), has_rcpc_immo,
                                     has_lse2,
                                 ) {
                                     em.emit_unaligned_ldapur(fp_mty, addr, &sc);
@@ -3561,9 +3563,7 @@ fn emit_ir_impl(
                                 let raw = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {raw} = bitcast {sty} {sc} to {ity}");
                                 let _ = writeln!(em.ir, "  store atomic {ity} {raw}, ptr {ptr} release, align {align}");
-                            } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(
-                                fp_mty,
-                                has_rcpc_immo,
+                            } else if aot_x86_ir::passes::align_provenance::can_use_unaligned_rcpc2_asm(fp_mty, align_map.inst_addr_align(b.id, inst_idx), has_rcpc_immo,
                                 has_lse2,
                             ) {
                                 em.emit_unaligned_stlur(fp_mty, addr, &sc);
@@ -5622,16 +5622,18 @@ mod tests {
                 "unknown-alignment heap access MUST NOT emit faulting atomic load/store without LSE2:\n{disasm}"
             );
         }
-        // Unknown #146 (android-2022 +lse2,+rcpc-immo): unaligned 2B/4B/8B TSO loads/stores
-        // lower to inline-asm ldapur/stlur with zero dmb barriers and zero LLVM align UB.
+        // Unknown #152 (android-2022 +lse2,+rcpc-immo): unknown-alignment (align=1) multi-byte
+        // accesses MAY cross a 16-byte granule and trigger SIGBUS alignment faults on real
+        // FEAT_LSE2 hardware (116x decompress cliff on Neoverse N1/N2), so they MUST fall back
+        // to ldr/str + dmb!
         {
             let opts = EmitOptions { features: "+lse,+lse2,+rcpc,+rcpc-immo".to_string(), ..Default::default() };
             let (_ir, obj) = compile_function_arm64ec(&func, &opts).expect("compile");
             let disasm = disassemble_coff(&obj, "u136_unaligned");
             assert_zero_forbidden_ec_regs(&disasm);
             assert!(
-                disasm.contains("ldapur") && disasm.contains("stlur") && !disasm.contains("dmb"),
-                "android-2022 (+lse2,+rcpc-immo) should lower unaligned 8B TSO load/store to ldapur/stlur with zero dmb:\n{disasm}"
+                !disasm.contains("ldapur") && !disasm.contains("stlur") && disasm.contains("dmb"),
+                "unknown-alignment 8B access MUST NOT emit ldapur/stlur (Unknown #152 cross-16B SIGBUS):\n{disasm}"
             );
         }
 
@@ -6224,22 +6226,88 @@ WITH_EH:
 
     #[test]
     fn v39_v128_unaligned_tso_lowers_to_dual_ldapur_stlur_without_dmb() {
-        // movdqu xmm0, [rcx]; movdqu [rdx], xmm0; ret
-        let code: &[u8] = &[
+        // Unknown #152:
+        // (a) Unknown-alignment V128 (`movdqu xmm0, [rcx]`) MUST NOT emit dual ldapur/stlur
+        //     (87.5% cross-16B SIGBUS rate on real FEAT_LSE2 hardware).
+        let unaligned_code: &[u8] = &[
             0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
             0xf3, 0x0f, 0x7f, 0x02, // movdqu [rdx], xmm0
             0xc3,                   // ret
         ];
-        let func = lift_function("v39_v128_tso", 0x140001000, code, &LiftConfig::default()).expect("lift v128");
+        let func_u = lift_function("v39_v128_unaligned", 0x140001000, unaligned_code, &LiftConfig::default()).expect("lift v128");
         let mut opts = EmitOptions::default();
         opts.features = "+lse,+lse2,+rcpc,+rcpc-immo".to_string();
-        let (ir, _, _) = emit_guest_context_function_ir(&func, "v39_v128_tso", &opts, false).expect("emit v128");
-        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v128");
-        let disasm = disassemble_coff(&obj, "v39_v128_tso");
-        assert!(disasm.contains("ldapur"), "expected ldapur for unaligned V128 load:\n{disasm}\nIR:\n{ir}");
-        assert!(disasm.contains("stlur"), "expected stlur for unaligned V128 store:\n{disasm}\nIR:\n{ir}");
-        assert!(!disasm.contains("dmb"), "expected zero dmb barriers for V128 on LSE2+RCPC2:\n{disasm}");
-        assert_zero_forbidden_ec_regs(&disasm);
+        let (ir_u, _, _) = emit_guest_context_function_ir(&func_u, "v39_v128_unaligned", &opts, false).expect("emit v128");
+        let obj_u = compile_ir_to_arm64ec_obj(&ir_u, &opts).expect("compile v128");
+        let disasm_u = disassemble_coff(&obj_u, "v39_v128_unaligned");
+        assert!(!disasm_u.contains("ldapur") && !disasm_u.contains("stlur"),
+            "unknown-alignment V128 MUST fall back to ldr/str + dmb (Unknown #152):\n{disasm_u}");
+        assert_zero_forbidden_ec_regs(&disasm_u);
+
+        // (b) 8-byte-aligned V128 (`and rcx, -8; and rdx, -8; movdqu ...`): both 8B halves
+        //     never cross a 16B granule -> lowers to dual ldapur/stlur with zero dmb!
+        let aligned8_code: &[u8] = &[
+            0x48, 0x83, 0xe1, 0xf8, // and rcx, -8
+            0x48, 0x83, 0xe2, 0xf8, // and rdx, -8
+            0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+            0xf3, 0x0f, 0x7f, 0x02, // movdqu [rdx], xmm0
+            0xc3,                   // ret
+        ];
+        let func_a = lift_function("v39_v128_align8", 0x140001100, aligned8_code, &LiftConfig::default()).expect("lift v128 a8");
+        let (ir_a, _, _) = emit_guest_context_function_ir(&func_a, "v39_v128_align8", &opts, false).expect("emit v128 a8");
+        let obj_a = compile_ir_to_arm64ec_obj(&ir_a, &opts).expect("compile v128 a8");
+        let disasm_a = disassemble_coff(&obj_a, "v39_v128_align8");
+        assert!(disasm_a.contains("ldapur"), "expected ldapur for 8B-aligned V128 load:\n{disasm_a}\nIR:\n{ir_a}");
+        assert!(disasm_a.contains("stlur"), "expected stlur for 8B-aligned V128 store:\n{disasm_a}\nIR:\n{ir_a}");
+        assert!(!disasm_a.contains("dmb"), "expected zero dmb barriers for 8B-aligned V128 on LSE2+RCPC2:\n{disasm_a}");
+        assert_zero_forbidden_ec_regs(&disasm_a);
+    }
+
+    #[test]
+    fn unknown153_inline_memop_does_not_poison_stack_escape() {
+        // Callee takes pointer in rcx and calls inline memcpy (does not escape rcx).
+        let callee_va = 0x140050000u64;
+        let memcpy_va = 0x140060000u64;
+        // push rsi (56); sub rsp, 0x28 (48 83 ec 28); call rel32 (e8 ...); add rsp, 0x28 (48 83 c4 28); pop rsi (5e); ret (c3)
+        let mut callee_code = vec![0x56, 0x48, 0x83, 0xec, 0x28, 0xe8];
+        let next_rip_after_call = callee_va as i64 + callee_code.len() as i64 + 4;
+        let rel_callee_to_memcpy = (memcpy_va as i64 - next_rip_after_call) as i32;
+        callee_code.extend_from_slice(&rel_callee_to_memcpy.to_le_bytes());
+        callee_code.extend_from_slice(&[0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0x5e, 0xc3]);
+        let mut cfg = LiftConfig::default(); cfg.known_callees.insert(memcpy_va);
+        let mut callee_fn = lift_function("u153_callee", callee_va, &callee_code, &cfg).expect("lift callee");
+        passes::run_default_pipeline(&mut callee_fn, &TsoConfig::default());
+
+        let mut summaries = BTreeMap::new();
+        summaries.insert(callee_va, fast_abi::summarize_v2_fast_callee(&callee_fn, "u153_callee").expect("summary"));
+
+        // Without inline_memop_targets, callee conservatively escapes rcx.
+        let without = fast_abi::build_v2_fast_callees_from_summaries_full(
+            summaries.clone(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        );
+        assert!(without.get(&callee_va).map_or(true, |s| (s.no_escape_gprs & (1 << (Gpr::Rcx as u8))) == 0));
+
+        // With memcpy_va in inline_memop_targets, callee is proven no_escape for rcx and !clobbers_state!
+        let mut memops = BTreeSet::new();
+        memops.insert(memcpy_va);
+        let with = fast_abi::build_v2_fast_callees_from_summaries_full(
+            summaries,
+            &BTreeSet::new(),
+            &memops,
+        );
+        assert_ne!(with[&callee_va].no_escape_gprs & (1 << (Gpr::Rcx as u8)), 0,
+            "callee calling only inline memcpy must preserve no_escape for rcx");
+        assert!(!with[&callee_va].clobbers_state,
+            "callee calling only inline memcpy must not clobber %state");
+        assert_ne!(with[&callee_va].no_escape_gprs & (1 << (Gpr::Rsi as u8)), 0,
+            "prologue push rsi must not mark rsi as escaped");
+        for req in [Gpr::Rcx, Gpr::Rdx, Gpr::R8] {
+            assert!(with[&callee_va].entry_gprs.contains(&req),
+                "callee calling inline memcpy MUST keep {:?} in entry_gprs: {:?}",
+                req, with[&callee_va].entry_gprs);
+        }
     }
 
 

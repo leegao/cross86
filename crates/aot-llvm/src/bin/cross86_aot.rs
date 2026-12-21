@@ -808,6 +808,7 @@ fn run() -> Result<(), String> {
         }
         map
     };
+    let v2_inline_memop_set: BTreeSet<u64> = v2_memop_targets.keys().copied().collect();
     if let Some(ref mut eopts) = v2_emit_opts_opt {
         eopts.allocators = v2_aligned_allocators.clone();
         eopts.memop_targets = v2_memop_targets;
@@ -926,9 +927,10 @@ fn run() -> Result<(), String> {
             }
         }
         let summary_cnt = summaries.len();
-        v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_with_roots(
+        v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
             summaries,
             &v2_external_align_roots,
+            &v2_inline_memop_set,
         );
         let v2_param_aligned_cnt = v2_fast_callees
             .values()
@@ -944,6 +946,10 @@ fn run() -> Result<(), String> {
             .filter(|(_, c)| c.no_escape_gprs != 0)
             .map(|(&va, c)| (va, c.no_escape_gprs))
             .collect();
+        // Unknown #153: Inline memops (memcpy/memset/memmove) never escape pointer args.
+        for &va in &v2_inline_memop_set {
+            v2_callee_no_escape.insert(va, u16::MAX);
+        }
         let mut v2_shape_direct = 0usize;
         let mut v2_shape_generic = 0usize;
         for c in v2_fast_callees.values() {
@@ -1071,9 +1077,10 @@ fn run() -> Result<(), String> {
                     collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
                 }
             }
-            aot_llvm_v2::build_v2_fast_callees_from_summaries_with_roots(
+            aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
                 ns_summaries,
                 &v2_external_align_roots,
+                &v2_inline_memop_set,
             )
         } else {
             BTreeMap::new()

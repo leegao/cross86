@@ -149,6 +149,7 @@ pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCal
 
 /// Per-function precomputed summary for the interprocedural fixpoint.
 /// Per-function compact metadata summary for streaming cross-shard fixpoint (Unknown #119).
+#[derive(Clone)]
 pub struct FnSummary {
     pub sym: String,
     guest_page_start: u64,
@@ -160,6 +161,11 @@ pub struct FnSummary {
     local_mod_xmms: BTreeSet<Xmm>,
     local_need_gprs: BTreeSet<Gpr>,
     local_need_xmms: BTreeSet<Xmm>,
+    /// Unknown #154: Callee-saved registers whose prologue save skipped tracing `val`
+    /// under Unknown #130. Must be added to `need_gprs`/`need_xmms` whenever
+    /// `clobbers_state` becomes true so `@__c86_ext_call` JIT bailout never pops 0s.
+    prologue_saved_gprs: BTreeSet<Gpr>,
+    prologue_saved_xmms: BTreeSet<Xmm>,
     /// Direct callees referenced by `CallDirect` in this function.
     direct_callees: BTreeSet<u64>,
     /// For each `(target_va, g)` in a `CallDirect.in_gprs`, which `EntryGpr`s
@@ -181,6 +187,10 @@ pub struct FnSummary {
     /// `caller_entry_gpr_mask` in `callee_gpr` causes those caller GPRs to escape iff `callee_gpr`
     /// escapes in `callee_va`.
     call_escape_deps: Vec<(u64, Gpr, u16)>,
+    /// Unknown #153: `(callee_va, out_g, caller_mask)` for `Ret.out_gprs` entries
+    /// sourced from `CallResultGpr(call_id, out_g)`: only escapes if `callee_va`
+    /// actually modifies `out_g` (e.g., `inline_memop` only modifies `Rax`).
+    ret_escape_deps: Vec<(u64, Gpr, u16)>,
     /// Unknown #139: Call-site argument alignment edges extracted with local allocator/stack provenance.
     call_arg_aligns: Vec<CallArgAlignEdge>,
     /// Unknown #139: Guest VAs whose address was taken via `RIP`-relative `LEA` inside this function.
@@ -724,9 +734,12 @@ fn find_saved_callee_slots(
 fn compute_local_gpr_escapes(
     func: &X86Function,
     defs: &HashMap<ValueId, DefKind<'_>>,
+    call_target: &HashMap<ValueId, u64>,
     call_in_gprs: &HashMap<ValueId, &[(Gpr, ValueId)]>,
     saved_gpr_slots: &HashMap<i32, Gpr>,
-) -> (u16, Vec<(u64, Gpr, u16)>) {
+    prologue_bb_idx: usize,
+    gpr_save_insts: &HashMap<usize, Gpr>,
+) -> (u16, Vec<(u64, Gpr, u16)>, Vec<(u64, Gpr, u16)>) {
     let mut taint: HashMap<ValueId, u16> = HashMap::new();
     let mut changed = true;
     while changed {
@@ -789,14 +802,24 @@ fn compute_local_gpr_escapes(
 
     let get_t = |v: &ValueId| taint.get(v).copied().unwrap_or(0);
     let mut local_escape_gprs = 0u16;
+    let mut prologue_save_escape_gprs = 0u16;
     let mut call_escape_deps: Vec<(u64, Gpr, u16)> = Vec::new();
+    let mut ret_escape_deps: Vec<(u64, Gpr, u16)> = Vec::new();
 
-    for b in &func.blocks {
-        for inst in &b.insts {
+    for (b_idx, b) in func.blocks.iter().enumerate() {
+        for (i_idx, inst) in b.insts.iter().enumerate() {
             match &inst.op {
                 X86Op::Store { val, .. } => {
-                    // Only the stored value escapes; dereferencing `addr` does not publish the pointer.
-                    local_escape_gprs |= get_t(val);
+                    // Unknown #153: Proven prologue callee-saved register spills to the
+                    // function's private stack frame (e.g. `push %rsi` in `ZSTD_safecopy`)
+                    // do NOT publish the register value unless this function's own stack
+                    // pointer (`Rsp`) escapes. Defer them to `prologue_save_escape_gprs`.
+                    if b_idx == prologue_bb_idx && gpr_save_insts.contains_key(&i_idx) {
+                        prologue_save_escape_gprs |= get_t(val);
+                    } else {
+                        // Only the stored value escapes; dereferencing `addr` does not publish the pointer.
+                        local_escape_gprs |= get_t(val);
+                    }
                 }
                 X86Op::AtomicCmpxchg { expected, desired, .. } => {
                     local_escape_gprs |= get_t(expected) | get_t(desired);
@@ -851,6 +874,17 @@ fn compute_local_gpr_escapes(
                             })) if saved_gpr_slots.get(off) == Some(&out_g)
                         );
                     if !unchanged {
+                        if let Some(DefKind::Inst(X86Op::CallResultGpr { call_id, gpr })) = defs.get(&v) {
+                            if *gpr == out_g {
+                                if let Some(&tva) = call_target.get(call_id) {
+                                    let m = get_t(&v);
+                                    if m != 0 {
+                                        ret_escape_deps.push((tva, out_g, m));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         local_escape_gprs |= get_t(&v);
                     }
                 }
@@ -874,7 +908,14 @@ fn compute_local_gpr_escapes(
         }
     }
 
-    (local_escape_gprs, call_escape_deps)
+    let rsp_bit = 1u16 << (Gpr::Rsp as u8);
+    let rsp_escapes = (local_escape_gprs & rsp_bit) != 0
+        || call_escape_deps.iter().any(|&(_, _, m)| (m & rsp_bit) != 0);
+    if rsp_escapes {
+        local_escape_gprs |= prologue_save_escape_gprs;
+    }
+
+    (local_escape_gprs, call_escape_deps, ret_escape_deps)
 }
 
 /// Extracts compact `FnSummary` metadata from a lifted `X86Function` so the full IR can be dropped immediately.
@@ -1070,6 +1111,8 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
     // real instruction/terminator other than CallDirect.in_* and Ret.out_*).
     let mut local_need_gprs: BTreeSet<Gpr> = BTreeSet::new();
     let mut local_need_xmms: BTreeSet<Xmm> = BTreeSet::new();
+    let mut prologue_saved_gprs: BTreeSet<Gpr> = BTreeSet::new();
+    let mut prologue_saved_xmms: BTreeSet<Xmm> = BTreeSet::new();
     let mut call_gpr_sources: Vec<(u64, Gpr, Vec<Gpr>)> = Vec::new();
     let mut call_xmm_sources: Vec<(u64, Xmm, Vec<Xmm>)> = Vec::new();
     let ret_gpr_dep_set: HashSet<Gpr> = ret_gpr_call_deps.iter().map(|&(g, _)| g).collect();
@@ -1115,7 +1158,15 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
                 {
                     // Unknown #130: Pure prologue save of a provably restored callee-saved
                     // register in a deopt-free function: only trace the address (RSP), not `val`.
+                    // Unknown #154: Record the skipped register so `build_v2_fast_callees`
+                    // restores it into `need_gprs`/`need_xmms` if `clobbers_state` is true.
                     let _ = val;
+                    if let Some(&g) = gpr_save_insts.get(&i_idx) {
+                        prologue_saved_gprs.insert(g);
+                    }
+                    if let Some(&x) = xmm_save_insts.get(&i_idx) {
+                        prologue_saved_xmms.insert(x);
+                    }
                     if let Some(base) = addr.base {
                         for eg in trace_entry_gprs(base, &defs, &call_in_gprs) {
                             local_need_gprs.insert(eg);
@@ -1172,8 +1223,8 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         }
     }
 
-    let (local_escape_gprs, call_escape_deps) =
-        compute_local_gpr_escapes(func, &defs, &call_in_gprs, &saved_gpr_slots);
+    let (local_escape_gprs, call_escape_deps, ret_escape_deps) =
+        compute_local_gpr_escapes(func, &defs, &call_target, &call_in_gprs, &saved_gpr_slots, prologue_bb_idx, &gpr_save_insts);
     let (guest_page_start, guest_page_end) = function_guest_page_span(func);
     let mut min_rip = func.entry_rip;
     let mut max_rip = func.entry_rip;
@@ -1200,6 +1251,8 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         local_mod_xmms,
         local_need_gprs,
         local_need_xmms,
+        prologue_saved_gprs,
+        prologue_saved_xmms,
         direct_callees,
         call_gpr_sources,
         call_xmm_sources,
@@ -1209,6 +1262,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         ret_xmm_call_deps,
         local_escape_gprs,
         call_escape_deps,
+        ret_escape_deps,
         call_arg_aligns,
         lea_taken_vas,
     })
@@ -1345,6 +1399,22 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
     summaries: BTreeMap<u64, FnSummary>,
     external_roots: &BTreeSet<u64>,
 ) -> BTreeMap<u64, V2FastCallee> {
+    build_v2_fast_callees_from_summaries_full(summaries, external_roots, &BTreeSet::new())
+}
+
+/// Builds the intra-module or cross-shard `V2FastCallee` table from pre-extracted
+/// `FnSummary` records with explicit external ABI roots (Unknown #119/#139) and
+/// freestanding inline-memop targets (`memcpy`/`memset`/`memmove`, Unknown #144/#153).
+///
+/// Inline-memop targets are lowered to `@__c86_inline_{memcpy,memset,memmove}` without
+/// touching `%state` and NEVER escape pointer arguments to other threads, so callers
+/// (e.g. `ZSTD_safecopy` -> `ZSTD_execSequenceEnd` -> `ZSTD_decompressSequences_*`)
+/// retain `no_escape` stack provenance and avoid inner-loop `dmb ish` storms.
+pub fn build_v2_fast_callees_from_summaries_full(
+    summaries: BTreeMap<u64, FnSummary>,
+    external_roots: &BTreeSet<u64>,
+    inline_memop_targets: &BTreeSet<u64>,
+) -> BTreeMap<u64, V2FastCallee> {
 
     let mut active: BTreeSet<u64> = summaries.keys().copied().collect();
 
@@ -1370,27 +1440,57 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
             let mut eg = s.local_escape_gprs;
             for &tva in &s.direct_callees {
                 if !active.contains(&tva) {
-                    // Fallback to `@__c86_ext_call`: needs & clobbers `%state` and all entry regs.
-                    ns = true;
-                    cs = true;
-                    ng.extend(s.all_entry_gprs.iter().copied());
-                    nx.extend(s.all_entry_xmms.iter().copied());
-                    for &(g, dep_va) in &s.ret_gpr_call_deps {
-                        if dep_va == tva {
-                            mg.insert(g);
+                    if inline_memop_targets.contains(&tva) {
+                        // Unknown #153: Freestanding `@__c86_inline_{memcpy,memset,memmove}`
+                        // does not need/clobber `%state`, reads `(Rcx, Rdx, R8)`, preserves
+                        // all GPRs except `Rax` and all XMMs, and never escapes pointer args.
+                        for (dep_va, g, srcs) in &s.call_gpr_sources {
+                            if *dep_va == tva && matches!(g, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
+                                ng.extend(srcs.iter().copied());
+                            }
                         }
-                    }
-                    for &(x, dep_va) in &s.ret_xmm_call_deps {
-                        if dep_va == tva {
-                            mx.insert(x);
+                        for &(g, dep_va) in &s.ret_gpr_call_deps {
+                            if dep_va == tva && g == Gpr::Rax {
+                                mg.insert(g);
+                            }
                         }
-                    }
-                    for &(dep_va, _, caller_mask) in &s.call_escape_deps {
-                        if dep_va == tva {
-                            eg |= caller_mask;
+                        for &(dep_va, out_g, caller_mask) in &s.ret_escape_deps {
+                            if dep_va == tva && out_g == Gpr::Rax {
+                                eg |= caller_mask;
+                            }
+                        }
+                    } else {
+                        // Fallback to `@__c86_ext_call`: needs & clobbers `%state` and all entry regs.
+                        ns = true;
+                        cs = true;
+                        ng.extend(s.all_entry_gprs.iter().copied());
+                        nx.extend(s.all_entry_xmms.iter().copied());
+                        for &(g, dep_va) in &s.ret_gpr_call_deps {
+                            if dep_va == tva {
+                                mg.insert(g);
+                            }
+                        }
+                        for &(x, dep_va) in &s.ret_xmm_call_deps {
+                            if dep_va == tva {
+                                mx.insert(x);
+                            }
+                        }
+                        for &(dep_va, _, caller_mask) in &s.call_escape_deps {
+                            if dep_va == tva {
+                                eg |= caller_mask;
+                            }
+                        }
+                        for &(dep_va, _, caller_mask) in &s.ret_escape_deps {
+                            if dep_va == tva {
+                                eg |= caller_mask;
+                            }
                         }
                     }
                 }
+            }
+            if cs {
+                ng.extend(s.prologue_saved_gprs.iter().copied());
+                nx.extend(s.prologue_saved_xmms.iter().copied());
             }
             needs_state.insert(va, ns);
             clobbers_state.insert(va, cs);
@@ -1432,6 +1532,20 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
                 if cs && !clobbers_state[&va] {
                     clobbers_state.insert(va, true);
                     changed = true;
+                }
+                if clobbers_state[&va] {
+                    let ng_set = need_gprs.get_mut(&va).unwrap();
+                    for &g in &s.prologue_saved_gprs {
+                        if ng_set.insert(g) {
+                            changed = true;
+                        }
+                    }
+                    let nx_set = need_xmms.get_mut(&va).unwrap();
+                    for &x in &s.prologue_saved_xmms {
+                        if nx_set.insert(x) {
+                            changed = true;
+                        }
+                    }
                 }
                 // Propagate mod_gprs / mod_xmms from callees
                 let mut add_mg = Vec::new();
@@ -1487,6 +1601,11 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
                 let mut add_eg = 0u16;
                 for &(tva, cg, caller_mask) in &s.call_escape_deps {
                     if active.contains(&tva) && (escape_gprs[&tva] & (1u16 << (cg as u8))) != 0 {
+                        add_eg |= caller_mask;
+                    }
+                }
+                for &(tva, out_g, caller_mask) in &s.ret_escape_deps {
+                    if active.contains(&tva) && mod_gprs[&tva].contains(&out_g) {
                         add_eg |= caller_mask;
                     }
                 }
@@ -1729,6 +1848,59 @@ mod tests {
             map2[&0x140001200].param_aligns.is_empty(),
             "external root MUST stay UNKNOWN: {:?}",
             map2[&0x140001200].param_aligns
+        );
+    }
+
+    #[test]
+    fn test_unknown154_clobbers_state_preserves_prologue_saved_gprs() {
+        // Reproduces Unknown #154 (KittyToy.exe 0x477ec5 crash):
+        //   caller (0x140001000): push rbx; sub rsp, 0x20; call callee; add rsp, 0x20; pop rbx; ret
+        // Case A (cross-page callee at 0x140002000): caller emits an SMC guard with a cold
+        // `@__c86_ext_call` fallback (`clobbers_state == true`), so `Gpr::Rbx` MUST remain
+        // in `entry_gprs` to prevent pushing literal `0` onto the real guest stack.
+        // Case B (same-page pure callee at 0x140001100): `clobbers_state == false`, so
+        // Unknown #130 still prunes `Gpr::Rbx` from `entry_gprs`.
+        let callee_code: &[u8] = &[0x89, 0xc8, 0xc3]; // mov eax, ecx; ret
+        let make_caller = |caller_va: u64, target_va: u64| -> Vec<u8> {
+            let mut c = vec![0x53, 0x48, 0x83, 0xec, 0x20, 0xe8];
+            let next_rip = caller_va as i64 + c.len() as i64 + 4;
+            let rel = (target_va as i64 - next_rip) as i32;
+            c.extend_from_slice(&rel.to_le_bytes());
+            c.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3]);
+            c
+        };
+        let caller_va = 0x140001000u64;
+        let xpage_va = 0x140002000u64;
+        let spage_va = 0x140001100u64;
+
+        let mut lcfg = LiftConfig::default();
+        lcfg.known_callees.insert(xpage_va);
+        lcfg.known_callees.insert(spage_va);
+
+        let mut f_xcaller = lift_function("u154_xcaller", caller_va, &make_caller(caller_va, xpage_va), &lcfg).unwrap();
+        let mut f_xcallee = lift_function("u154_xcallee", xpage_va, callee_code, &lcfg).unwrap();
+        run_default_pipeline(&mut f_xcaller, &TsoConfig::default());
+        run_default_pipeline(&mut f_xcallee, &TsoConfig::default());
+        let xmap = build_v2_fast_callees(&[(caller_va, "u154_xcaller", &f_xcaller), (xpage_va, "u154_xcallee", &f_xcallee)]);
+        let xsig = &xmap[&caller_va];
+        assert!(xsig.clobbers_state, "cross-page caller must have clobbers_state=true");
+        assert!(
+            xsig.entry_gprs.contains(&Gpr::Rbx),
+            "Unknown #154: clobbers_state callee MUST keep prologue-saved RBX in entry_gprs: {:?}",
+            xsig.entry_gprs
+        );
+
+        let mut f_scaller = lift_function("u154_scaller", caller_va, &make_caller(caller_va, spage_va), &lcfg).unwrap();
+        let mut f_scallee = lift_function("u154_scallee", spage_va, callee_code, &lcfg).unwrap();
+        run_default_pipeline(&mut f_scaller, &TsoConfig::default());
+        run_default_pipeline(&mut f_scallee, &TsoConfig::default());
+        let smap = build_v2_fast_callees(&[(caller_va, "u154_scaller", &f_scaller), (spage_va, "u154_scallee", &f_scallee)]);
+        let ssig = &smap[&caller_va];
+        assert!(!ssig.clobbers_state, "same-page pure caller must have clobbers_state=false");
+        assert!(
+            !ssig.entry_gprs.contains(&Gpr::Rbx),
+            "Unknown #130: pure same-page caller should still prune prologue-saved RBX: {:?}",
+            ssig.entry_gprs
         );
     }
 }

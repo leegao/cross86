@@ -247,27 +247,36 @@ pub fn can_use_rcpc3_pair_atomic(addr_align: AlignInfo, has_rcpc3: bool, has_lse
 /// Unified hardware soundness predicate shared identically by `tso_delay_set`, `tso_smt`,
 /// and `aot-llvm-v2` so barrier analysis and IR emission never disagree across all widths
 /// (1B..8B RCPC2/LSE2 + 16B V128 RCPC3/LSE2).
-/// Unknown #146: On ARMv8.4-A (`FEAT_LSE2` + `FEAT_LRCPC2`, `SCTLR_EL1.nAA == 1`),
-/// unaligned 2B/4B/8B `ldapur`/`stlur` never generate alignment faults on Normal memory
-/// and preserve full acquirePC/release TSO ordering. Emitting them via inline asm avoids
-/// LLVM `align 4/8` UB and `__atomic_load`/`__atomic_store` libcalls.
+/// Unknown #146 / #152: On ARMv8.4-A (`FEAT_LSE2` + `FEAT_LRCPC2`), `ldapur`/`stlur`
+/// are alignment-fault-free ONLY when the access does NOT cross a 16-byte aligned granule
+/// (`(addr & 15) + size <= 16`). Crossing a 16-byte boundary triggers a hardware alignment
+/// fault (`SIGBUS` -> `EXCEPTION_DATATYPE_MISALIGNMENT` -> software emulation in
+/// `resolve_native_alignment()`, causing a 116x decompress cliff on Neoverse N1/N2).
+///
+/// Therefore:
+/// - For `I16 | I32 | I64 | F32 | F64`: allow inline-asm `ldapur`/`stlur` ONLY when
+///   `addr_align.fits_within_16b_granule(ty.byte_size())` is statically proven.
+/// - For `V128` (dual-8B `ldapur`/`stlur` at `[base+0]` and `[base+8]`): allow ONLY when
+///   `addr_align.guaranteed_align() >= 8` so neither 8-byte half can cross a 16-byte boundary.
+/// - Unknown-alignment (`align == 1`) multi-byte accesses MUST return `false` and use
+///   unaligned-safe `ldr + dmb ishld` / `dmb ish + str`.
 #[inline]
 pub fn can_use_unaligned_rcpc2_asm(
     ty: MemType,
+    addr_align: AlignInfo,
     has_rcpc_immo: bool,
     has_lse2: bool,
 ) -> bool {
-    has_lse2
-        && has_rcpc_immo
-        && matches!(
-            ty,
-            MemType::I16
-                | MemType::I32
-                | MemType::I64
-                | MemType::F32
-                | MemType::F64
-                | MemType::V128
-        )
+    if !(has_lse2 && has_rcpc_immo) {
+        return false;
+    }
+    match ty {
+        MemType::I16 | MemType::I32 | MemType::I64 | MemType::F32 | MemType::F64 => {
+            addr_align.fits_within_16b_granule(ty.byte_size())
+        }
+        MemType::V128 => addr_align.guaranteed_align() >= 8,
+        MemType::I8 => false,
+    }
 }
 
 pub fn can_use_tso_atomic(
@@ -279,10 +288,10 @@ pub fn can_use_tso_atomic(
 ) -> bool {
     if ty == MemType::V128 {
         can_use_rcpc3_v128_atomic(addr_align, has_rcpc3, has_lse2)
-            || can_use_unaligned_rcpc2_asm(ty, has_rcpc_immo, has_lse2)
+            || can_use_unaligned_rcpc2_asm(ty, addr_align, has_rcpc_immo, has_lse2)
     } else {
         can_use_rcpc2_atomic(ty, addr_align, has_rcpc_immo, has_lse2)
-            || can_use_unaligned_rcpc2_asm(ty, has_rcpc_immo, has_lse2)
+            || can_use_unaligned_rcpc2_asm(ty, addr_align, has_rcpc_immo, has_lse2)
     }
 }
 
