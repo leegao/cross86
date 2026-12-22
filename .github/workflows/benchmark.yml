@@ -757,3 +757,31 @@ jobs:
             benchmark_summary.md
           if-no-files-found: ignore
           retention-days: 30
+
+      - name: Bundle artifacts into output_bundle.zip
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+
+          targets = ["aot_artifacts", "bench_logs", "benchmark_summary.md"]
+          with zipfile.ZipFile("output_bundle.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for target in targets:
+                  if os.path.isdir(target):
+                      for root, _, files in os.walk(target):
+                          for fn in sorted(files):
+                              fp = os.path.join(root, fn)
+                              zf.write(fp)
+                  elif os.path.isfile(target):
+                      zf.write(target)
+          PY
+          ls -lh output_bundle.zip
+
+      - name: Upload output_bundle.zip
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: output_bundle.zip
+          path: output_bundle.zip
+          if-no-files-found: ignore
+          retention-days: 30
