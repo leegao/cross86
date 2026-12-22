@@ -1708,6 +1708,10 @@ fn emit_ir_impl(
                     }
                 }
                 X86Op::CallDirect { target_va, .. } => {
+                    if opts.memop_targets.contains_key(target_va) {
+                        // Unknown #144/#161: inline memop/strlen does not use %state or %image_slide.
+                        continue;
+                    }
                     let fast_callee = v2_fast_callees
                         .get(target_va)
                         .filter(|c| !opts.single_thread_guarded || !c.clobbers_state);
@@ -1820,6 +1824,11 @@ fn emit_ir_impl(
         EmitMode::V2FastInner { sig } => sig.needs_state,
         EmitMode::StandaloneSsa => false,
     };
+    if !has_state_ptr && matches!(mode, EmitMode::V2FastInner { .. }) && (uses_rip_rel || uses_gs) {
+        return Err(EmitError::UnsupportedOp(
+            "V2FastInner requires %state when uses_rip_rel or uses_gs is true".to_string(),
+        ));
+    }
 
     // Unknown #149: Transitively track EntryGpr/EntryXmm ValueIds omitted from V2FastInner's
     // signature (through Copy, Phi, and passthrough CallResult) so external calls and cold
@@ -7072,6 +7081,46 @@ Between calls:
 {ir}");
         assert!(!ir.contains("llvm.loop.unroll.count"), "Unknown #159: must NOT emit force-unroll llvm.loop.unroll.count:
 {ir}");
+    }
+
+    #[test]
+    fn v47_hotfix_v2fast_with_div_emits_valid_image_slide_and_compiles() {
+        // Overwrite 7 GPRs before `div rcx` so 9 entry GPRs remain live in deopt.live_gprs
+        // (mirrors KittyToy 0x141a462bf, exercising Phase C4 11-GPR cap with needs_state=true):
+        // xor r8d,r8d; xor r9d,r9d; xor r10d,r10d; xor r11d,r11d; xor ebx,ebx; xor esi,esi; xor edi,edi; xor edx,edx; div rcx; ret
+        let code: &[u8] = &[
+            0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, // mov r8d, 0
+            0x41, 0xb9, 0x00, 0x00, 0x00, 0x00, // mov r9d, 0
+            0x41, 0xba, 0x00, 0x00, 0x00, 0x00, // mov r10d, 0
+            0x41, 0xbb, 0x00, 0x00, 0x00, 0x00, // mov r11d, 0
+            0xbe, 0x00, 0x00, 0x00, 0x00,       // mov esi, 0
+            0xba, 0x00, 0x00, 0x00, 0x00,       // mov edx, 0
+            0x48, 0x85, 0xc9,                   // test rcx, rcx (kills EntryFlags)
+            0x48, 0xf7, 0xf1, // div rcx
+            0xc3,             // ret
+        ];
+        let va = 0x140030000u64;
+        let mut func = lift_function("div_9gpr", va, code, &LiftConfig::default()).unwrap();
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let sum = summarize_v2_fast_callee(&func, "div_9gpr").expect("div_9gpr should summarize");
+        let mut summaries = BTreeMap::new();
+        summaries.insert(va, sum);
+        let fast = build_v2_fast_callees_from_summaries(summaries);
+        assert!(fast.contains_key(&va), "9-GPR div fn must qualify for _v2fast under Phase C4");
+        assert!(fast[&va].needs_state, "9-GPR div fn must have needs_state=true");
+        let opts = EmitOptions::default();
+        let (ir, _, needs_deopt) =
+            emit_guest_context_function_ir_with_callees(&func, "div_9gpr", &opts, false, &fast)
+                .expect("V2FastInner with Div must emit without error");
+        assert!(needs_deopt);
+        assert!(ir.contains("%image_slide = load i64"), "V2FastInner with Div must load %image_slide:\n{ir}");
+        let mut full_ir = ir;
+        if !full_ir.contains("declare void @__c86_deopt_exit") {
+            full_ir.push_str("\ndeclare void @__c86_deopt_exit(i64) #1\nattributes #1 = { cold noreturn }\n");
+        }
+        let obj = compile_ir_to_arm64ec_obj(&full_ir, &opts)
+            .expect("LLVM must parse and compile V2FastInner with Div cleanly");
+        assert!(!obj.is_empty());
     }
 
     #[test]

@@ -174,6 +174,8 @@ pub struct FnSummary {
     guest_bytes: u32,
     local_needs_state: bool,
     local_clobbers_state: bool,
+    /// True if this function emits `@__c86_deopt_exit` (Div, DeoptExit, or Terminator::Deopt).
+    pub has_deopt: bool,
     local_mod_gprs: BTreeSet<Gpr>,
     local_mod_xmms: BTreeSet<Xmm>,
     local_need_gprs: BTreeSet<Gpr>,
@@ -1046,6 +1048,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
 ) -> Option<FnSummary> {
     let sym = sym.into();
     let mut has_ret = false;
+    let mut has_deopt = false;
     let mut local_needs_state = false;
     let mut local_clobbers_state = false;
     let mut defs: HashMap<ValueId, DefKind<'a>> = HashMap::new();
@@ -1100,11 +1103,30 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
                         local_needs_state = true;
                     }
                 }
+                X86Op::Div { .. } | X86Op::DeoptExit { .. } => {
+                    // Cold deopt traps slide compile-time guest RIPs by %image_slide (loaded from %state).
+                    local_needs_state = true;
+                    has_deopt = true;
+                }
                 _ => {}
             }
         }
-        if matches!(b.term, Terminator::Ret { .. }) {
-            has_ret = true;
+        match &b.term {
+            Terminator::Ret { .. } => {
+                has_ret = true;
+            }
+            Terminator::Deopt { .. } => {
+                // Terminator::Deopt slides deopt.guest_rip by %image_slide (loaded from %state).
+                local_needs_state = true;
+                has_deopt = true;
+            }
+            Terminator::TailJump { .. } => {
+                // EmitMode::V2FastInner unconditionally rejects Terminator::TailJump;
+                // mixed Ret+TailJump functions must stay GuestContext so callers never
+                // emit undefined direct references to `#..._v2`.
+                return None;
+            }
+            _ => {}
         }
     }
     if !has_ret {
@@ -1369,6 +1391,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         guest_bytes,
         local_needs_state,
         local_clobbers_state,
+        has_deopt,
         local_mod_gprs,
         local_mod_xmms,
         local_need_gprs,
@@ -1528,90 +1551,127 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
 /// Phase C2 (Tier 3A): Extract per-call-site argument provenance (`LocalStack`, `CallerParam(g)`,
 /// or `None`) for all `CallDirect` instructions in `func`.
 fn extract_call_arg_private(func: &X86Function) -> Vec<CallArgPrivateEdge> {
-    // Forward monotone dataflow over SSA values:
-    //   Unvisited (absent) -> Some(src) -> None (top / unknown)
-    // Soundness: pointer - pointer yields None; pointer + pointer yields None;
-    // mixed Phi inputs join to None.
-    let mut val_src: HashMap<ValueId, Option<PrivateArgSource>> = HashMap::new();
+    // Fast path: leaf functions with zero direct calls emit zero call-arg edges.
+    let mut has_direct_call = false;
+    let mut max_vid: usize = 0;
+    for b in &func.blocks {
+        for p in &b.phis {
+            max_vid = max_vid.max(p.dst.0 as usize);
+        }
+        for inst in &b.insts {
+            if let Some(d) = inst.dst {
+                max_vid = max_vid.max(d.0 as usize);
+            }
+            if matches!(inst.op, X86Op::CallDirect { .. }) {
+                has_direct_call = true;
+            }
+        }
+    }
+    if !has_direct_call {
+        return Vec::new();
+    }
+
+    // Flat Vec lattice indexed by ValueId.0:
+    //   0 = Unknown / Top (default for all non-pointer-derived values)
+    //   1 = LocalStack
+    //   2..=17 = CallerParam(Gpr::ALL[code - 2])
+    //   255 = Poisoned / Top (explicitly joined to unknown)
+    const LAT_UNKNOWN: u8 = 0;
+    const LAT_LOCAL_STACK: u8 = 1;
+    const LAT_TOP: u8 = 255;
+    #[inline]
+    fn decode_lat(code: u8) -> Option<PrivateArgSource> {
+        match code {
+            LAT_LOCAL_STACK => Some(PrivateArgSource::LocalStack),
+            2..=17 => Some(PrivateArgSource::CallerParam(Gpr::ALL[(code - 2) as usize])),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn get_known(lat: &[u8], v: ValueId) -> u8 {
+        let c = lat.get(v.0 as usize).copied().unwrap_or(LAT_UNKNOWN);
+        if c == LAT_TOP { LAT_UNKNOWN } else { c }
+    }
+
+    let mut lat = vec![LAT_UNKNOWN; max_vid + 1];
     for b in &func.blocks {
         for inst in &b.insts {
             if let Some(d) = inst.dst {
                 match &inst.op {
-                    X86Op::EntryGpr(Gpr::Rsp) => {
-                        val_src.insert(d, Some(PrivateArgSource::LocalStack));
-                    }
-                    X86Op::EntryGpr(g) => {
-                        val_src.insert(d, Some(PrivateArgSource::CallerParam(*g)));
-                    }
+                    X86Op::EntryGpr(Gpr::Rsp) => lat[d.0 as usize] = LAT_LOCAL_STACK,
+                    X86Op::EntryGpr(g) => lat[d.0 as usize] = 2 + (*g as u8),
                     _ => {}
                 }
             }
         }
     }
+
     let mut changed = true;
     let mut iters = 0usize;
-    while changed && iters < 32 {
+    while changed && iters < 16 {
         changed = false;
         iters += 1;
         for b in &func.blocks {
             for p in &b.phis {
-                let mut acc: Option<Option<PrivateArgSource>> = None;
+                let d_idx = p.dst.0 as usize;
+                if lat[d_idx] == LAT_TOP {
+                    continue;
+                }
+                let mut acc: u8 = 0;
+                let mut first = true;
                 for &(_, iv) in &p.incoming {
-                    if let Some(&s) = val_src.get(&iv) {
-                        acc = Some(match acc {
-                            None => s,
-                            Some(prev) if prev == s => prev,
-                            Some(_) => None,
-                        });
-                    } else {
-                        // Incoming value not derived from any entry GPR -> unknown.
-                        acc = Some(None);
+                    let s = get_known(&lat, iv);
+                    if s == LAT_UNKNOWN {
+                        acc = LAT_TOP;
+                        break;
+                    }
+                    if first {
+                        acc = s;
+                        first = false;
+                    } else if acc != s {
+                        acc = LAT_TOP;
+                        break;
                     }
                 }
-                if let Some(joined) = acc {
-                    if val_src.get(&p.dst).copied() != Some(joined) {
-                        val_src.insert(p.dst, joined);
-                        changed = true;
-                    }
+                let next = if first { LAT_TOP } else { acc };
+                if lat[d_idx] != next {
+                    lat[d_idx] = next;
+                    changed = true;
                 }
             }
             for inst in &b.insts {
                 let Some(d) = inst.dst else { continue };
-                let next: Option<Option<PrivateArgSource>> = match &inst.op {
+                let d_idx = d.0 as usize;
+                let next = match &inst.op {
                     X86Op::EntryGpr(_) => continue,
-                    X86Op::Copy(_, s) => Some(val_src.get(s).copied().flatten()),
-                    X86Op::Lea(addr) => {
-                        match (addr.base, addr.index) {
-                            (Some(base), None) => Some(val_src.get(&base).copied().flatten()),
-                            (Some(base), Some((idx, _))) => {
-                                let bs = val_src.get(&base).copied().flatten();
-                                let is = val_src.get(&idx).copied().flatten();
-                                Some(if bs.is_some() && is.is_none() { bs } else { None })
-                            }
-                            _ => Some(None),
+                    X86Op::Copy(_, s) => get_known(&lat, *s),
+                    X86Op::Lea(addr) => match (addr.base, addr.index) {
+                        (Some(base), None) => get_known(&lat, base),
+                        (Some(base), Some((idx, _))) => {
+                            let bs = get_known(&lat, base);
+                            let is = get_known(&lat, idx);
+                            if bs != LAT_UNKNOWN && is == LAT_UNKNOWN { bs } else { LAT_UNKNOWN }
+                        }
+                        _ => LAT_UNKNOWN,
+                    },
+                    X86Op::Alu { kind: AluKind::Add, width: Width::W64, lhs, rhs, .. } => {
+                        let ls = get_known(&lat, *lhs);
+                        let rs = rhs.map_or(LAT_UNKNOWN, |r| get_known(&lat, r));
+                        match (ls, rs) {
+                            (s, LAT_UNKNOWN) | (LAT_UNKNOWN, s) => s,
+                            _ => LAT_UNKNOWN,
                         }
                     }
-                    X86Op::Alu { kind: AluKind::Add, width: Width::W64, lhs, rhs, .. } => {
-                        let ls = val_src.get(lhs).copied().flatten();
-                        let rs = rhs.and_then(|r| val_src.get(&r).copied().flatten());
-                        Some(match (ls, rs) {
-                            (Some(s), None) | (None, Some(s)) => Some(s),
-                            _ => None,
-                        })
-                    }
                     X86Op::Alu { kind: AluKind::Sub, width: Width::W64, lhs, rhs, .. } => {
-                        let ls = val_src.get(lhs).copied().flatten();
-                        let rs = rhs.and_then(|r| val_src.get(&r).copied().flatten());
-                        // ptr - int -> ptr; ptr - ptr -> int (None).
-                        Some(if ls.is_some() && rs.is_none() { ls } else { None })
+                        let ls = get_known(&lat, *lhs);
+                        let rs = rhs.map_or(LAT_UNKNOWN, |r| get_known(&lat, r));
+                        if ls != LAT_UNKNOWN && rs == LAT_UNKNOWN { ls } else { LAT_UNKNOWN }
                     }
-                    _ => Some(None),
+                    _ => continue,
                 };
-                if let Some(nv) = next {
-                    if val_src.get(&d).copied() != Some(nv) {
-                        val_src.insert(d, nv);
-                        changed = true;
-                    }
+                if lat[d_idx] != next {
+                    lat[d_idx] = next;
+                    changed = true;
                 }
             }
         }
@@ -1628,7 +1688,7 @@ fn extract_call_arg_private(func: &X86Function) -> Vec<CallArgPrivateEdge> {
                     edges.push(CallArgPrivateEdge {
                         callee_va: *target_va,
                         arg_gpr: g,
-                        source: val_src.get(&v).copied().flatten(),
+                        source: decode_lat(get_known(&lat, v)),
                     });
                 }
             }
@@ -1653,10 +1713,10 @@ pub fn compute_whole_program_param_private_masks(
     no_escape_gprs: &BTreeMap<u64, u16>,
     external_roots: &BTreeSet<u64>,
 ) -> BTreeMap<u64, u16> {
-    let mut pinned_non_private: BTreeSet<u64> = external_roots.clone();
-    let mut has_direct_caller: BTreeSet<u64> = BTreeSet::new();
-    let mut incoming_edges: BTreeMap<(u64, Gpr), Vec<(u64, Option<PrivateArgSource>)>> =
-        BTreeMap::new();
+    let mut pinned_non_private: HashSet<u64> = external_roots.iter().copied().collect();
+    let mut has_direct_caller: HashSet<u64> = HashSet::with_capacity(summaries.len());
+    let mut incoming_edges: HashMap<(u64, Gpr), Vec<(u64, Option<PrivateArgSource>)>> =
+        HashMap::new();
 
     for (&caller_va, s) in summaries {
         for &va in &s.lea_taken_vas {
@@ -1674,13 +1734,16 @@ pub fn compute_whole_program_param_private_masks(
     }
 
     let rsp_bit = 1u16 << (Gpr::Rsp as u8);
-    let mut priv_mask: BTreeMap<u64, u16> = BTreeMap::new();
+    let mut priv_mask: HashMap<u64, u16> = HashMap::with_capacity(summaries.len());
+    let mut active_vas: Vec<u64> = Vec::new();
     for &va in summaries.keys() {
         if pinned_non_private.contains(&va) || !has_direct_caller.contains(&va) {
-            priv_mask.insert(va, 0);
             continue;
         }
         let mut init = no_escape_gprs.get(&va).copied().unwrap_or(0) & !rsp_bit;
+        if init == 0 {
+            continue;
+        }
         // Only keep bits that actually have at least one incoming call edge.
         for g_idx in 0u8..16 {
             let bit = 1u16 << g_idx;
@@ -1691,17 +1754,19 @@ pub fn compute_whole_program_param_private_masks(
                 }
             }
         }
-        priv_mask.insert(va, init);
+        if init != 0 {
+            priv_mask.insert(va, init);
+            active_vas.push(va);
+        }
     }
 
     // Greatest fixpoint (monotone shrinking): clear any bit whose incoming edges are not all private.
     for _iter in 0..32 {
         let mut changed = false;
-        let vas: Vec<u64> = priv_mask.keys().copied().collect();
-        for va in vas {
-            let cur = priv_mask[&va];
+        active_vas.retain(|&va| {
+            let cur = priv_mask.get(&va).copied().unwrap_or(0);
             if cur == 0 {
-                continue;
+                return false;
             }
             let mut next = cur;
             for g_idx in 0u8..16 {
@@ -1730,17 +1795,21 @@ pub fn compute_whole_program_param_private_masks(
                 }
             }
             if next != cur {
-                priv_mask.insert(va, next);
+                if next == 0 {
+                    priv_mask.remove(&va);
+                } else {
+                    priv_mask.insert(va, next);
+                }
                 changed = true;
             }
-        }
+            next != 0
+        });
         if !changed {
             break;
         }
     }
 
-    priv_mask.retain(|_, &mut m| m != 0);
-    priv_mask
+    priv_mask.into_iter().filter(|&(_, m)| m != 0).collect()
 }
 
 /// Unknown #153: Computes sound whole-program `no_escape_gprs` bitmasks across ALL
@@ -2382,6 +2451,56 @@ mod tests {
             !ssig.entry_gprs.contains(&Gpr::Rbx),
             "Unknown #130: pure same-page caller should still prune prologue-saved RBX: {:?}",
             ssig.entry_gprs
+        );
+    }
+
+    #[test]
+    fn v47_hotfix_div_and_deopt_require_needs_state() {
+        // Overwrite 7 GPRs before `div rcx` so 9 entry GPRs remain live in deopt.live_gprs
+        // (mirrors KittyToy 0x141a462bf, exercising Phase C4 11-GPR cap with needs_state=true):
+        // xor r8d,r8d; xor r9d,r9d; xor r10d,r10d; xor r11d,r11d; xor ebx,ebx; xor esi,esi; xor edi,edi; xor edx,edx; div rcx; ret
+        let code: &[u8] = &[
+            0x41, 0xb8, 0x00, 0x00, 0x00, 0x00, // mov r8d, 0
+            0x41, 0xb9, 0x00, 0x00, 0x00, 0x00, // mov r9d, 0
+            0x41, 0xba, 0x00, 0x00, 0x00, 0x00, // mov r10d, 0
+            0x41, 0xbb, 0x00, 0x00, 0x00, 0x00, // mov r11d, 0
+            0xbe, 0x00, 0x00, 0x00, 0x00,       // mov esi, 0
+            0xba, 0x00, 0x00, 0x00, 0x00,       // mov edx, 0
+            0x48, 0x85, 0xc9,                   // test rcx, rcx (kills EntryFlags)
+            0x48, 0xf7, 0xf1, // div rcx
+            0xc3,             // ret
+        ];
+        let mut func = lift_function("div_fn", 0x140020000, code, &LiftConfig::default()).unwrap();
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &aot_x86_ir::passes::tso_relax::TsoConfig::default());
+        let sum = summarize_v2_fast_callee(&func, "div_fn").expect("div fn should summarize");
+        assert!(sum.local_needs_state, "X86Op::Div must set local_needs_state=true for %image_slide");
+        assert!(sum.has_deopt, "X86Op::Div must set has_deopt=true");
+        let mut map = BTreeMap::new();
+        map.insert(0x140020000, sum);
+        let fast = build_v2_fast_callees_from_summaries(map);
+        assert!(fast[&0x140020000].needs_state, "V2FastCallee with Div must have needs_state=true");
+    }
+
+    #[test]
+    fn v47_hotfix_mixed_ret_and_tail_jump_excluded_from_v2fast() {
+        // Mirrors AIO-Graphics-Test-64bit.exe 0x000ded50:
+        // test rcx, rcx; je +2; ret; jmp 0x140002000 (external sibling tail-call)
+        let code: &[u8] = &[
+            0x48, 0x85, 0xc9,             // test rcx, rcx
+            0x74, 0x01,                   // je +1 (to jmp)
+            0xc3,                         // ret
+            0xe9, 0xf5, 0x0f, 0x00, 0x00, // jmp 0x140002000
+        ];
+        let mut func = lift_function("mixed_tail", 0x140001000, code, &LiftConfig::default()).unwrap();
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &aot_x86_ir::passes::tso_relax::TsoConfig::default());
+        assert!(
+            func.blocks.iter().any(|b| matches!(b.term, Terminator::Ret { .. }))
+                && func.blocks.iter().any(|b| matches!(b.term, Terminator::TailJump { .. })),
+            "fixture must contain both Ret and TailJump"
+        );
+        assert!(
+            summarize_v2_fast_callee(&func, "mixed_tail").is_none(),
+            "function with Terminator::TailJump must be excluded from V2FastInner summarization"
         );
     }
 

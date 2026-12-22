@@ -1184,6 +1184,9 @@ fn run() -> Result<(), String> {
             v2_param_private_masks.len(),
             summary_cnt,
         );
+        if !v2_deopt {
+            summaries.retain(|_, s| !s.has_deopt);
+        }
         v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
             summaries,
             &v2_external_align_roots,
@@ -1363,6 +1366,9 @@ fn run() -> Result<(), String> {
                 v2_param_private_masks.len(),
                 ns_summary_cnt,
             );
+            if !v2_deopt {
+                ns_summaries.retain(|_, s| !s.has_deopt);
+            }
             aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
                 ns_summaries,
                 &v2_external_align_roots,
