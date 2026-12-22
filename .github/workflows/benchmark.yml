@@ -9,6 +9,7 @@ name: AOT Benchmark (matrix across backends, TSO modes, ISA profiles, and dual-s
 #       - `android-2022` (`--target-profile=android-2022`) on `llvm` and `v2`
 #       - `android-2024` (`--target-profile=android-2024`) on `llvm` and `v2`
 #       - `dual-st` (`--tso-dual-st`) on `v2`
+#       - `vector-relaxed` (`--tso-vector-relaxed`) on `v2`
 #
 # Modes whose `.aot.dll` requires ISA features absent on the `ubuntu-24.04-arm`
 # runner (e.g. `FEAT_LRCPC3` for `android-2024`) are recorded as skipped in the
@@ -93,6 +94,7 @@ env:
     aot-llvmv2-O2-strict-android2022
     aot-llvmv2-O2-strict-android2024
     aot-llvmv2-O2-strict-dual-st
+    aot-llvmv2-O2-strict-vector-relaxed
 
 jobs:
   build-aot-compiler:
@@ -310,6 +312,12 @@ jobs:
             tso_mode: strict
             target_profile: generic
             extra_flags: "--tso-dual-st"
+          - mode: aot-llvmv2-O2-strict-vector-relaxed
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
+            target_profile: generic
+            extra_flags: "--tso-vector-relaxed"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -700,6 +708,8 @@ jobs:
               ("aot-llvmv2-O2-strict-android2022", "aot-llvmv2-O2-strict"),
               ("aot-llvmv2-O2-strict-android2024", "aot-llvmv2-O2-strict"),
               ("aot-llvmv2-O2-strict-dual-st", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-strict-vector-relaxed", "aot-llvmv2-O2-strict"),
+              ("aot-llvmv2-O2-strict-vector-relaxed", "aot-llvmv2-O2-relaxed"),
               ("aot-llvm-O2-strict-android2020", "aot-llvm-O2-strict"),
               ("aot-llvm-O2-strict-android2022", "aot-llvm-O2-strict"),
               ("aot-llvm-O2-strict-android2024", "aot-llvm-O2-strict"),
