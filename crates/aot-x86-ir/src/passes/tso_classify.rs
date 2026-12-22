@@ -157,23 +157,41 @@ pub fn summarize_function_sync(
     let mut has_vol_meta_hit = false;
     let mut direct_callees: BTreeSet<u64> = BTreeSet::new();
 
-    // Map ValueId -> defining block + op category for spin-wait / strided-loop checks.
+    // Map ValueId / FlagTokenId -> defining block + full operand dependencies (v44 precision).
     let mut phi_blocks: BTreeMap<ValueId, BlockId> = BTreeMap::new();
     let mut val_def_block: BTreeMap<ValueId, BlockId> = BTreeMap::new();
     let mut val_inputs: BTreeMap<ValueId, Vec<ValueId>> = BTreeMap::new();
-    let mut load_vals: BTreeMap<ValueId, (BlockId, Option<ValueId>, bool)> = BTreeMap::new(); // (bb, base, is_shared)
+    let mut flag_inputs: BTreeMap<crate::ir::FlagTokenId, Vec<ValueId>> = BTreeMap::new();
 
     for b in &func.blocks {
         for phi in &b.phis {
             phi_blocks.insert(phi.dst, b.id);
             val_def_block.insert(phi.dst, b.id);
+            let ins: Vec<ValueId> = phi.incoming.iter().map(|&(_, v)| v).collect();
+            val_inputs.insert(phi.dst, ins);
         }
         for inst in &b.insts {
             if rip_in_vol_ranges(inst.guest_rip, image_base, vol_ranges) {
                 has_vol_meta_hit = true;
             }
+            let uses = inst.used_values();
+            if let Some(fdef) = inst.flag_def {
+                flag_inputs.insert(fdef, uses.clone());
+            }
             if let Some(dst) = inst.dst {
                 val_def_block.insert(dst, b.id);
+                match &inst.op {
+                    X86Op::EvalCond { flags, .. } | X86Op::EvalFlag { flags, .. } => {
+                        if let Some(fins) = flag_inputs.get(flags) {
+                            val_inputs.insert(dst, fins.clone());
+                        }
+                    }
+                    _ => {
+                        if !uses.is_empty() {
+                            val_inputs.insert(dst, uses);
+                        }
+                    }
+                }
             }
             match &inst.op {
                 X86Op::AtomicCmpxchg { .. }
@@ -185,44 +203,10 @@ pub fn summarize_function_sync(
                 X86Op::CallDirect { target_va, .. } => {
                     direct_callees.insert(*target_va);
                 }
-                X86Op::Load { addr, prov, order, .. } | X86Op::LoadScalarFp { addr, prov, order, .. } => {
+                X86Op::Load { order, .. } | X86Op::LoadScalarFp { order, .. }
+                | X86Op::Store { order, .. } | X86Op::StoreScalarFp { order, .. } => {
                     if matches!(order, crate::ir::MemOrder::SeqCst) {
                         has_explicit_sync = true;
-                    }
-                    if let Some(dst) = inst.dst {
-                        let is_shared = matches!(prov, MemProvenance::HeapOrGlobal);
-                        load_vals.insert(dst, (b.id, addr.base, is_shared));
-                    }
-                }
-                X86Op::Store { order, .. } | X86Op::StoreScalarFp { order, .. } => {
-                    if matches!(order, crate::ir::MemOrder::SeqCst) {
-                        has_explicit_sync = true;
-                    }
-                }
-                X86Op::Copy(_, src) | X86Op::Zext(_, src) | X86Op::Sext(_, src) | X86Op::Trunc(_, src) => {
-                    if let Some(dst) = inst.dst {
-                        val_inputs.insert(dst, vec![*src]);
-                    }
-                }
-                X86Op::Alu { lhs, rhs, .. } => {
-                    if let Some(dst) = inst.dst {
-                        let mut v = vec![*lhs];
-                        if let Some(r) = rhs {
-                            v.push(*r);
-                        }
-                        val_inputs.insert(dst, v);
-                    }
-                }
-                X86Op::Lea(addr) => {
-                    if let Some(dst) = inst.dst {
-                        let mut v = Vec::new();
-                        if let Some(base) = addr.base {
-                            v.push(base);
-                        }
-                        if let Some((idx, _)) = addr.index {
-                            v.push(idx);
-                        }
-                        val_inputs.insert(dst, v);
                     }
                 }
                 _ => {}
@@ -241,7 +225,7 @@ pub fn summarize_function_sync(
             let mut stack = vec![v];
             let mut steps = 0usize;
             while let Some(cur) = stack.pop() {
-                if !visited.insert(cur) || steps > 24 {
+                if !visited.insert(cur) || steps > 32 {
                     continue;
                 }
                 steps += 1;
@@ -264,15 +248,17 @@ pub fn summarize_function_sync(
         };
 
         let mut has_call = false;
-        let mut store_bases: BTreeSet<Option<ValueId>> = BTreeSet::new();
+        let mut loop_inst_count = 0usize;
         let mut shared_store_count = 0usize;
-        let mut invariant_shared_loads: Vec<(ValueId, Option<ValueId>)> = Vec::new();
+        let mut stack_store_count = 0usize;
+        let mut invariant_shared_loads: BTreeSet<ValueId> = BTreeSet::new();
         let mut strided_shared_ops = 0usize;
 
         for b in &func.blocks {
             if !loop_bbs.contains(&b.id) {
                 continue;
             }
+            loop_inst_count += b.insts.len();
             for inst in &b.insts {
                 match &inst.op {
                     X86Op::CallDirect { .. } | X86Op::CallExternal { .. } => {
@@ -281,12 +267,13 @@ pub fn summarize_function_sync(
                     X86Op::Store { addr, prov, .. } | X86Op::StoreScalarFp { addr, prov, .. } => {
                         if matches!(prov, MemProvenance::HeapOrGlobal) {
                             shared_store_count += 1;
-                            store_bases.insert(addr.base);
                             let base_var = addr.base.map_or(false, |bv| is_loop_variant(bv));
                             let idx_var = addr.index.map_or(false, |(iv, _)| is_loop_variant(iv));
                             if base_var || idx_var {
                                 strided_shared_ops += 1;
                             }
+                        } else {
+                            stack_store_count += 1;
                         }
                     }
                     X86Op::Load { addr, prov, .. } | X86Op::LoadScalarFp { addr, prov, .. } => {
@@ -296,7 +283,7 @@ pub fn summarize_function_sync(
                             if base_var || idx_var {
                                 strided_shared_ops += 1;
                             } else if let Some(dst) = inst.dst {
-                                invariant_shared_loads.push((dst, addr.base));
+                                invariant_shared_loads.insert(dst);
                             }
                         }
                     }
@@ -309,27 +296,52 @@ pub fn summarize_function_sync(
             has_strided_bulk_loop = true;
         }
 
-        // Spin-wait polling loop signature:
-        // - Small/focused loop without calls
-        // - Contains at least one loop-invariant shared load whose base is NOT stored to in the loop
-        // - And either has zero shared stores or has a conditional exit branch inside the loop
-        //   (classic `while (flag == 0) {}` / `while (head == tail) {}`).
-        if !has_call && shared_store_count == 0 && !invariant_shared_loads.is_empty() {
-            // Confirm at least one loop block has a CondBranch that can exit the loop.
-            let has_loop_exit_branch = func.blocks.iter().any(|b| {
+        // Spin-wait polling loop signature (v44 precision):
+        // - Small, focused loop (<= 3 blocks, <= 24 IR insts), zero calls, zero shared/stack stores
+        // - Zero strided shared memory ops
+        // - At least one loop-exit CondBranch whose condition transitively depends on an
+        //   invariant shared load (classic `while (flag == 0) {}` / `while (head == tail) {}`).
+        if !has_call
+            && loop_bbs.len() <= 3
+            && loop_inst_count <= 24
+            && shared_store_count == 0
+            && stack_store_count == 0
+            && strided_shared_ops == 0
+            && !invariant_shared_loads.is_empty()
+        {
+            let cond_depends_on_inv_load = |cond: ValueId| -> bool {
+                let mut visited = BTreeSet::new();
+                let mut stack = vec![cond];
+                let mut steps = 0usize;
+                while let Some(cur) = stack.pop() {
+                    if !visited.insert(cur) || steps > 32 {
+                        continue;
+                    }
+                    steps += 1;
+                    if invariant_shared_loads.contains(&cur) {
+                        return true;
+                    }
+                    if let Some(ins) = val_inputs.get(&cur) {
+                        for &inp in ins {
+                            stack.push(inp);
+                        }
+                    }
+                }
+                false
+            };
+
+            let exit_depends_on_poll = func.blocks.iter().any(|b| {
                 if !loop_bbs.contains(&b.id) {
                     return false;
                 }
-                if let Terminator::CondBranch { then_bb, else_bb, .. } = b.term {
-                    !loop_bbs.contains(&then_bb) || !loop_bbs.contains(&else_bb)
+                if let Terminator::CondBranch { cond, then_bb, else_bb } = b.term {
+                    let exits = !loop_bbs.contains(&then_bb) || !loop_bbs.contains(&else_bb);
+                    exits && cond_depends_on_inv_load(cond)
                 } else {
                     false
                 }
             });
-            let load_not_stored = invariant_shared_loads
-                .iter()
-                .any(|&(_, base)| !store_bases.contains(&base));
-            if has_loop_exit_branch && load_not_stored && strided_shared_ops == 0 {
+            if exit_depends_on_poll {
                 has_spin_wait_loop = true;
             }
         }
@@ -517,5 +529,32 @@ mod tests {
         assert_eq!(classes[&va_rva], (TsoClass::StrictTso, "explicit_rva"));
         assert_eq!(stats.by_vol_meta, 1);
         assert_eq!(stats.by_explicit_rva, 1);
+    }
+
+    #[test]
+    fn v44_lock_inc_is_strict_and_non_polling_invariant_load_loop_is_relaxed() {
+        let base: u64 = 0x140000000;
+        let cfg = LiftConfig::default();
+
+        // 1. LOCK INC qword ptr [rcx]; ret -> lifts to AtomicXadd -> has_explicit_sync = true
+        let lock_inc_code: [u8; 5] = [0xf0, 0x48, 0xff, 0x01, 0xc3];
+        let mut f_inc = lift_function("lock_inc_fn", base + 0x4000, &lock_inc_code, &cfg).unwrap();
+        stack_provenance::run(&mut f_inc);
+        let s_inc = summarize_function_sync(&f_inc, lock_inc_code.len() as u32, base, &[]);
+        assert!(s_inc.has_explicit_sync, "LOCK INC must lift to AtomicXadd and set has_explicit_sync");
+
+        // 2. Counter loop reading an invariant struct field `[rcx]` into accumulator `eax`,
+        //    exiting on counter `edx` (NOT on `[rcx]`!):
+        //    L: add eax, [rcx]; dec edx; jne L; ret
+        let non_spin_code: [u8; 7] = [
+            0x03, 0x01,       // add eax, [rcx]
+            0xff, 0xca,       // dec edx
+            0x75, 0xfa,       // jne -6
+            0xc3,             // ret
+        ];
+        let mut f_ns = lift_function("non_spin_acc", base + 0x5000, &non_spin_code, &cfg).unwrap();
+        stack_provenance::run(&mut f_ns);
+        let s_ns = summarize_function_sync(&f_ns, non_spin_code.len() as u32, base, &[]);
+        assert!(!s_ns.has_spin_wait_loop, "counter-controlled loop reading invariant field must NOT be flagged as spin-wait");
     }
 }

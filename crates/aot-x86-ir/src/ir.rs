@@ -608,6 +608,19 @@ pub enum X86Op {
         src: ValueId,
         count: u8,
     },
+    /// SSE2 packed integer variable-count shift (`PSLL/PSRL/PSRA` W/D/Q with XMM/m128 low-64 count).
+    VecIntShiftVar {
+        op: VecShiftOp,
+        elem_bits: u8,
+        src: ValueId,
+        count_vec: ValueId,
+    },
+    /// SSE2 `PINSRW`: insert low 16 bits of `val` into lane `lane` (0..8) of `src`.
+    VecInsertWord {
+        src: ValueId,
+        val: ValueId,
+        lane: u8,
+    },
     /// SSE2 `PACKUSWB`: pack 8 signed i16 lanes from `lhs` and 8 from `rhs` into 16 unsigned-saturated u8 lanes.
     VecPackUsWb {
         lhs: ValueId,
@@ -859,6 +872,14 @@ impl X86Inst {
                 out.push(*lhs);
                 out.push(*rhs);
             }
+            X86Op::VecIntShiftVar { src, count_vec, .. } => {
+                out.push(*src);
+                out.push(*count_vec);
+            }
+            X86Op::VecInsertWord { src, val, .. } => {
+                out.push(*src);
+                out.push(*val);
+            }
             X86Op::CvtSs2Sd { dst_vec, src }
             | X86Op::CvtSd2Ss { dst_vec, src }
             | X86Op::CvtSi2Fp { dst_vec, src, .. } => {
@@ -1060,6 +1081,14 @@ impl X86Inst {
             X86Op::X87BinF64 { lhs, rhs, .. } | X86Op::X87CmpF64 { lhs, rhs } => {
                 f(lhs);
                 f(rhs);
+            }
+            X86Op::VecIntShiftVar { src, count_vec, .. } => {
+                f(src);
+                f(count_vec);
+            }
+            X86Op::VecInsertWord { src, val, .. } => {
+                f(src);
+                f(val);
             }
             X86Op::CvtSs2Sd { dst_vec, src }
             | X86Op::CvtSd2Ss { dst_vec, src }

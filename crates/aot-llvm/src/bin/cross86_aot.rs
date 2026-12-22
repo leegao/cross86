@@ -2302,12 +2302,19 @@ fn compile_shard(
                             ctx.v2_rodata_slices,
                         ) {
                             let mut fn_tcfg = tcfg.clone();
+                            let mut fn_eopts_owned: Option<aot_llvm_v2::EmitOptions> = None;
                             if ctx.selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
                                 let is_strict = ctx.v2_selective_strict_vas.contains(&guest_va);
                                 fn_tcfg.relaxed_tso = !is_strict;
                                 fn_tcfg.store_release_non_loop_scalars = !is_strict
                                     && ctx.selective_tso_mode == aot_x86_ir::passes::tso_classify::SelectiveTsoMode::SelectiveStoreRelease;
+                                if !is_strict {
+                                    let mut eo = eopts.clone();
+                                    eo.tso_memop_fences = false;
+                                    fn_eopts_owned = Some(eo);
+                                }
                             }
+                            let eff_eopts = fn_eopts_owned.as_ref().unwrap_or(eopts);
                             aot_x86_ir::passes::run_pipeline_with_full_context(
                                 &mut v2_fn,
                                 &fn_tcfg,
@@ -2319,7 +2326,7 @@ fn compile_shard(
                                 aot_llvm_v2::emit_guest_context_function_ir_with_callees(
                                     &v2_fn,
                                     &sym,
-                                    eopts,
+                                    eff_eopts,
                                     true,
                                     ctx.v2_fast_callees,
                                 )
@@ -2386,7 +2393,11 @@ fn compile_shard(
             })?;
             (Ok(sb), Ok(meta), true)
         } else {
-            match aot_cfg::lift_pe_function(ctx.pe, f, ctx.effective_relaxed_tso) {
+            let v1_fn_relaxed = ctx.effective_relaxed_tso
+                || (ctx.selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off
+                    && ctx.v2_sharded_allowed_rvas.map_or(false, |s| s.contains(&root_rva))
+                    && !ctx.v2_selective_strict_vas.contains(&guest_va));
+            match aot_cfg::lift_pe_function(ctx.pe, f, v1_fn_relaxed) {
                 Ok(lf) => {
                     meta_owned = SuperBlockMetadata::from_lifted(
                         &lf,
@@ -2455,11 +2466,15 @@ fn compile_shard(
                         let use_direct_shape = ctx.v2_deopt
                             && ctx.v2_c86meta
                             && fn_shape_id < aot_cfg::abi_shape::SHAPE_ID_GENERIC;
+                        let v1_fn_relaxed = ctx.effective_relaxed_tso
+                            || (ctx.selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off
+                                && ctx.v2_sharded_allowed_rvas.map_or(false, |s| s.contains(&root_rva))
+                                && !ctx.v2_selective_strict_vas.contains(&guest_va));
                         match translate_superblock_with_meta(
                             &sym,
                             sb,
                             TranslateOptions {
-                                has_volatile_metadata: ctx.effective_relaxed_tso,
+                                has_volatile_metadata: v1_fn_relaxed,
                                 linkage: ctx.linkage,
                                 omit_declarations: true,
                                 noinline_thunk_call: false,

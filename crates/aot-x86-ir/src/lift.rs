@@ -1146,6 +1146,33 @@ pub fn lift_function_with_rodata(
                     );
                     builder.write_operand(inst, 0, w, res.unwrap_or(lhs))?;
                 }
+                Mnemonic::Inc | Mnemonic::Dec if inst.has_lock_prefix() && inst.op_kind(0) == OpKind::Memory => {
+                    let w = builder.operand_width(inst, 0)?;
+                    let (addr, _) = builder.build_mem_addr(inst)?;
+                    let delta_val = if m == Mnemonic::Inc { 1u64 } else { !0u64 };
+                    let delta = builder.emit_const(w, delta_val, rip);
+                    let (old, _) = builder.emit(
+                        Some(w),
+                        false,
+                        X86Op::AtomicXadd { width: w, addr, delta },
+                        rip,
+                    );
+                    let kind = if m == Mnemonic::Inc { AluKind::Inc } else { AluKind::Dec };
+                    let carry_in = Some(builder.cur_flags);
+                    builder.emit(
+                        Some(w),
+                        true,
+                        X86Op::Alu {
+                            kind,
+                            width: w,
+                            lhs: old.unwrap_or(delta),
+                            rhs: None,
+                            carry_in,
+                            flag_needed: true,
+                        },
+                        rip,
+                    );
+                }
                 Mnemonic::Neg | Mnemonic::Not | Mnemonic::Inc | Mnemonic::Dec => {
                     let w = builder.operand_width(inst, 0)?;
                     let lhs = builder.read_operand(inst, 0, w)?;
@@ -2096,6 +2123,60 @@ pub fn lift_function_with_rodata(
                             width: Width::W64,
                             val: cnt,
                             count: c3,
+                            flag_needed: false,
+                            prev_flags: None,
+                        },
+                        rip,
+                    );
+                    let (new_rdi, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Alu {
+                            kind: AluKind::Add,
+                            width: Width::W64,
+                            lhs: dst,
+                            rhs: Some(bytes_cnt.unwrap()),
+                            carry_in: None,
+                            flag_needed: false,
+                        },
+                        rip,
+                    );
+                    let zero = builder.emit_const(Width::W64, 0, rip);
+                    builder.written_gprs.insert(Gpr::Rdi);
+                    builder.written_gprs.insert(Gpr::Rcx);
+                    builder.cur_gpr.insert(Gpr::Rdi, new_rdi.unwrap());
+                    builder.cur_gpr.insert(Gpr::Rcx, zero);
+                }
+                Mnemonic::Stosd if inst.has_rep_prefix() => {
+                    if !df_known_zero {
+                        return Err(LiftError::UnsupportedMnemonic { rip, mnemonic: m });
+                    }
+                    let dst = builder.read_gpr_full(Gpr::Rdi);
+                    let rax = builder.read_gpr_full(Gpr::Rax);
+                    let (val32, _) = builder.emit(Some(Width::W32), false, X86Op::Trunc(Width::W32, rax), rip);
+                    let val32 = val32.unwrap();
+                    let cnt = builder.read_gpr_full(Gpr::Rcx);
+                    builder.emit(
+                        None,
+                        false,
+                        X86Op::RepStos {
+                            elem_w: Width::W32,
+                            dst,
+                            val: val32,
+                            count: cnt,
+                            df_zero: true,
+                        },
+                        rip,
+                    );
+                    let c2 = builder.emit_const(Width::W8, 2, rip);
+                    let (bytes_cnt, _) = builder.emit(
+                        Some(Width::W64),
+                        false,
+                        X86Op::Shift {
+                            kind: AluKind::Shl,
+                            width: Width::W64,
+                            val: cnt,
+                            count: c2,
                             flag_needed: false,
                             prev_flags: None,
                         },
@@ -3427,12 +3508,6 @@ pub fn lift_function_with_rodata(
                 Mnemonic::Psllw | Mnemonic::Pslld | Mnemonic::Psllq
                 | Mnemonic::Psrlw | Mnemonic::Psrld | Mnemonic::Psrlq
                 | Mnemonic::Psraw | Mnemonic::Psrad => {
-                    if inst.op_kind(1) != OpKind::Immediate8 {
-                        return Err(LiftError::UnsupportedOperand {
-                            rip,
-                            detail: format!("non-imm8 shift count for {:?}", m),
-                        });
-                    }
                     let (op, elem_bits) = match m {
                         Mnemonic::Psllw => (VecShiftOp::Shl, 16u8),
                         Mnemonic::Pslld => (VecShiftOp::Shl, 32u8),
@@ -3451,14 +3526,37 @@ pub fn lift_function_with_rodata(
                         }
                     })?;
                     let src = builder.read_xmm(dst_x);
-                    let count = inst.immediate8();
+                    let ir_op = if inst.op_kind(1) == OpKind::Immediate8 {
+                        X86Op::VecIntShiftImm { op, elem_bits, src, count: inst.immediate8() }
+                    } else {
+                        let count_vec = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                        X86Op::VecIntShiftVar { op, elem_bits, src, count_vec }
+                    };
+                    let (res, _) = builder.emit(Some(Width::W128), false, ir_op, rip);
+                    builder.write_xmm(dst_x, res.expect("vec int shift"));
+                }
+                Mnemonic::Pinsrw => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for Pinsrw, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm(dst_x);
+                    let val = if inst.op_kind(1) == OpKind::Memory {
+                        builder.read_operand(inst, 1, Width::W16)?
+                    } else {
+                        let r32 = builder.read_operand(inst, 1, Width::W32)?;
+                        builder.emit(Some(Width::W16), false, X86Op::Trunc(Width::W16, r32), rip).0.unwrap()
+                    };
+                    let lane = inst.immediate8() & 7;
                     let (res, _) = builder.emit(
                         Some(Width::W128),
                         false,
-                        X86Op::VecIntShiftImm { op, elem_bits, src, count },
+                        X86Op::VecInsertWord { src, val, lane },
                         rip,
                     );
-                    builder.write_xmm(dst_x, res.expect("vec int shift"));
+                    builder.write_xmm(dst_x, res.expect("pinsrw"));
                 }
                 Mnemonic::Packuswb => {
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {

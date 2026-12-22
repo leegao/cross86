@@ -23,7 +23,7 @@ pub use dual_st::{
 
 pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, compute_whole_program_no_escape_gprs, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
-use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
+use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSD_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -3986,6 +3986,70 @@ fn emit_ir_impl(
                         }
                     }
                 }
+                X86Op::VecIntShiftVar { op, elem_bits, src, count_vec } => {
+                    if let Some(dst) = inst.dst {
+                        let (lanes, ety, vty) = match *elem_bits {
+                            16 => (8usize, "i16", "<8 x i16>"),
+                            32 => (4usize, "i32", "<4 x i32>"),
+                            64 => (2usize, "i64", "<2 x i64>"),
+                            _ => return Err(EmitError::UnsupportedOp(format!("VecIntShiftVar elem_bits={elem_bits}"))),
+                        };
+                        let sop = match op {
+                            aot_x86_ir::VecShiftOp::Shl => "shl",
+                            aot_x86_ir::VecShiftOp::Lshr => "lshr",
+                            aot_x86_ir::VecShiftOp::Ashr => "ashr",
+                        };
+                        let t_cnt64 = em.next_tmp();
+                        let t_ovf = em.next_tmp();
+                        let t_clamped64 = em.next_tmp();
+                        let t_clamped = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {t_cnt64} = extractelement <2 x i64> {}, i32 0", val_name(*count_vec));
+                        let _ = writeln!(em.ir, "  {t_ovf} = icmp uge i64 {t_cnt64}, {}", *elem_bits);
+                        let _ = writeln!(em.ir, "  {t_clamped64} = select i1 {t_ovf}, i64 {}, i64 {t_cnt64}", *elem_bits - 1);
+                        if *elem_bits == 64 {
+                            let _ = writeln!(em.ir, "  {t_clamped} = add i64 {t_clamped64}, 0");
+                        } else {
+                            let _ = writeln!(em.ir, "  {t_clamped} = trunc i64 {t_clamped64} to {ety}");
+                        }
+                        // Splat clamped shift count into vector of `lanes` elements.
+                        let mut cur_s = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {cur_s} = insertelement {vty} poison, {ety} {t_clamped}, i32 0");
+                        for lane_i in 1..lanes {
+                            let nxt = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {nxt} = insertelement {vty} {cur_s}, {ety} {t_clamped}, i32 {lane_i}");
+                            cur_s = nxt;
+                        }
+                        let t_src = em.next_tmp();
+                        let t_shifted = em.next_tmp();
+                        if *elem_bits == 64 {
+                            let _ = writeln!(em.ir, "  {t_src} = add <2 x i64> {}, zeroinitializer", val_name(*src));
+                        } else {
+                            let _ = writeln!(em.ir, "  {t_src} = bitcast <2 x i64> {} to {vty}", val_name(*src));
+                        }
+                        let _ = writeln!(em.ir, "  {t_shifted} = {sop} {vty} {t_src}, {cur_s}");
+                        let t_res = if matches!(op, aot_x86_ir::VecShiftOp::Ashr) {
+                            t_shifted
+                        } else {
+                            let tr = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {tr} = select i1 {t_ovf}, {vty} zeroinitializer, {vty} {t_shifted}");
+                            tr
+                        };
+                        if *elem_bits == 64 {
+                            let _ = writeln!(em.ir, "  {} = add <2 x i64> {t_res}, zeroinitializer", val_name(dst));
+                        } else {
+                            let _ = writeln!(em.ir, "  {} = bitcast {vty} {t_res} to <2 x i64>", val_name(dst));
+                        }
+                    }
+                }
+                X86Op::VecInsertWord { src, val, lane } => {
+                    if let Some(dst) = inst.dst {
+                        let t_v = em.next_tmp();
+                        let t_ins = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {t_v} = bitcast <2 x i64> {} to <8 x i16>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {t_ins} = insertelement <8 x i16> {t_v}, i16 {}, i32 {}", val_name(*val), *lane & 7);
+                        let _ = writeln!(em.ir, "  {} = bitcast <8 x i16> {t_ins} to <2 x i64>", val_name(dst));
+                    }
+                }
                 X86Op::VecIntShiftImm { op, elem_bits, src, count } => {
                     if let Some(dst) = inst.dst {
                         if *count >= *elem_bits && !matches!(op, aot_x86_ir::VecShiftOp::Ashr) {
@@ -4212,6 +4276,16 @@ fn emit_ir_impl(
                     let _ = writeln!(
                         em.ir,
                         "  call fastcc void @__c86_v2_rep_stosb(i64 {}, i8 {}, i64 {})",
+                        val_name(*dst),
+                        val_name(*val),
+                        val_name(*count)
+                    );
+                }
+                X86Op::RepStos { elem_w: Width::W32, dst, val, count, df_zero: true } => {
+                    em.needed_intrinsics.insert(REP_STOSD_HELPER_IR.to_string());
+                    let _ = writeln!(
+                        em.ir,
+                        "  call fastcc void @__c86_v2_rep_stosd(i64 {}, i32 {}, i64 {})",
                         val_name(*dst),
                         val_name(*val),
                         val_name(*count)
@@ -6574,6 +6648,28 @@ Between calls:
         );
         let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile b3_elide_leaf");
         let dis = disassemble_coff(&obj, "b3_elide_leaf");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn v44_psrld_var_pinsrw_rep_stosd_and_lock_inc_compile_clean_arm64ec() {
+        // psrld xmm0, xmm1; pinsrw xmm0, eax, 3; lock inc qword ptr [rcx]; ret
+        let code: &[u8] = &[
+            0x31, 0xd2,                   // xor edx, edx (define flags before lock inc carry_in)
+            0x66, 0x0f, 0xd2, 0xc1,       // psrld xmm0, xmm1
+            0x66, 0x0f, 0xc4, 0xc0, 0x03, // pinsrw xmm0, eax, 3
+            0xf0, 0x48, 0xff, 0x01,       // lock inc qword ptr [rcx]
+            0xc3,                         // ret
+        ];
+        let mut func = lift_function("v44_sse_lock", 0x140060000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let ir = emit_function_ir(&func, &opts).expect("emit");
+        assert!(ir.contains("atomicrmw add"), "LOCK INC must emit atomicrmw add:\n{ir}");
+        assert!(ir.contains("lshr <4 x i32>"), "psrld xmm0, xmm1 must emit lshr <4 x i32>:\n{ir}");
+        assert!(ir.contains("insertelement <8 x i16>"), "pinsrw must emit insertelement <8 x i16>:\n{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v44_sse_lock");
+        let dis = disassemble_coff(&obj, "v44_sse_lock");
         assert_zero_forbidden_ec_regs(&dis);
     }
 }
