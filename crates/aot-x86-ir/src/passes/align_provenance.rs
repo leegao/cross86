@@ -274,7 +274,9 @@ pub fn can_use_unaligned_rcpc2_asm(
         MemType::I16 | MemType::I32 | MemType::I64 | MemType::F32 | MemType::F64 => {
             addr_align.fits_within_16b_granule(ty.byte_size())
         }
-        MemType::V128 => addr_align.guaranteed_align() >= 8,
+        // Checkpoint v48 (Phase B3): Keep 128-bit SIMD movdqu as native NEON ldr/str q0
+        // instead of splitting into 2x scalar GPR ldapur/stlur + ins/umov cross-domain transfers.
+        MemType::V128 => false,
         MemType::I8 => false,
     }
 }
@@ -811,18 +813,17 @@ mod tests {
         assert!(can_use_tso_atomic(MemType::V128, a16, true, true, true));
 
         // 8B alignment -> MUST reject RCPC3 single-op (LLVM lowers atomic i128 align 8 to __atomic_load libcall!),
-        // while dual-8B LSE2+LRCPC2 TSO lowering (v39) remains sound for any alignment.
+        // and Phase B3 (v48) disables RCPC2 dual-8B GPR splitting for V128 (uses native NEON ldr/str q + dmb).
         assert!(!can_use_rcpc3_v128_atomic(a8, true, true));
         assert!(!can_use_rcpc3_pair_atomic(a8, true, true));
-        assert!(can_use_tso_atomic(MemType::V128, a8, true, true, true));
+        assert!(!can_use_tso_atomic(MemType::V128, a8, true, true, true));
         assert!(!can_use_rcpc3_v128_atomic(a4, true, true));
         assert!(!can_use_rcpc3_v128_atomic(AlignInfo::UNKNOWN, true, true));
 
-        // Missing either +rcpc3 or +lse2 -> MUST reject RCPC3 single-op
+        // Missing either +rcpc3 or +lse2 -> MUST reject RCPC3 single-op; without RCPC3, V128 uses NEON + dmb.
         assert!(!can_use_rcpc3_v128_atomic(a16, true, false));
         assert!(!can_use_rcpc3_v128_atomic(a16, false, true));
-        // LSE2+LRCPC2 without RCPC3 still lowers V128 via dual 8B ldapur/stlur; missing LSE2 or LRCPC2 rejects
-        assert!(can_use_tso_atomic(MemType::V128, a16, true, true, false));
+        assert!(!can_use_tso_atomic(MemType::V128, a16, true, true, false));
         assert!(!can_use_tso_atomic(MemType::V128, a16, false, true, false));
         assert!(!can_use_tso_atomic(MemType::V128, a16, true, false, false));
     }

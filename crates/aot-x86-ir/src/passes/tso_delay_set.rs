@@ -150,7 +150,7 @@ pub fn analyze_with_features(
         }
     }
 
-    let is_atomic_inst = |bb: BlockId, idx: usize, ty: MemType| -> bool {
+    let raw_is_atomic = |bb: BlockId, idx: usize, ty: MemType| -> bool {
         can_use_tso_atomic(ty, align_map.inst_addr_align(bb, idx), has_rcpc_immo, has_lse2, has_rcpc3)
     };
     let fp_mem_ty = |fp_w: FpWidth| -> MemType {
@@ -158,6 +158,80 @@ pub fn analyze_with_features(
             FpWidth::F32 => MemType::F32,
             FpWidth::F64 => MemType::F64,
         }
+    };
+
+    // Phase B3 cost-model pre-pass: When a `TsoRelease` store `S` would lower to an
+    // atomic release store (`stlr`/`stlur`/`stlrb`), but is immediately preceded in
+    // the same BB by a non-atomic `TsoAcquire` load `L` (`ldr + dmb ishld`), emitting
+    // `stlr`/`stlur` prevents Phase 2 from eliding `L`'s `dmb ishld` (yielding 2
+    // barriers: `dmb ishld + stlr`). Forcing `S` to plain (`dmb ish + str`) lets
+    // Phase 2 elide `L`'s `dmb ishld` (1 barrier total) and upgrades `FwdState` to
+    // `StoreOnlyAfterFullFence` for any following stores.
+    let mut coalesced_plain_stores: BTreeSet<(BlockId, usize)> = BTreeSet::new();
+    if has_rcpc_immo {
+        for b in &func.blocks {
+            let mut prev_non_atomic_acq_load = false;
+            for (idx, inst) in b.insts.iter().enumerate() {
+                match &inst.op {
+                    X86Op::Load { ty, order, .. } => match order {
+                        MemOrder::Relaxed => {}
+                        MemOrder::TsoAcquire => {
+                            prev_non_atomic_acq_load = !raw_is_atomic(b.id, idx, *ty);
+                        }
+                        MemOrder::TsoRelease | MemOrder::SeqCst => {
+                            prev_non_atomic_acq_load = false;
+                        }
+                    },
+                    X86Op::LoadScalarFp { fp_w, order, .. } => match order {
+                        MemOrder::Relaxed => {}
+                        MemOrder::TsoAcquire => {
+                            prev_non_atomic_acq_load = !raw_is_atomic(b.id, idx, fp_mem_ty(*fp_w));
+                        }
+                        MemOrder::TsoRelease | MemOrder::SeqCst => {
+                            prev_non_atomic_acq_load = false;
+                        }
+                    },
+                    X86Op::Store { ty, order, .. } => match order {
+                        MemOrder::Relaxed => {}
+                        MemOrder::TsoRelease => {
+                            if prev_non_atomic_acq_load && raw_is_atomic(b.id, idx, *ty) {
+                                coalesced_plain_stores.insert((b.id, idx));
+                            }
+                            prev_non_atomic_acq_load = false;
+                        }
+                        MemOrder::TsoAcquire | MemOrder::SeqCst => {
+                            prev_non_atomic_acq_load = false;
+                        }
+                    },
+                    X86Op::StoreScalarFp { fp_w, order, .. } => match order {
+                        MemOrder::Relaxed => {}
+                        MemOrder::TsoRelease => {
+                            if prev_non_atomic_acq_load && raw_is_atomic(b.id, idx, fp_mem_ty(*fp_w)) {
+                                coalesced_plain_stores.insert((b.id, idx));
+                            }
+                            prev_non_atomic_acq_load = false;
+                        }
+                        MemOrder::TsoAcquire | MemOrder::SeqCst => {
+                            prev_non_atomic_acq_load = false;
+                        }
+                    },
+                    X86Op::Fence(_)
+                    | X86Op::AtomicCmpxchg { .. }
+                    | X86Op::AtomicXadd { .. }
+                    | X86Op::AtomicXchg { .. }
+                    | X86Op::CallDirect { .. }
+                    | X86Op::CallExternal { .. } => {
+                        prev_non_atomic_acq_load = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        plan.plain_override_ops.extend(coalesced_plain_stores.iter().copied());
+    }
+
+    let is_atomic_inst = |bb: BlockId, idx: usize, ty: MemType| -> bool {
+        !coalesced_plain_stores.contains(&(bb, idx)) && raw_is_atomic(bb, idx, ty)
     };
 
     // Helper: forward transfer for a single instruction.
@@ -870,5 +944,29 @@ mod tests {
         assert!(plan.stores_elided >= 1, "S1 after mfence must get StoreBarrier::None, got {}", plan.stores_elided);
         assert!(plan.stores_store_only >= 1, "S3 after atomic S2 must stay StoreStore (not Full), got {}", plan.stores_store_only);
         assert_eq!(plan.stores_full, 0, "no full dmb ish should be emitted after mfence");
+    }
+
+    #[test]
+    fn phase_b3_rcpc2_coalesces_plain_store_after_non_atomic_load() {
+        // Unaligned 8B load (non-atomic: ldr + dmb ishld) followed immediately by 1B store
+        // (normally atomic stlrb). Under +rcpc-immo, Phase B3 (v48) forces the 1B store to
+        // plain `dmb ish + strb` so Phase 2 elides the load's `dmb ishld` (1 barrier instead of 2).
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x41, 0x03,       // mov rax, qword ptr [rcx+3] (unaligned -> non-atomic)
+            0x88, 0x02,                   // mov byte ptr [rdx], al     (1B -> atomic stlrb candidate)
+            0xc3,                         // ret
+        ];
+        let mut func = crate::lift::lift_function("b3_rcpc2_coalesce_store", 0x140009300, code, &crate::lift::LiftConfig::default()).expect("lift");
+        crate::passes::run_default_pipeline(&mut func, &crate::passes::tso_relax::TsoConfig::default());
+        let plan = analyze(&func, true);
+        assert!(
+            !plan.plain_override_ops.is_empty(),
+            "Phase B3 must override atomic 1B store to plain dmb ish + strb when preceded by non-atomic load"
+        );
+        assert!(
+            plan.loads_elided >= 1,
+            "Phase 2 must elide the preceding non-atomic load's dmb ishld once store uses dmb ish, got {}",
+            plan.loads_elided
+        );
     }
 }

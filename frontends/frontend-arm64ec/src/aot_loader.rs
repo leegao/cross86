@@ -724,6 +724,35 @@ fn dump_aot_profile(tag: &str) {
         let _ = write!(&mut msg, "{r:#x}:{c} ");
     }
     ntdll::debug_print(&msg);
+
+    // Phase D2: Emit ASLR-independent RVA-normalized profile line consumable directly by
+    // `cross86_aot --pgo-profile=<log>` for hot/cold shard opt-level tiering.
+    let mod_count = AOT_MODULE_COUNT.load(Ordering::Acquire);
+    if mod_count > 0 && !hits.is_empty() {
+        let mut rva_msg = String::new();
+        let mut emitted = 0usize;
+        for (c, r) in hits.iter().take(64) {
+            for i in 0..mod_count {
+                let ptr = AOT_MODULES[i].load(Ordering::Acquire);
+                if ptr.is_null() {
+                    continue;
+                }
+                let slot = unsafe { &*ptr };
+                if slot.aot.is_some() && *r >= slot.guest_base && *r < slot.guest_end {
+                    let rva = (*r - slot.guest_base) as u32;
+                    if emitted == 0 {
+                        let _ = write!(&mut rva_msg, "AOT_PROFILE_RVA[{tag}] ");
+                    }
+                    let _ = write!(&mut rva_msg, "{rva:#x}:{c} ");
+                    emitted += 1;
+                    break;
+                }
+            }
+        }
+        if emitted > 0 {
+            ntdll::debug_print(&rva_msg);
+        }
+    }
 }
 
 static AOT_EXEC_HITS: AtomicU64 = AtomicU64::new(0);

@@ -162,6 +162,79 @@ fn parse_hex_rva(raw: &str) -> Result<u32, String> {
     u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex RVA '{raw}': {e}"))
 }
 
+/// Checkpoint v48 (Phase D2): Parse a PGO profile file into a set of hot guest RVAs.
+/// Accepts:
+///   - `AOT_PROFILE_RVA 0x1234:500 ...` lines emitted by `CROSS86_AOT_PROFILE=1`
+///   - plain `0x1234:500` or `0x1234` tokens (whitespace/comma/newline separated)
+///   - JSON containing hex RVAs (`"0x1234": 500` or `["0x1234", ...]`)
+fn parse_pgo_profile_text(text: &str) -> BTreeMap<u32, u64> {
+    let mut out: BTreeMap<u32, u64> = BTreeMap::new();
+    // If the input is a raw runtime log containing `AOT_PROFILE_RVA[...]` lines, only
+    // parse tokens following that marker so unrelated hex values in log output are ignored.
+    let has_rva_marker = text.lines().any(|l| l.contains("AOT_PROFILE_RVA"));
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let slice = if has_rva_marker {
+            let Some(pos) = trimmed.find("AOT_PROFILE_RVA") else {
+                continue;
+            };
+            let rest = &trimmed[pos + "AOT_PROFILE_RVA".len()..];
+            if let Some(end_bracket) = rest.find(']') {
+                &rest[end_bracket + 1..]
+            } else {
+                rest
+            }
+        } else {
+            trimmed
+        };
+        let toks: Vec<&str> = slice
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == '}' || c == '[' || c == ']')
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let mut ti = 0usize;
+        while ti < toks.len() {
+            let t = toks[ti].trim_matches('"');
+            if let Some((lhs, rhs)) = t.split_once(':') {
+                let l = lhs.trim().trim_matches('"');
+                let r = rhs.trim().trim_matches('"');
+                if let Ok(rva) = parse_hex_rva(l) {
+                    let cnt = if !r.is_empty() {
+                        r.parse::<u64>().unwrap_or(1)
+                    } else if ti + 1 < toks.len() {
+                        if let Ok(next_cnt) = toks[ti + 1].trim_matches('"').parse::<u64>() {
+                            ti += 1;
+                            next_cnt
+                        } else {
+                            1
+                        }
+                    } else {
+                        1
+                    };
+                    if cnt > 0 {
+                        *out.entry(rva).or_insert(0) += cnt;
+                    }
+                }
+            } else if !has_rva_marker && (t.starts_with("0x") || t.starts_with("0X")) {
+                if let Ok(rva) = parse_hex_rva(t) {
+                    *out.entry(rva).or_insert(0) += 1;
+                }
+            }
+            ti += 1;
+        }
+    }
+    out
+}
+
+fn parse_pgo_profile_file(path: &str) -> Result<BTreeMap<u32, u64>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read --pgo-profile '{path}': {e}"))?;
+    Ok(parse_pgo_profile_text(&text))
+}
+
 fn parse_rva_list(raw: &str) -> Result<Vec<u32>, String> {
     let mut out = Vec::new();
     for part in raw.split(',') {
@@ -449,6 +522,7 @@ fn run() -> Result<(), String> {
     let mut strict_no_fallback = false;
     let mut max_fallbacks: Option<usize> = None;
     let mut fallback_manifest_path: Option<String> = None;
+    let mut pgo_profile_path: Option<String> = None;
     let mut llvm_mingw_override: Option<String> = None;
     let mut stress_deopt_rate: u8 = 0;
     let mut stress_deopt_rva: Option<u32> = None;
@@ -554,6 +628,8 @@ fn run() -> Result<(), String> {
             strict_no_fallback = true;
         } else if let Some(v) = a.strip_prefix("--max-fallbacks=") {
             max_fallbacks = Some(v.parse().map_err(|_| format!("invalid --max-fallbacks='{v}'"))?);
+        } else if let Some(v) = a.strip_prefix("--pgo-profile=") {
+            pgo_profile_path = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--fallback-manifest=") {
             fallback_manifest_path = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--only-rva=") {
@@ -630,7 +706,9 @@ fn run() -> Result<(), String> {
     let leaf_funcs = funcs.iter().filter(|f| f.is_leaf_discovered).count();
     let pdata_funcs = funcs.len() - leaf_funcs;
     if use_v2_ir && !shard_size_explicit {
-        shard_size = 250;
+        // Checkpoint v48: Keep small binaries (<=500 funcs and <=512KB guest .text, e.g. CoreMark)
+        // in a single LLVM module for whole-program cross-function inlining while sharding large PEs.
+        shard_size = 500;
     }
     if use_v2_ir && !shard_bytes_explicit {
         shard_bytes = 524_288; // 512 KB guest .text cap per shard (Unknown #147)
@@ -835,6 +913,7 @@ fn run() -> Result<(), String> {
             param_aligns: BTreeMap::new(),
             allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(),
             single_thread_guarded: false,
+            inline_state_deopt: !v2_deopt,
             ..Default::default()
         })
     } else {
@@ -1722,6 +1801,26 @@ fn run() -> Result<(), String> {
             .map(|sl| sl.to_vec())
             .collect()
     };
+    let pgo_hot_rvas: Option<BTreeSet<u32>> = if let Some(ref ppath) = pgo_profile_path {
+        let raw_hits = parse_pgo_profile_file(ppath)?;
+        let mut hot: BTreeSet<u32> = raw_hits.keys().copied().collect();
+        // Expand hot set by 1-hop direct call edges so hot callers' callees stay at full -O2.
+        let seed: Vec<u32> = hot.iter().copied().collect();
+        for (&callee_rva, callers) in &v2_direct_call_edges {
+            if callers.iter().any(|c| seed.contains(c)) {
+                hot.insert(callee_rva);
+            }
+        }
+        eprintln!(
+            "[pgo] loaded --pgo-profile='{}': {} raw hot RVAs -> {} hot RVAs after 1-hop expansion (cold shards compile at -O1)",
+            ppath,
+            raw_hits.len(),
+            hot.len(),
+        );
+        Some(hot)
+    } else {
+        None
+    };
     let num_shards = chunks.len();
     let ctx = ShardCompileContext {
         input_pe,
@@ -1755,6 +1854,7 @@ fn run() -> Result<(), String> {
         target_triple,
         target_features,
         opt_level,
+        pgo_hot_rvas: pgo_hot_rvas.as_ref(),
         enable_continuations,
         cold_thunks,
         stress_deopt_rate,
@@ -1935,7 +2035,7 @@ fn run() -> Result<(), String> {
             target_triple,
             "generic",
             "",
-            0,
+            opt_level.max(2),
             pe.has_volatile_metadata,
             false,
         )
@@ -2433,6 +2533,7 @@ struct ShardCompileContext<'a> {
     target_triple: &'a str,
     target_features: &'a str,
     opt_level: i32,
+    pgo_hot_rvas: Option<&'a BTreeSet<u32>>,
     enable_continuations: bool,
     cold_thunks: bool,
     stress_deopt_rate: u8,
@@ -3008,12 +3109,16 @@ fn compile_shard(
             } else {
                 append_dedup_v2_intrinsics(&mut ir, ctx.v2_intrinsics);
             }
+            let shard_is_cold = ctx.pgo_hot_rvas.is_some_and(|hot| {
+                !chunk.iter().any(|f| hot.contains(&f.root_rva))
+            });
+            let shard_opt = if shard_is_cold { ctx.opt_level.min(1) } else { ctx.opt_level };
             let compile_out = aot_llvm_sys::compile_ir_ex(
                 &ir,
                 ctx.target_triple,
                 "generic",
                 ctx.target_features,
-                ctx.opt_level,
+                shard_opt,
                 ctx.effective_relaxed_tso,
                 true,
             )
@@ -3187,5 +3292,31 @@ mod tests {
             .map(|rva| shards.iter().position(|sh| sh.iter().any(|f| f.root_rva == *rva)).unwrap())
             .collect();
         assert!(leaf_shards.iter().all(|&s| s == leaf_shards[0]), "same-4KiB-page <=128B leaves must stay co-located: {leaf_shards:?}");
+    }
+}
+
+#[cfg(test)]
+mod v48_pgo_tests {
+    use super::*;
+
+    #[test]
+    fn parse_pgo_profile_text_handles_raw_log_and_standalone_formats() {
+        let raw_log = r#"
+0024:err:cross86: AOT loaded .aot.dll base=0x180000000 guest_base=0x140000000
+0024:err:cross86: AOT_PROFILE[exit] top_hits=0x140001660:50000 | top_ext_calls=0x7ff00000:10
+0024:err:cross86: AOT_PROFILE_RVA[exit] 0x1660:50000 0x1820:32000 0x21b0:1500
+0024:err:cross86: AOT_PROFILE_RVA[periodic] 0x1660:1000
+"#;
+        let parsed = parse_pgo_profile_text(raw_log);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get(&0x1660), Some(&51000));
+        assert_eq!(parsed.get(&0x1820), Some(&32000));
+        assert_eq!(parsed.get(&0x21b0), Some(&1500));
+
+        let standalone = "# hot coremark functions\n0x1660:42000\n0x1820\n{\"0x21b0\": 99}\n";
+        let parsed2 = parse_pgo_profile_text(standalone);
+        assert_eq!(parsed2.get(&0x1660), Some(&42000));
+        assert_eq!(parsed2.get(&0x1820), Some(&1));
+        assert_eq!(parsed2.get(&0x21b0), Some(&99));
     }
 }

@@ -341,6 +341,13 @@ pub struct EmitOptions {
     /// `CpuidTable` parity). When `false`, standalone single-function modules emit an inline
     /// freestanding `internal` `@__c86_cpuid` fallback.
     pub external_cpuid_helper: bool,
+    /// Checkpoint v48: When `true` (used when `--v2-deopt` is disabled), cold `#DE`
+    /// traps (`X86Op::Div`) and `Terminator::Deopt` in `GuestContext` functions flush
+    /// `deopt.live_gprs`, clear lazy flags, store the slid `next_rip` into `%state`,
+    /// and `ret void` cleanly instead of calling `@__c86_deopt_exit`. This keeps
+    /// `needs_deopt == false` so `div`/`idiv` functions stay in native v2 instead of
+    /// falling back to continuation-less v1.
+    pub inline_state_deopt: bool,
 }
 
 impl Default for EmitOptions {
@@ -361,6 +368,7 @@ impl Default for EmitOptions {
             memop_targets: BTreeMap::new(),
             tso_memop_fences: true,
             external_cpuid_helper: false,
+            inline_state_deopt: false,
         }
     }
 }
@@ -3132,27 +3140,6 @@ fn emit_ir_impl(
                         }
 
                         // Stage cold #DE trap block at end of function.
-                        em.needs_deopt_decl = true;
-                        let mut mask: u64 = 0;
-                        let mut vals = Vec::new();
-                        for &(gpr, v) in &deopt.live_gprs {
-                            mask |= 1u64 << (gpr as u8);
-                            vals.push(format!("i64 {}", val_name(v)));
-                        }
-                        let bundle = if vals.is_empty() {
-                            format!("i64 {mask}")
-                        } else {
-                            format!("i64 {mask}, {}", vals.join(", "))
-                        };
-                        let mut flush_ir = String::new();
-                        if opts.flush_state_on_deopt && has_state_ptr {
-                            for &(gpr, v) in &deopt.live_gprs {
-                                let slot = gpr as u8;
-                                let p = em.next_tmp();
-                                let _ = writeln!(flush_ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
-                                let _ = writeln!(flush_ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
-                            }
-                        }
                         let slid_rip_tmp = em.next_tmp();
                         let slid_rip_ir = if let Some(anchor_base) = em.rip_anchor_base {
                             let delta = deopt.guest_rip.wrapping_sub(anchor_base) as i64;
@@ -3160,9 +3147,52 @@ fn emit_ir_impl(
                         } else {
                             format!("  {slid_rip_tmp} = add i64 %image_slide, {}\n", deopt.guest_rip as i64)
                         };
-                        cold_deopt_blocks.push(format!(
-                            "{trap_bb}:\n{flush_ir}{slid_rip_ir}  call void @__c86_deopt_exit(i64 {slid_rip_tmp}) [ \"deopt\"({bundle}) ]\n  unreachable\n"
-                        ));
+                        if opts.inline_state_deopt && has_state_ptr && v2_inner_sig.is_none() {
+                            let mut flush_ir = String::new();
+                            for &(gpr, v) in &deopt.live_gprs {
+                                let slot = gpr as u8;
+                                let p = em.next_tmp();
+                                let _ = writeln!(flush_ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                let _ = writeln!(flush_ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                            }
+                            let p_lo = em.next_tmp();
+                            let p_hi = em.next_tmp();
+                            let p_rip = em.next_tmp();
+                            let _ = writeln!(flush_ir, "  {p_lo} = getelementptr inbounds i64, ptr %state, i64 18");
+                            let _ = writeln!(flush_ir, "  store i64 0, ptr {p_lo}, align 8");
+                            let _ = writeln!(flush_ir, "  {p_hi} = getelementptr inbounds i64, ptr %state, i64 19");
+                            let _ = writeln!(flush_ir, "  store i64 0, ptr {p_hi}, align 8");
+                            let _ = writeln!(flush_ir, "  {p_rip} = getelementptr inbounds i64, ptr %state, i64 20");
+                            let _ = writeln!(flush_ir, "  store i64 {slid_rip_tmp}, ptr {p_rip}, align 8");
+                            cold_deopt_blocks.push(format!(
+                                "{trap_bb}:\n{slid_rip_ir}{flush_ir}  ret void\n"
+                            ));
+                        } else {
+                            em.needs_deopt_decl = true;
+                            let mut mask: u64 = 0;
+                            let mut vals = Vec::new();
+                            for &(gpr, v) in &deopt.live_gprs {
+                                mask |= 1u64 << (gpr as u8);
+                                vals.push(format!("i64 {}", val_name(v)));
+                            }
+                            let bundle = if vals.is_empty() {
+                                format!("i64 {mask}")
+                            } else {
+                                format!("i64 {mask}, {}", vals.join(", "))
+                            };
+                            let mut flush_ir = String::new();
+                            if opts.flush_state_on_deopt && has_state_ptr {
+                                for &(gpr, v) in &deopt.live_gprs {
+                                    let slot = gpr as u8;
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(flush_ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                    let _ = writeln!(flush_ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                                }
+                            }
+                            cold_deopt_blocks.push(format!(
+                                "{trap_bb}:\n{flush_ir}{slid_rip_ir}  call void @__c86_deopt_exit(i64 {slid_rip_tmp}) [ \"deopt\"({bundle}) ]\n  unreachable\n"
+                            ));
+                        }
                     }
                 }
                 X86Op::Rem {
@@ -5539,8 +5569,30 @@ fn emit_ir_impl(
                 } else {
                     val_name(*target_rip)
                 };
-                em.emit_deopt_call(&tr, deopt);
-                let _ = writeln!(em.ir, "  unreachable");
+                if opts.inline_state_deopt && has_state_ptr && v2_inner_sig.is_none() {
+                    for &(gpr, v) in &deopt.live_gprs {
+                        if cur_sync.get_gpr(gpr) == Some(v) {
+                            continue;
+                        }
+                        let slot = gpr as u8;
+                        let p = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                        let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                    }
+                    let p_lo = em.next_tmp();
+                    let p_hi = em.next_tmp();
+                    let p_rip = em.next_tmp();
+                    let _ = writeln!(em.ir, "  {p_lo} = getelementptr inbounds i64, ptr %state, i64 18");
+                    let _ = writeln!(em.ir, "  store i64 0, ptr {p_lo}, align 8");
+                    let _ = writeln!(em.ir, "  {p_hi} = getelementptr inbounds i64, ptr %state, i64 19");
+                    let _ = writeln!(em.ir, "  store i64 0, ptr {p_hi}, align 8");
+                    let _ = writeln!(em.ir, "  {p_rip} = getelementptr inbounds i64, ptr %state, i64 20");
+                    let _ = writeln!(em.ir, "  store i64 {tr}, ptr {p_rip}, align 8");
+                    let _ = writeln!(em.ir, "  ret void");
+                } else {
+                    em.emit_deopt_call(&tr, deopt);
+                    let _ = writeln!(em.ir, "  unreachable");
+                }
             }
             Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
                 match mode {
@@ -6676,8 +6728,9 @@ WITH_EH:
             "unknown-alignment V128 MUST fall back to ldr/str + dmb (Unknown #152):\n{disasm_u}");
         assert_zero_forbidden_ec_regs(&disasm_u);
 
-        // (b) 8-byte-aligned V128 (`and rcx, -8; and rdx, -8; movdqu ...`): both 8B halves
-        //     never cross a 16B granule -> lowers to dual ldapur/stlur with zero dmb!
+        // (b) 8-byte-aligned V128 (`and rcx, -8; and rdx, -8; movdqu ...`): Phase B3 (v48)
+        //     avoids splitting V128 into 2x GPR ldapur/stlur + ins/umov cross-domain transfers,
+        //     lowering directly to native NEON `ldr q0` + single coalesced `dmb ish` + `str q0`.
         let aligned8_code: &[u8] = &[
             0x48, 0x83, 0xe1, 0xf8, // and rcx, -8
             0x48, 0x83, 0xe2, 0xf8, // and rdx, -8
@@ -6689,10 +6742,36 @@ WITH_EH:
         let (ir_a, _, _) = emit_guest_context_function_ir(&func_a, "v39_v128_align8", &opts, false).expect("emit v128 a8");
         let obj_a = compile_ir_to_arm64ec_obj(&ir_a, &opts).expect("compile v128 a8");
         let disasm_a = disassemble_coff(&obj_a, "v39_v128_align8");
-        assert!(disasm_a.contains("ldapur"), "expected ldapur for 8B-aligned V128 load:\n{disasm_a}\nIR:\n{ir_a}");
-        assert!(disasm_a.contains("stlur"), "expected stlur for 8B-aligned V128 store:\n{disasm_a}\nIR:\n{ir_a}");
-        assert!(!disasm_a.contains("dmb"), "expected zero dmb barriers for 8B-aligned V128 on LSE2+RCPC2:\n{disasm_a}");
+        assert!(!disasm_a.contains("ldapur") && !disasm_a.contains("stlur"),
+            "Phase B3: 8B-aligned V128 should stay in NEON (ldr/str q) rather than GPR ldapur/stlur:\n{disasm_a}");
+        assert!(disasm_a.contains("ldr\tq0") && disasm_a.contains("str\tq0"),
+            "expected native NEON ldr/str q0 for V128:\n{disasm_a}");
+        assert_eq!(disasm_a.matches("dmb\tish").count(), 1,
+            "expected single coalesced dmb ish between V128 load and store:\n{disasm_a}");
         assert_zero_forbidden_ec_regs(&disasm_a);
+    }
+
+    #[test]
+    fn v48_inline_state_deopt_keeps_div_in_v2_without_c86_deopt_decl() {
+        let code: &[u8] = &[
+            0x31, 0xd2,       // xor edx, edx
+            0x89, 0xc8,       // mov eax, ecx
+            0xf7, 0xf1,       // div ecx
+            0xc3,             // ret
+        ];
+        let func = lift_function("v48_div_inline_deopt", 0x140001660, code, &LiftConfig::default())
+            .expect("lift div");
+        let mut opts = EmitOptions::default();
+        opts.opt_level = 2;
+        opts.inline_state_deopt = true;
+        let (ir, _needs_ext, needs_deopt) =
+            emit_guest_context_function_ir(&func, "v48_div_inline_deopt", &opts, false)
+                .expect("emit div with inline_state_deopt");
+        assert!(!needs_deopt, "inline_state_deopt must NOT require @__c86_deopt_exit:\n{ir}");
+        assert!(!ir.contains("@__c86_deopt_exit"), "IR must not call @__c86_deopt_exit:\n{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile div with inline_state_deopt");
+        let disasm = disassemble_coff(&obj, "v48_div_inline_deopt");
+        assert_zero_forbidden_ec_regs(&disasm);
     }
 
     #[test]
