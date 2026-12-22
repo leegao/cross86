@@ -50,10 +50,34 @@ pub fn run_pipeline_with_full_context(
     rdata_ranges: &[(u64, u64)],
     allocators: &fresh_alloc_provenance::AllocatorSet,
 ) {
+    run_pipeline_with_private_params(
+        func,
+        tso_cfg,
+        callee_no_escape,
+        0,
+        rdata_ranges,
+        allocators,
+    );
+}
+
+/// Phase C2 (Tier 3A): Runs the pre-LLVM pipeline with full Phase 2A context plus
+/// interprocedurally proven thread-private entry GPR parameter bitmask (`param_private_mask`).
+pub fn run_pipeline_with_private_params(
+    func: &mut X86Function,
+    tso_cfg: &tso_relax::TsoConfig,
+    callee_no_escape: &BTreeMap<u64, u16>,
+    param_private_mask: u16,
+    rdata_ranges: &[(u64, u64)],
+    allocators: &fresh_alloc_provenance::AllocatorSet,
+) {
     win64_flag_clobber::run(func);
     dead_flags::run(func);
     addr_fold::run(func);
-    stack_provenance::run_with_callees(func, callee_no_escape);
+    stack_provenance::run_with_callees_and_private_params(
+        func,
+        callee_no_escape,
+        param_private_mask,
+    );
     fresh_alloc_provenance::run(func, allocators, callee_no_escape);
     rdata_provenance::run(func, rdata_ranges);
     tso_relax::run(func, tso_cfg);

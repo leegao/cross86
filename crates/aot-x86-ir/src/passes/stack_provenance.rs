@@ -27,6 +27,17 @@ pub fn run_with_callees(
     func: &mut X86Function,
     callee_no_escape: &BTreeMap<u64, u16>,
 ) -> usize {
+    run_with_callees_and_private_params(func, callee_no_escape, 0)
+}
+
+/// Phase C2 (Tier 3A): Stack provenance & escape analysis plus interprocedural
+/// `param_private_mask` seeding (`bit gpr as u8 == 1` proves `EntryGpr(gpr)` is
+/// thread-private on entry and never escapes inside this callee).
+pub fn run_with_callees_and_private_params(
+    func: &mut X86Function,
+    callee_no_escape: &BTreeMap<u64, u16>,
+    param_private_mask: u16,
+) -> usize {
     // 1. Collect integer constants and pre-call RSP values for constant-offset RSP arithmetic.
     let mut consts: BTreeMap<ValueId, i64> = BTreeMap::new();
     let mut call_pre_rsp: BTreeMap<ValueId, ValueId> = BTreeMap::new();
@@ -530,6 +541,95 @@ pub fn run_with_callees(
         }
     }
 
+    // 3b. Phase C2 (Tier 3A): Sound 2-phase propagation for proven thread-private
+    //     entry GPR parameters (`param_private_mask`).
+    let mut private_param_ptrs: std::collections::BTreeSet<ValueId> =
+        std::collections::BTreeSet::new();
+    if param_private_mask != 0 {
+        let mut non_priv: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+        let mut candidates: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+        for b in &func.blocks {
+            for phi in &b.phis {
+                candidates.insert(phi.dst);
+            }
+            for inst in &b.insts {
+                let Some(dst) = inst.dst else { continue };
+                let may_be_priv = match &inst.op {
+                    X86Op::EntryGpr(g) => {
+                        *g != Gpr::Rsp && (param_private_mask & (1u16 << (*g as u8))) != 0
+                    }
+                    X86Op::Copy(_, _) => true,
+                    X86Op::Lea(addr) if !addr.seg_gs && addr.base.is_some() => true,
+                    X86Op::Alu {
+                        kind: AluKind::Add | AluKind::Sub,
+                        rhs: Some(_),
+                        ..
+                    } => true,
+                    _ => false,
+                };
+                if may_be_priv {
+                    candidates.insert(dst);
+                } else {
+                    non_priv.insert(dst);
+                }
+            }
+        }
+        let mut p_changed = true;
+        while p_changed {
+            p_changed = false;
+            for b in &func.blocks {
+                for phi in &b.phis {
+                    if !non_priv.contains(&phi.dst)
+                        && (phi.incoming.is_empty()
+                            || phi.incoming.iter().any(|(_, v)| non_priv.contains(v) || !candidates.contains(v)))
+                    {
+                        non_priv.insert(phi.dst);
+                        p_changed = true;
+                    }
+                }
+                for inst in &b.insts {
+                    let Some(dst) = inst.dst else { continue };
+                    if non_priv.contains(&dst) {
+                        continue;
+                    }
+                    let is_np = match &inst.op {
+                        X86Op::EntryGpr(g) => {
+                            *g == Gpr::Rsp || (param_private_mask & (1u16 << (*g as u8))) == 0
+                        }
+                        X86Op::Copy(_, src) => non_priv.contains(src) || !candidates.contains(src),
+                        X86Op::Lea(addr) if !addr.seg_gs => addr
+                            .base
+                            .map_or(true, |base| non_priv.contains(&base) || !candidates.contains(&base)),
+                        X86Op::Alu {
+                            kind: AluKind::Add | AluKind::Sub,
+                            lhs,
+                            rhs: Some(rhs),
+                            ..
+                        } => {
+                            // `lhs` must be a proven private ptr; for `Sub`, reject ptr - ptr.
+                            let lhs_np = non_priv.contains(lhs) || !candidates.contains(lhs);
+                            let ptr_diff = matches!(
+                                &inst.op,
+                                X86Op::Alu { kind: AluKind::Sub, .. }
+                            ) && candidates.contains(rhs) && !non_priv.contains(rhs);
+                            lhs_np || ptr_diff
+                        }
+                        _ => true,
+                    };
+                    if is_np {
+                        non_priv.insert(dst);
+                        p_changed = true;
+                    }
+                }
+            }
+        }
+        for v in candidates {
+            if !non_priv.contains(&v) {
+                private_param_ptrs.insert(v);
+            }
+        }
+    }
+
     // 4. Tag stack-derived Load/Store instructions.
     let mut tagged = 0;
     for (idx, b) in func.blocks.iter_mut().enumerate() {
@@ -587,6 +687,11 @@ pub fn run_with_callees(
                         offset: final_off,
                         escapes: slot_escapes,
                     };
+                    tagged += 1;
+                } else if *prov == MemProvenance::HeapOrGlobal
+                    && private_param_ptrs.contains(&base)
+                {
+                    *prov = MemProvenance::ThreadPrivateParam;
                     tagged += 1;
                 }
             }
@@ -737,5 +842,32 @@ mod tests {
             })
             .unwrap();
         assert!(!load_noesc, "with RCX proven no-escape, caller stack load must keep escapes=false");
+    }
+
+    #[test]
+    fn test_phase_c2_thread_private_param_tagging() {
+        // mov rax, [rcx + 8]; add rax, [rdx]; ret
+        // rcx is marked thread-private (bit 1), rdx is NOT (bit 2 = 0).
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x41, 0x08, // mov rax, [rcx+8]
+            0x48, 0x03, 0x02,       // add rax, [rdx]
+            0xc3,                   // ret
+        ];
+        let mut func = crate::lift::lift_function("test_c2_priv", 0x140001000, code, &crate::lift::LiftConfig::default()).unwrap();
+        let priv_mask = 1u16 << (crate::Gpr::Rcx as u8);
+        let st = run_with_callees_and_private_params(&mut func, &BTreeMap::new(), priv_mask);
+        assert!(st >= 1, "expected rcx load tagged ThreadPrivateParam: {st:?}");
+        let mut saw_priv = 0;
+        let mut saw_heap = 0;
+        for b in &func.blocks {
+            for inst in &b.insts {
+                if let crate::X86Op::Load { prov, .. } = &inst.op {
+                    if *prov == crate::MemProvenance::ThreadPrivateParam { saw_priv += 1; }
+                    if *prov == crate::MemProvenance::HeapOrGlobal { saw_heap += 1; }
+                }
+            }
+        }
+        assert_eq!(saw_priv, 1, "only rcx load should be ThreadPrivateParam");
+        assert_eq!(saw_heap, 1, "rdx load must stay HeapOrGlobal");
     }
 }

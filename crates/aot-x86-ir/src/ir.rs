@@ -328,6 +328,10 @@ pub enum MemProvenance {
     ImmutableRdata { section_rva: u32 },
     /// Thread-local Win64 TEB access (`gs:[off]`).
     ThreadLocalGs,
+    /// Phase C2 (Tier 3A): Entry GPR parameter proven thread-private at every
+    /// direct call site of an internal-only, non-address-taken function, and
+    /// proven non-escaping inside the callee via `no_escape_gprs`.
+    ThreadPrivateParam,
     /// General heap or global memory (requires TSO ordering unless PE volatile metadata relaxes it).
     HeapOrGlobal,
 }

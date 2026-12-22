@@ -441,6 +441,7 @@ fn run() -> Result<(), String> {
     let mut tso_max_layer: u8 = 4;
     let mut tso_relaxed = false;
     let mut selective_tso_mode = aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off;
+    let mut tso_vector_relaxed = false;
     let mut tso_strict_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_dual_st = false;
     let mut tso_dual_budget_pct: u32 = 12;
@@ -532,6 +533,8 @@ fn run() -> Result<(), String> {
                 }
                 _ => return Err(format!("invalid --tso-mode='{m}' (expected strict|relaxed|selective|selective-store-release)")),
             }
+        } else if a == "--tso-vector-relaxed" {
+            tso_vector_relaxed = true;
         } else if let Some(raw) = a.strip_prefix("--tso-strict-rva=") {
             for tok in raw.split(',').filter(|t| !t.trim().is_empty()) {
                 tso_strict_rvas.insert(parse_hex_rva(tok)?);
@@ -813,6 +816,7 @@ fn run() -> Result<(), String> {
             hardware_tso: false,
             relaxed_tso: tso_relaxed,
             store_release_non_loop_scalars: false,
+            vector_relaxed: tso_vector_relaxed,
             max_layer: tso_max_layer,
         })
     } else {
@@ -838,6 +842,7 @@ fn run() -> Result<(), String> {
     };
     let mut v2_fast_callees: BTreeMap<u64, aot_llvm_v2::V2FastCallee> = BTreeMap::new();
     let mut v2_callee_no_escape: BTreeMap<u64, u16> = BTreeMap::new();
+    let mut v2_param_private_masks: BTreeMap<u64, u16> = BTreeMap::new();
     let mut v2_selective_strict_vas: BTreeSet<u64> = BTreeSet::new();
     let v2_allocators: aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet = {
         let mut set = aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default();
@@ -1169,6 +1174,16 @@ fn run() -> Result<(), String> {
             &summaries,
             &v2_inline_memop_set,
         );
+        v2_param_private_masks = aot_llvm_v2::compute_whole_program_param_private_masks(
+            &summaries,
+            &v2_callee_no_escape,
+            &v2_external_align_roots,
+        );
+        eprintln!(
+            "[v2] Phase C2 interproc param_private (sharded): {}/{} callees with proven thread-private ptr params",
+            v2_param_private_masks.len(),
+            summary_cnt,
+        );
         v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
             summaries,
             &v2_external_align_roots,
@@ -1337,6 +1352,17 @@ fn run() -> Result<(), String> {
                 &ns_summaries,
                 &v2_inline_memop_set,
             );
+            let ns_summary_cnt = ns_summaries.len();
+            v2_param_private_masks = aot_llvm_v2::compute_whole_program_param_private_masks(
+                &ns_summaries,
+                &v2_callee_no_escape,
+                &v2_external_align_roots,
+            );
+            eprintln!(
+                "[v2] Phase C2 interproc param_private (non-sharded): {}/{} callees with proven thread-private ptr params",
+                v2_param_private_masks.len(),
+                ns_summary_cnt,
+            );
             aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
                 ns_summaries,
                 &v2_external_align_roots,
@@ -1382,10 +1408,11 @@ fn run() -> Result<(), String> {
                 st.strict_funcs, st.total_funcs, st.by_explicit_sync, st.by_spin_loop, st.by_vol_meta, st.by_1hop_helper, st.by_explicit_rva, st.relaxed_funcs, st.total_funcs,
             );
         }
-        if !sharded && (!v2_callee_no_escape.is_empty() || selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off) {
+        if !sharded && (!v2_callee_no_escape.is_empty() || !v2_param_private_masks.is_empty() || selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off) {
             for (_, guest_va, _, v2_fn) in &mut v2_lifted_fns {
-                if !v2_callee_no_escape.is_empty() {
-                    aot_x86_ir::passes::stack_provenance::run_with_callees(v2_fn, &v2_callee_no_escape);
+                let pmask = v2_param_private_masks.get(guest_va).copied().unwrap_or(0);
+                if !v2_callee_no_escape.is_empty() || pmask != 0 {
+                    aot_x86_ir::passes::stack_provenance::run_with_callees_and_private_params(v2_fn, &v2_callee_no_escape, pmask);
                     aot_x86_ir::passes::fresh_alloc_provenance::run(v2_fn, &v2_allocators, &v2_callee_no_escape);
                 }
                 let mut fn_tcfg = v2_tso_cfg.clone();
@@ -1709,6 +1736,7 @@ fn run() -> Result<(), String> {
         v2_emit_opts: v2_emit_opts_opt.as_ref(),
         v2_fast_callees: &v2_fast_callees,
         v2_callee_no_escape: &v2_callee_no_escape,
+        v2_param_private_masks: &v2_param_private_masks,
         v2_allocators: &v2_allocators,
         v2_sharded_allowed_rvas: v2_sharded_allowed_rvas.as_ref(),
         fast_specs: &fast_specs,
@@ -2069,23 +2097,34 @@ fn emit_meta_sections(
         writeln!(ir, "  %smc_ptr_p = getelementptr inbounds i8, ptr %state, i64 184").unwrap();
         writeln!(ir, "  %smc_ptr_i = load i64, ptr %smc_ptr_p, align 8").unwrap();
         writeln!(ir, "  %smc_ok = icmp ne i64 %smc_ptr_i, 0").unwrap();
-        writeln!(ir, "  br i1 %smc_ok, label %chk_epoch, label %slow").unwrap();
-        writeln!(ir, "chk_epoch:").unwrap();
+        writeln!(ir, "  br i1 %smc_ok, label %loop_init, label %slow").unwrap();
+        writeln!(ir, "loop_init:").unwrap();
         writeln!(ir, "  %smc_ptr = inttoptr i64 %smc_ptr_i to ptr").unwrap();
+        writeln!(ir, "  %next_p = getelementptr inbounds i8, ptr %state, i64 160").unwrap();
+        writeln!(ir, "  %saved_next = load i64, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %rsp_p = getelementptr inbounds i8, ptr %state, i64 32").unwrap();
+        writeln!(ir, "  %rsp_val = load i64, ptr %rsp_p, align 8").unwrap();
+        writeln!(ir, "  %ra_p = inttoptr i64 %rsp_val to ptr").unwrap();
+        writeln!(ir, "  %ret_rip = load i64, ptr %ra_p, align 1").unwrap();
+        writeln!(ir, "  %expected_rsp = add i64 %rsp_val, 8").unwrap();
+        writeln!(ir, "  br label %chk_epoch").unwrap();
+        writeln!(ir, "chk_epoch:").unwrap();
+        writeln!(ir, "  %cur_rip = phi i64 [ %target_rip, %loop_init ], [ %post_next, %tail_retry ]").unwrap();
+        writeln!(ir, "  %hop = phi i32 [ 0, %loop_init ], [ %hop_next, %tail_retry ]").unwrap();
         writeln!(ir, "  %epoch = load atomic i64, ptr %smc_ptr monotonic, align 8").unwrap();
         writeln!(ir, "  %epoch_lo = trunc i64 %epoch to i32").unwrap();
         writeln!(ir, "  %epoch_clean = icmp eq i32 %epoch_lo, 0").unwrap();
-        writeln!(ir, "  br i1 %epoch_clean, label %probe, label %slow").unwrap();
+        writeln!(ir, "  br i1 %epoch_clean, label %probe, label %slow_from_loop").unwrap();
         writeln!(ir, "probe:").unwrap();
-        writeln!(ir, "  %h1 = lshr i64 %target_rip, 4").unwrap();
-        writeln!(ir, "  %h2 = lshr i64 %target_rip, 12").unwrap();
+        writeln!(ir, "  %h1 = lshr i64 %cur_rip, 4").unwrap();
+        writeln!(ir, "  %h2 = lshr i64 %cur_rip, 12").unwrap();
         writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
         writeln!(ir, "  %slot = and i64 %hx, 255").unwrap();
         writeln!(ir, "  %base_idx = shl nuw nsw i64 %slot, 2").unwrap();
         writeln!(ir, "  %slot_rip_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %base_idx").unwrap();
         writeln!(ir, "  %cached_rip = load atomic i64, ptr %slot_rip_p acquire, align 8").unwrap();
-        writeln!(ir, "  %hit = icmp eq i64 %cached_rip, %target_rip").unwrap();
-        writeln!(ir, "  br i1 %hit, label %fast_hit, label %slow").unwrap();
+        writeln!(ir, "  %hit = icmp eq i64 %cached_rip, %cur_rip").unwrap();
+        writeln!(ir, "  br i1 %hit, label %fast_hit, label %slow_from_loop").unwrap();
         writeln!(ir, "fast_hit:").unwrap();
         writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
         writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
@@ -2093,12 +2132,6 @@ fn emit_meta_sections(
         writeln!(ir, "  %body_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
         writeln!(ir, "  %tramp_i = load i64, ptr %tramp_p, align 8").unwrap();
         writeln!(ir, "  %body_i = load i64, ptr %body_p, align 8").unwrap();
-        writeln!(ir, "  %next_p = getelementptr inbounds i8, ptr %state, i64 160").unwrap();
-        writeln!(ir, "  %saved_next = load i64, ptr %next_p, align 8").unwrap();
-        writeln!(ir, "  %rsp_p = getelementptr inbounds i8, ptr %state, i64 32").unwrap();
-        writeln!(ir, "  %rsp_val = load i64, ptr %rsp_p, align 8").unwrap();
-        writeln!(ir, "  %ra_p = inttoptr i64 %rsp_val to ptr").unwrap();
-        writeln!(ir, "  %ret_rip = load i64, ptr %ra_p, align 1").unwrap();
         writeln!(ir, "  %is_shape = icmp ne i64 %body_i, 0").unwrap();
         writeln!(ir, "  br i1 %is_shape, label %call_shape, label %call_v1").unwrap();
         writeln!(ir, "call_shape:").unwrap();
@@ -2114,22 +2147,38 @@ fn emit_meta_sections(
         writeln!(ir, "  br label %after_call").unwrap();
         writeln!(ir, "after_call:").unwrap();
         writeln!(ir, "  %post_next = load i64, ptr %next_p, align 8").unwrap();
-        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
         writeln!(ir, "  %post_rsp = load i64, ptr %rsp_p, align 8").unwrap();
-        writeln!(ir, "  %expected_rsp = add i64 %rsp_val, 8").unwrap();
         writeln!(ir, "  %ok_rip = icmp eq i64 %post_next, %ret_rip").unwrap();
         writeln!(ir, "  %ok_rsp = icmp eq i64 %post_rsp, %expected_rsp").unwrap();
         writeln!(ir, "  %ok = and i1 %ok_rip, %ok_rsp").unwrap();
-        writeln!(ir, "  br i1 %ok, label %done, label %slow_tail").unwrap();
+        writeln!(ir, "  br i1 %ok, label %done, label %chk_tail").unwrap();
+        writeln!(ir, "chk_tail:").unwrap();
+        writeln!(ir, "  %same_rsp = icmp eq i64 %post_rsp, %rsp_val").unwrap();
+        writeln!(ir, "  %nz_next = icmp ugt i64 %post_next, 1").unwrap();
+        writeln!(ir, "  %diff_rip = icmp ne i64 %post_next, %cur_rip").unwrap();
+        writeln!(ir, "  %hop_ok = icmp ult i32 %hop, 3").unwrap();
+        writeln!(ir, "  %t1 = and i1 %same_rsp, %nz_next").unwrap();
+        writeln!(ir, "  %t2 = and i1 %diff_rip, %hop_ok").unwrap();
+        writeln!(ir, "  %is_tail = and i1 %t1, %t2").unwrap();
+        writeln!(ir, "  br i1 %is_tail, label %tail_retry, label %slow_tail").unwrap();
+        writeln!(ir, "tail_retry:").unwrap();
+        writeln!(ir, "  %hop_next = add nuw nsw i32 %hop, 1").unwrap();
+        writeln!(ir, "  br label %chk_epoch").unwrap();
         writeln!(ir, "done:").unwrap();
+        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "slow_from_loop:").unwrap();
+        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %h_loop = load ptr, ptr @c86_ext_call_handler_ptr, align 8").unwrap();
+        writeln!(ir, "  tail call void %h_loop(i64 %cur_rip, ptr %state)").unwrap();
         writeln!(ir, "  ret void").unwrap();
         writeln!(ir, "slow_tail:").unwrap();
+        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
         writeln!(ir, "  %use_orig1 = icmp eq i64 %post_next, 0").unwrap();
-        writeln!(ir, "  %same_rip = icmp eq i64 %post_next, %target_rip").unwrap();
-        writeln!(ir, "  %same_rsp = icmp eq i64 %post_rsp, %rsp_val").unwrap();
+        writeln!(ir, "  %same_rip = icmp eq i64 %post_next, %cur_rip").unwrap();
         writeln!(ir, "  %use_orig2 = and i1 %same_rip, %same_rsp").unwrap();
         writeln!(ir, "  %use_orig = or i1 %use_orig1, %use_orig2").unwrap();
-        writeln!(ir, "  %resume_rip = select i1 %use_orig, i64 %target_rip, i64 %post_next").unwrap();
+        writeln!(ir, "  %resume_rip = select i1 %use_orig, i64 %cur_rip, i64 %post_next").unwrap();
         writeln!(ir, "  %h_tail = load ptr, ptr @c86_ext_call_handler_ptr, align 8").unwrap();
         writeln!(ir, "  tail call void %h_tail(i64 %resume_rip, ptr %state)").unwrap();
         writeln!(ir, "  ret void").unwrap();
@@ -2365,6 +2414,7 @@ struct ShardCompileContext<'a> {
     v2_emit_opts: Option<&'a aot_llvm_v2::EmitOptions>,
     v2_fast_callees: &'a BTreeMap<u64, aot_llvm_v2::V2FastCallee>,
     v2_callee_no_escape: &'a BTreeMap<u64, u16>,
+    v2_param_private_masks: &'a BTreeMap<u64, u16>,
     v2_allocators: &'a aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet,
     v2_sharded_allowed_rvas: Option<&'a BTreeSet<u32>>,
     fast_specs: &'a BTreeMap<u64, aot_cfg::FastAbiSpec>,
@@ -2599,10 +2649,12 @@ fn compile_shard(
                                 }
                             }
                             let eff_eopts = fn_eopts_owned.as_ref().unwrap_or(eopts);
-                            aot_x86_ir::passes::run_pipeline_with_full_context(
+                            let pmask = ctx.v2_param_private_masks.get(&guest_va).copied().unwrap_or(0);
+                            aot_x86_ir::passes::run_pipeline_with_private_params(
                                 &mut v2_fn,
                                 &fn_tcfg,
                                 ctx.v2_callee_no_escape,
+                                pmask,
                                 &lcfg.rdata_ranges,
                                 ctx.v2_allocators,
                             );

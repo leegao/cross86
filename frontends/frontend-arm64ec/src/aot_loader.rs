@@ -737,6 +737,113 @@ static HOT_DEOPT_THRESHOLD_CACHE: AtomicU64 = AtomicU64::new(u64::MAX); // u64::
 static HOT_DEOPT_KEYS: [AtomicU64; HOT_DEOPT_TABLE_SIZE] = [const { AtomicU64::new(0) }; HOT_DEOPT_TABLE_SIZE];
 static HOT_DEOPT_COUNTS: [AtomicU32; HOT_DEOPT_TABLE_SIZE] = [const { AtomicU32::new(0) }; HOT_DEOPT_TABLE_SIZE];
 
+/// Phase B2: Parsed side-by-side `.c86policy` per-game/app TSO override file.
+///
+/// Format (UTF-8 lines, `#` comments allowed):
+///   strict_rva=0x12340
+///   strict_rva=0x12340,0x56780
+///   demote_threshold=8
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct C86Policy {
+    pub(crate) strict_rvas: Vec<u32>,
+    pub(crate) demote_threshold: Option<u32>,
+}
+
+pub(crate) fn parse_c86policy_text(text: &str) -> C86Policy {
+    let mut policy = C86Policy::default();
+    for raw_line in text.lines() {
+        let line = match raw_line.find('#') {
+            Some(pos) => &raw_line[..pos],
+            None => raw_line,
+        }
+        .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case("strict_rva") {
+            for tok in val.split(',') {
+                let t = tok.trim();
+                let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                if let Ok(rva) = u32::from_str_radix(hex, 16) {
+                    if !policy.strict_rvas.contains(&rva) {
+                        policy.strict_rvas.push(rva);
+                    }
+                }
+            }
+        } else if key.eq_ignore_ascii_case("demote_threshold") {
+            if let Ok(n) = val.parse::<u32>() {
+                policy.demote_threshold = Some(n);
+            }
+        }
+    }
+    policy
+}
+
+fn load_c86policy_for_module(full_path: &[u16]) -> Option<C86Policy> {
+    let mut candidates: Vec<Vec<u16>> = Vec::new();
+    if let Some(env_path) = windows_aarch64::config::environment_variable_ascii(b"CROSS86_TSO_POLICY") {
+        let trimmed: Vec<u16> = env_path
+            .into_iter()
+            .take_while(|&c| c != 0)
+            .collect();
+        if !trimmed.is_empty() {
+            candidates.push(trimmed);
+        }
+    }
+    let suffix: [u16; 10] = [
+        b'.' as u16, b'c' as u16, b'8' as u16, b'6' as u16, b'p' as u16,
+        b'o' as u16, b'l' as u16, b'i' as u16, b'c' as u16, b'y' as u16,
+    ];
+    let clean_full: Vec<u16> = full_path.iter().copied().take_while(|&c| c != 0).collect();
+    if !clean_full.is_empty() {
+        let mut c1 = clean_full.clone();
+        c1.extend_from_slice(&suffix);
+        candidates.push(c1);
+        if ends_with_ascii_ci(&clean_full, b".exe") || ends_with_ascii_ci(&clean_full, b".dll") {
+            let mut c2 = clean_full[..clean_full.len() - 4].to_vec();
+            c2.extend_from_slice(&suffix);
+            candidates.push(c2);
+        }
+    }
+    for cand in candidates {
+        if let Some(bytes) = ntdll::read_file_to_vec(&cand, 64 * 1024) {
+            if let Ok(text) = core::str::from_utf8(&bytes) {
+                return Some(parse_c86policy_text(text));
+            }
+        }
+    }
+    None
+}
+
+static TSO_WATCHDOG_MS_CACHE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Phase B2: Optional runtime spin/livelock watchdog (`CROSS86_TSO_WATCHDOG_MS`).
+/// Default 0 (disabled, zero overhead). When > 0, any single AOT call whose wall time
+/// exceeds this threshold auto-demotes its entry back to strict JIT.
+fn tso_watchdog_ms() -> u64 {
+    let cached = TSO_WATCHDOG_MS_CACHE.load(Ordering::Relaxed);
+    if cached != u64::MAX {
+        return cached;
+    }
+    let val: u64 = match windows_aarch64::config::environment_variable_ascii(
+        b"CROSS86_TSO_WATCHDOG_MS",
+    ) {
+        Some(raw) => {
+            let decoded = String::from_utf16_lossy(&raw);
+            let trimmed = decoded.trim_matches(|c: char| c.is_ascii_whitespace() || c == ' ');
+            trimmed.parse::<u64>().unwrap_or(0)
+        }
+        None => 0,
+    };
+    TSO_WATCHDOG_MS_CACHE.store(val, Ordering::Relaxed);
+    val
+}
+
 fn hot_deopt_demote_threshold() -> u32 {
     let cached = HOT_DEOPT_THRESHOLD_CACHE.load(Ordering::Relaxed);
     if cached != u64::MAX {
@@ -1467,6 +1574,47 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         }
     }
 
+    // Phase B2: Side-by-side `.c86policy` (or `CROSS86_TSO_POLICY`) per-module overrides.
+    if let Some(policy) = load_c86policy_for_module(full_path) {
+        let mut pol_forced = 0usize;
+        for &target_rva in &policy.strict_rvas {
+            for idx in 0..entry_count {
+                let erva = match table {
+                    C86MetaTable::V1 { entries_ptr } => unsafe { (*entries_ptr.add(idx)).guest_rva },
+                    C86MetaTable::V2 { entries_ptr, .. } => unsafe { (*entries_ptr.add(idx)).guest_rva },
+                };
+                if erva == target_rva {
+                    let word = idx >> 6;
+                    let bit = 1u64 << (idx & 63);
+                    if word < inv_vec.len() {
+                        inv_vec[word].fetch_or(bit, Ordering::Release);
+                        pol_forced += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(dt) = policy.demote_threshold {
+            if HOT_DEOPT_THRESHOLD_CACHE.load(Ordering::Relaxed) == u64::MAX
+                && windows_aarch64::config::environment_variable_ascii(
+                    b"CROSS86_AOT_DEOPT_DEMOTE_THRESHOLD",
+                )
+                .is_none()
+            {
+                HOT_DEOPT_THRESHOLD_CACHE.store(dt as u64, Ordering::Relaxed);
+            }
+        }
+        if pol_forced > 0 || policy.demote_threshold.is_some() {
+            let mut pmsg = String::new();
+            let _ = write!(
+                &mut pmsg,
+                "AOT .c86policy applied: strict_rvas={} demote_threshold={:?}",
+                pol_forced, policy.demote_threshold
+            );
+            ntdll::debug_print(&pmsg);
+        }
+    }
+
     let mut msg = String::new();
     let _ = write!(
         &mut msg,
@@ -1966,6 +2114,12 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
             dump_aot_profile("periodic");
         }
     }
+    let watchdog_ms = tso_watchdog_ms();
+    let mut wd_start_cnt: i64 = 0;
+    let mut wd_freq: i64 = 0;
+    if watchdog_ms > 0 {
+        let _ = ntdll::query_performance_counter_raw(&mut wd_start_cnt, &mut wd_freq);
+    }
     let aot_fn = match target {
         DispatchTarget::V1Direct(fn_ptr) => {
             unsafe { jit_to_aot_thunk(fn_ptr, &mut st, thunk_sp_ptr) };
@@ -1984,6 +2138,21 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
         }
     };
     drop(anchor_guard);
+    if watchdog_ms > 0 && wd_freq > 0 {
+        let mut wd_end_cnt: i64 = 0;
+        let _ = ntdll::query_performance_counter_raw(&mut wd_end_cnt, core::ptr::null_mut());
+        let elapsed_ticks = wd_end_cnt.saturating_sub(wd_start_cnt) as u128;
+        let elapsed_ms = (elapsed_ticks * 1000) / (wd_freq as u128);
+        if elapsed_ms >= watchdog_ms as u128 && demote_aot_entry(entry_rip) {
+            let mut wmsg = String::new();
+            let _ = write!(
+                &mut wmsg,
+                "AOT TSO watchdog demoted entry={:#x} after {}ms (threshold={}ms)",
+                entry_rip, elapsed_ms, watchdog_ms
+            );
+            ntdll::debug_print(&wmsg);
+        }
+    }
     // Unknown #67: Only treat `st.next_rip == entry_rip` as an unexecuted entry-bailout when
     // guest RSP is unchanged (`st.gpr[4] == old_rsp`). A recursive deopt back at `entry_rip`
     // has mutated guest stack state and MUST commit `st` to `context`.
@@ -2836,71 +3005,95 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     // `st.next_rip` untouched), `st.image_slide`, `st.smc_epoch_ptr`, and `orig_call_rsp` /
     // `orig_return_rip` (in case the callee tail-calls or deopts with a modified guest RSP).
     if let Some(return_rip) = orig_return_rip {
-        if let LookupResult::Hit {
-            target,
-            image_slide,
-            smc_epoch_ptr,
-            ic_cache_addr,
-        } = lookup_aot_fn(target_rip)
-        {
-            if let Some((_, _, thread_ptr, _)) = find_active_deopt_anchor() {
-                if !thread_ptr.is_null() {
-                    let frame_sp = &orig_call_rsp as *const u64 as u64;
-                    if let Some((anchor_guard, thunk_sp_ptr)) =
-                        unsafe { DeoptAnchorGuard::push(thread_ptr, frame_sp, st_ptr, target_rip) }
-                    {
-                        aot_fast_ran = true;
-                        let saved_slide = st.image_slide;
-                        let saved_smc = st.smc_epoch_ptr;
-                        let saved_next = st.next_rip;
-                        st.image_slide = image_slide;
-                        st.smc_epoch_ptr = smc_epoch_ptr;
-                        st.next_rip = if matches!(target, DispatchTarget::V2Shape { .. }) {
-                            return_rip
-                        } else {
-                            0
-                        };
-                        let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
-                        if is_aot_profile() {
-                            prof_inc(&PROF_HIT_RIP, &PROF_HIT_CNT, target_rip);
-                            if hits % 25_000 == 0 {
-                                dump_aot_profile("periodic");
-                            }
+        if let Some((_, _, thread_ptr, _)) = find_active_deopt_anchor() {
+            if !thread_ptr.is_null() {
+                let saved_slide = st.image_slide;
+                let saved_smc = st.smc_epoch_ptr;
+                let saved_next = st.next_rip;
+                let frame_sp = &orig_call_rsp as *const u64 as u64;
+                let mut cur_rip = target_rip;
+                for _hop in 0..16 {
+                    let LookupResult::Hit {
+                        target,
+                        image_slide,
+                        smc_epoch_ptr,
+                        ic_cache_addr,
+                    } = lookup_aot_fn(cur_rip)
+                    else {
+                        break;
+                    };
+                    let Some((anchor_guard, thunk_sp_ptr)) =
+                        (unsafe { DeoptAnchorGuard::push(thread_ptr, frame_sp, st_ptr, cur_rip) })
+                    else {
+                        break;
+                    };
+                    aot_fast_ran = true;
+                    st.image_slide = image_slide;
+                    st.smc_epoch_ptr = smc_epoch_ptr;
+                    st.next_rip = if matches!(target, DispatchTarget::V2Shape { .. }) {
+                        return_rip
+                    } else {
+                        0
+                    };
+                    let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if is_aot_profile() {
+                        prof_inc(&PROF_HIT_RIP, &PROF_HIT_CNT, cur_rip);
+                        if hits % 25_000 == 0 {
+                            dump_aot_profile("periodic");
                         }
-                        let (ic_tramp, ic_body) = match target {
-                            DispatchTarget::V1Direct(fn_ptr) => {
-                                unsafe { jit_to_aot_thunk(fn_ptr, st_ptr, thunk_sp_ptr) };
-                                (fn_ptr, 0u64)
-                            }
-                            DispatchTarget::V2Shape { trampoline, body_fn } => {
-                                unsafe { jit_to_aot_shape_thunk(trampoline, st_ptr, body_fn, thunk_sp_ptr) };
-                                (trampoline, body_fn)
-                            }
-                        };
-                        drop(anchor_guard);
-                        let callee_next_rip = st.next_rip;
+                    }
+                    let (ic_tramp, ic_body) = match target {
+                        DispatchTarget::V1Direct(fn_ptr) => {
+                            unsafe { jit_to_aot_thunk(fn_ptr, st_ptr, thunk_sp_ptr) };
+                            (fn_ptr, 0u64)
+                        }
+                        DispatchTarget::V2Shape { trampoline, body_fn } => {
+                            unsafe { jit_to_aot_shape_thunk(trampoline, st_ptr, body_fn, thunk_sp_ptr) };
+                            (trampoline, body_fn)
+                        }
+                    };
+                    drop(anchor_guard);
+                    let callee_next_rip = st.next_rip;
+                    let can_cache_ic = ic_cache_addr != 0
+                        && smc_epoch_ptr == saved_smc
+                        && smc_epoch_ptr != 0
+                        && (unsafe { (*(smc_epoch_ptr as *const AtomicU64)).load(Ordering::Relaxed) } as u32) == 0;
+                    if callee_next_rip == return_rip
+                        && st.gpr[4] == orig_call_rsp.wrapping_add(8)
+                    {
+                        if can_cache_ic {
+                            populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body);
+                        }
                         st.image_slide = saved_slide;
                         st.smc_epoch_ptr = saved_smc;
                         st.next_rip = saved_next;
-                        if callee_next_rip == return_rip
-                            && st.gpr[4] == orig_call_rsp.wrapping_add(8)
-                        {
-                            if ic_cache_addr != 0
-                                && smc_epoch_ptr == saved_smc
-                                && smc_epoch_ptr != 0
-                                && (unsafe { (*(smc_epoch_ptr as *const AtomicU64)).load(Ordering::Relaxed) } as u32) == 0
-                            {
-                                populate_ic_cache_slot(ic_cache_addr, target_rip, ic_tramp, ic_body);
-                            }
-                            return 0;
-                        }
-                        if callee_next_rip != 0
-                            && !(callee_next_rip == target_rip && st.gpr[4] == orig_call_rsp)
-                        {
-                            resume_target_rip = callee_next_rip;
-                        }
+                        return 0;
                     }
+                    // Unknown #163: Clean intra-module tail-call (`rsp == orig_call_rsp`,
+                    // `callee_next_rip != 0`, `callee_next_rip != cur_rip`). Cache `cur_rip`
+                    // in `@c86_ic_cache` and chain directly to `callee_next_rip` without
+                    // dropping out to JIT!
+                    if callee_next_rip > 1
+                        && callee_next_rip != cur_rip
+                        && st.gpr[4] == orig_call_rsp
+                    {
+                        if can_cache_ic {
+                            populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body);
+                        }
+                        cur_rip = callee_next_rip;
+                        resume_target_rip = callee_next_rip;
+                        continue;
+                    }
+                    if callee_next_rip != 0
+                        && !(callee_next_rip == cur_rip && st.gpr[4] == orig_call_rsp)
+                    {
+                        resume_target_rip = callee_next_rip;
+                    }
+                    break;
                 }
+                st.image_slide = saved_slide;
+                st.smc_epoch_ptr = saved_smc;
+                st.next_rip = saved_next;
             }
         }
     }

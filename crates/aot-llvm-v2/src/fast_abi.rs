@@ -147,6 +147,23 @@ pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCal
     map.remove(&func.entry_rip)
 }
 
+/// Phase C2 (Tier 3A): Source provenance of an argument passed at a direct call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateArgSource {
+    /// Derived purely from the caller's `EntryGpr(Rsp)` stack pointer.
+    LocalStack,
+    /// Derived purely from the caller's `EntryGpr(g)` parameter (`g != Rsp`).
+    CallerParam(Gpr),
+}
+
+/// Phase C2 (Tier 3A): Per-argument provenance edge at a `CallDirect` site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallArgPrivateEdge {
+    pub callee_va: u64,
+    pub arg_gpr: Gpr,
+    pub source: Option<PrivateArgSource>,
+}
+
 /// Per-function precomputed summary for the interprocedural fixpoint.
 /// Per-function compact metadata summary for streaming cross-shard fixpoint (Unknown #119).
 #[derive(Clone)]
@@ -195,6 +212,8 @@ pub struct FnSummary {
     call_arg_aligns: Vec<CallArgAlignEdge>,
     /// Unknown #139: Guest VAs whose address was taken via `RIP`-relative `LEA` inside this function.
     lea_taken_vas: BTreeSet<u64>,
+    /// Phase C2 (Tier 3A): Call-site argument provenance edges for interprocedural private-pointer analysis.
+    call_arg_private: Vec<CallArgPrivateEdge>,
 }
 
 enum DefKind<'a> {
@@ -975,7 +994,7 @@ fn compute_local_gpr_escapes(
                         // caller's `stack_provenance::may_hold_stack_ptr` tracks same-GPR
                         // `CallResultGpr` passthrough. Only cross-register flows (`g != out_g`)
                         // escape through `Ret`.
-                        let cross_mask = !(1u16 << (out_g as u8));
+                        let cross_mask = !((1u16 << (out_g as u8)) | (1u16 << (Gpr::Rsp as u8)));
                         local_escape_gprs |= get_t(&v) & cross_mask;
                         push_mod_deps(&v, cross_mask, &mut ret_escape_deps);
                     }
@@ -1342,6 +1361,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
     let local_align_map = align_provenance::analyze_with_params(func, &BTreeMap::new(), allocators);
     let call_arg_aligns = align_provenance::extract_call_arg_aligns(func, &local_align_map);
     let lea_taken_vas = align_provenance::extract_lea_taken_vas(func);
+    let call_arg_private = extract_call_arg_private(func);
     Some(FnSummary {
         sym,
         guest_page_start,
@@ -1367,6 +1387,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         ret_escape_deps,
         call_arg_aligns,
         lea_taken_vas,
+        call_arg_private,
     })
 }
 
@@ -1502,6 +1523,224 @@ pub fn build_v2_fast_callees_from_summaries_with_roots(
     external_roots: &BTreeSet<u64>,
 ) -> BTreeMap<u64, V2FastCallee> {
     build_v2_fast_callees_from_summaries_full(summaries, external_roots, &BTreeSet::new())
+}
+
+/// Phase C2 (Tier 3A): Extract per-call-site argument provenance (`LocalStack`, `CallerParam(g)`,
+/// or `None`) for all `CallDirect` instructions in `func`.
+fn extract_call_arg_private(func: &X86Function) -> Vec<CallArgPrivateEdge> {
+    // Forward monotone dataflow over SSA values:
+    //   Unvisited (absent) -> Some(src) -> None (top / unknown)
+    // Soundness: pointer - pointer yields None; pointer + pointer yields None;
+    // mixed Phi inputs join to None.
+    let mut val_src: HashMap<ValueId, Option<PrivateArgSource>> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let Some(d) = inst.dst {
+                match &inst.op {
+                    X86Op::EntryGpr(Gpr::Rsp) => {
+                        val_src.insert(d, Some(PrivateArgSource::LocalStack));
+                    }
+                    X86Op::EntryGpr(g) => {
+                        val_src.insert(d, Some(PrivateArgSource::CallerParam(*g)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut changed = true;
+    let mut iters = 0usize;
+    while changed && iters < 32 {
+        changed = false;
+        iters += 1;
+        for b in &func.blocks {
+            for p in &b.phis {
+                let mut acc: Option<Option<PrivateArgSource>> = None;
+                for &(_, iv) in &p.incoming {
+                    if let Some(&s) = val_src.get(&iv) {
+                        acc = Some(match acc {
+                            None => s,
+                            Some(prev) if prev == s => prev,
+                            Some(_) => None,
+                        });
+                    } else {
+                        // Incoming value not derived from any entry GPR -> unknown.
+                        acc = Some(None);
+                    }
+                }
+                if let Some(joined) = acc {
+                    if val_src.get(&p.dst).copied() != Some(joined) {
+                        val_src.insert(p.dst, joined);
+                        changed = true;
+                    }
+                }
+            }
+            for inst in &b.insts {
+                let Some(d) = inst.dst else { continue };
+                let next: Option<Option<PrivateArgSource>> = match &inst.op {
+                    X86Op::EntryGpr(_) => continue,
+                    X86Op::Copy(_, s) => Some(val_src.get(s).copied().flatten()),
+                    X86Op::Lea(addr) => {
+                        match (addr.base, addr.index) {
+                            (Some(base), None) => Some(val_src.get(&base).copied().flatten()),
+                            (Some(base), Some((idx, _))) => {
+                                let bs = val_src.get(&base).copied().flatten();
+                                let is = val_src.get(&idx).copied().flatten();
+                                Some(if bs.is_some() && is.is_none() { bs } else { None })
+                            }
+                            _ => Some(None),
+                        }
+                    }
+                    X86Op::Alu { kind: AluKind::Add, width: Width::W64, lhs, rhs, .. } => {
+                        let ls = val_src.get(lhs).copied().flatten();
+                        let rs = rhs.and_then(|r| val_src.get(&r).copied().flatten());
+                        Some(match (ls, rs) {
+                            (Some(s), None) | (None, Some(s)) => Some(s),
+                            _ => None,
+                        })
+                    }
+                    X86Op::Alu { kind: AluKind::Sub, width: Width::W64, lhs, rhs, .. } => {
+                        let ls = val_src.get(lhs).copied().flatten();
+                        let rs = rhs.and_then(|r| val_src.get(&r).copied().flatten());
+                        // ptr - int -> ptr; ptr - ptr -> int (None).
+                        Some(if ls.is_some() && rs.is_none() { ls } else { None })
+                    }
+                    _ => Some(None),
+                };
+                if let Some(nv) = next {
+                    if val_src.get(&d).copied() != Some(nv) {
+                        val_src.insert(d, nv);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut edges = Vec::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let X86Op::CallDirect { target_va, in_gprs, .. } = &inst.op {
+                for &(g, v) in in_gprs {
+                    if g == Gpr::Rsp {
+                        continue;
+                    }
+                    edges.push(CallArgPrivateEdge {
+                        callee_va: *target_va,
+                        arg_gpr: g,
+                        source: val_src.get(&v).copied().flatten(),
+                    });
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Phase C2 (Tier 3A): Computes whole-program interprocedural thread-private parameter
+/// bitmasks (`1u16 << (gpr as u8)`) across all summarized internal-only functions.
+///
+/// Soundness invariants:
+/// 1. Any function in `external_roots`, any address-taken function (`lea_taken_vas`),
+///    and any function with 0 direct callers in `summaries` is pinned to `0` (non-private).
+/// 2. A parameter `g` of callee `va` can only be thread-private if `g` ALSO does not escape
+///    inside `va` (`no_escape_gprs[va]` bit `g == 1`).
+/// 3. Every incoming direct call edge `(caller_va, edge)` for `(va, g)` must pass either:
+///    - `LocalStack` from a caller whose own stack frame does not escape (`no_escape_gprs[caller]` bit `Rsp == 1`), or
+///    - `CallerParam(cg)` where `cg` is itself proven thread-private in `caller_va`.
+pub fn compute_whole_program_param_private_masks(
+    summaries: &BTreeMap<u64, FnSummary>,
+    no_escape_gprs: &BTreeMap<u64, u16>,
+    external_roots: &BTreeSet<u64>,
+) -> BTreeMap<u64, u16> {
+    let mut pinned_non_private: BTreeSet<u64> = external_roots.clone();
+    let mut has_direct_caller: BTreeSet<u64> = BTreeSet::new();
+    let mut incoming_edges: BTreeMap<(u64, Gpr), Vec<(u64, Option<PrivateArgSource>)>> =
+        BTreeMap::new();
+
+    for (&caller_va, s) in summaries {
+        for &va in &s.lea_taken_vas {
+            pinned_non_private.insert(va);
+        }
+        for &tva in &s.direct_callees {
+            has_direct_caller.insert(tva);
+        }
+        for &edge in &s.call_arg_private {
+            incoming_edges
+                .entry((edge.callee_va, edge.arg_gpr))
+                .or_default()
+                .push((caller_va, edge.source));
+        }
+    }
+
+    let rsp_bit = 1u16 << (Gpr::Rsp as u8);
+    let mut priv_mask: BTreeMap<u64, u16> = BTreeMap::new();
+    for &va in summaries.keys() {
+        if pinned_non_private.contains(&va) || !has_direct_caller.contains(&va) {
+            priv_mask.insert(va, 0);
+            continue;
+        }
+        let mut init = no_escape_gprs.get(&va).copied().unwrap_or(0) & !rsp_bit;
+        // Only keep bits that actually have at least one incoming call edge.
+        for g_idx in 0u8..16 {
+            let bit = 1u16 << g_idx;
+            if (init & bit) != 0 {
+                let g = Gpr::ALL[g_idx as usize];
+                if !incoming_edges.get(&(va, g)).map_or(false, |v| !v.is_empty()) {
+                    init &= !bit;
+                }
+            }
+        }
+        priv_mask.insert(va, init);
+    }
+
+    // Greatest fixpoint (monotone shrinking): clear any bit whose incoming edges are not all private.
+    for _iter in 0..32 {
+        let mut changed = false;
+        let vas: Vec<u64> = priv_mask.keys().copied().collect();
+        for va in vas {
+            let cur = priv_mask[&va];
+            if cur == 0 {
+                continue;
+            }
+            let mut next = cur;
+            for g_idx in 0u8..16 {
+                let bit = 1u16 << g_idx;
+                if (cur & bit) == 0 {
+                    continue;
+                }
+                let g = Gpr::ALL[g_idx as usize];
+                let Some(edges) = incoming_edges.get(&(va, g)) else {
+                    next &= !bit;
+                    continue;
+                };
+                let all_private = edges.iter().all(|&(caller_va, opt_src)| match opt_src {
+                    Some(PrivateArgSource::LocalStack) => {
+                        (no_escape_gprs.get(&caller_va).copied().unwrap_or(0) & rsp_bit) != 0
+                    }
+                    Some(PrivateArgSource::CallerParam(cg)) => {
+                        (priv_mask.get(&caller_va).copied().unwrap_or(0)
+                            & (1u16 << (cg as u8)))
+                            != 0
+                    }
+                    None => false,
+                });
+                if !all_private {
+                    next &= !bit;
+                }
+            }
+            if next != cur {
+                priv_mask.insert(va, next);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    priv_mask.retain(|_, &mut m| m != 0);
+    priv_mask
 }
 
 /// Unknown #153: Computes sound whole-program `no_escape_gprs` bitmasks across ALL
@@ -1862,7 +2101,7 @@ pub fn build_v2_fast_callees_from_summaries_full(
         // Prune any function that exceeds the ARM64 fastcc 8-register budget.
         let mut to_remove: Vec<u64> = Vec::new();
         for &va in &active {
-            let max_in_gprs = if needs_state[&va] { 7 } else { 8 };
+            let max_in_gprs = if needs_state[&va] { 11 } else { 12 }; // Phase C4: widen input GPR cap (outputs remain <=8 for Unknown #122)
             if need_gprs[&va].len() > max_in_gprs
                 || need_xmms[&va].len() > 8
                 || mod_gprs[&va].len() > 8
@@ -2144,5 +2383,63 @@ mod tests {
             "Unknown #130: pure same-page caller should still prune prologue-saved RBX: {:?}",
             ssig.entry_gprs
         );
+    }
+
+    #[test]
+    fn test_phase_c2_interproc_param_private_masks() {
+        // caller (0x140001000): sub rsp, 0x28; lea rcx, [rsp+0x20]; call 0x140001100; add rsp, 0x28; ret
+        let caller_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+            0x48, 0x8d, 0x4c, 0x24, 0x20,       // lea rcx, [rsp+0x20]
+            0xe8, 0xf2, 0x00, 0x00, 0x00,       // call +0xf2 -> 0x140001100
+            0x48, 0x83, 0xc4, 0x28,             // add rsp, 0x28
+            0xc3,                               // ret
+        ];
+        // callee (0x140001100): mov rax, [rcx]; ret
+        let callee_code: &[u8] = &[
+            0x48, 0x8b, 0x01, // mov rax, [rcx]
+            0xc3,             // ret
+        ];
+        let mut cfg = LiftConfig::default();
+        cfg.known_callees.insert(0x140001000);
+        cfg.known_callees.insert(0x140001100);
+        let mut f_caller = lift_function("caller", 0x140001000, caller_code, &cfg).unwrap();
+        let mut f_callee = lift_function("callee", 0x140001100, callee_code, &cfg).unwrap();
+        run_default_pipeline(&mut f_caller, &TsoConfig::default());
+        run_default_pipeline(&mut f_callee, &TsoConfig::default());
+        let mut summaries = BTreeMap::new();
+        summaries.insert(0x140001000, summarize_v2_fast_callee(&f_caller, "caller").unwrap());
+        summaries.insert(0x140001100, summarize_v2_fast_callee(&f_callee, "callee").unwrap());
+        let no_esc = compute_whole_program_no_escape_gprs(&summaries, &BTreeSet::new());
+        let mut ext_roots = BTreeSet::new();
+        ext_roots.insert(0x140001000);
+        let priv_masks = compute_whole_program_param_private_masks(&summaries, &no_esc, &ext_roots);
+        assert_eq!(priv_masks.get(&0x140001000).copied().unwrap_or(0), 0, "external root must be 0");
+        let callee_mask = priv_masks.get(&0x140001100).copied().unwrap_or(0);
+        assert_ne!(callee_mask & (1u16 << (Gpr::Rcx as u8)), 0, "callee rcx should be proven thread-private: mask={callee_mask:#x} no_esc={no_esc:?} edges={:?} direct={:?}", summaries[&0x140001000].call_arg_private, summaries[&0x140001000].direct_callees);
+    }
+
+    #[test]
+    fn test_phase_c4_widened_10_gpr_input_fast_abi() {
+        // Leaf summing 10 input GPRs into rax:
+        // lea rax, [rcx + rdx]; add rax, r8; add rax, r9; add rax, r10; add rax, r11;
+        // add rax, rsi; add rax, rdi; add rax, rbx; add rax, rbp; ret
+        let code: &[u8] = &[
+            0x48, 0x8d, 0x04, 0x11, // lea rax, [rcx+rdx]
+            0x4c, 0x01, 0xc0,       // add rax, r8
+            0x4c, 0x01, 0xc8,       // add rax, r9
+            0x4c, 0x01, 0xd0,       // add rax, r10
+            0x4c, 0x01, 0xd8,       // add rax, r11
+            0x48, 0x01, 0xf0,       // add rax, rsi
+            0x48, 0x01, 0xf8,       // add rax, rdi
+            0x48, 0x01, 0xd8,       // add rax, rbx
+            0x48, 0x01, 0xe8,       // add rax, rbp
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("sum10", 0x140003000, code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut func, &TsoConfig::default());
+        let sig = analyze_v2_fast_callee(&func, "sum10").expect("10-GPR input leaf should now be _v2fast eligible under Phase C4!");
+        assert!(sig.entry_gprs.len() >= 10, "expected >=10 entry GPRs (10 inputs + rsp): {:?}", sig.entry_gprs);
+        assert!(sig.is_cross_shard_eligible(), "1-GPR output must remain cross-shard eligible");
     }
 }

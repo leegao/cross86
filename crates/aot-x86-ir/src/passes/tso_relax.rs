@@ -57,6 +57,9 @@ pub struct TsoConfig {
     /// `MemOrder::TsoRelease` on non-loop scalar `HeapOrGlobal` stores (closing non-looping
     /// pointer/flag publish `MP` patterns while keeping loads, loops, and vectors relaxed).
     pub store_release_non_loop_scalars: bool,
+    /// Phase C3 (`--tso-vector-relaxed`): relax 128-bit SIMD (`MemType::V128`)
+    /// loads/stores to `MemOrder::Relaxed` even in strict TSO mode (matches FEX `VectorTSO=0`).
+    pub vector_relaxed: bool,
     /// Highest relaxation layer enabled (`0` = strict TSO everywhere, `1..=5`).
     pub max_layer: u8,
 }
@@ -69,6 +72,7 @@ impl Default for TsoConfig {
             hardware_tso: false,
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
+            vector_relaxed: false,
             max_layer: 4,
         }
     }
@@ -79,7 +83,9 @@ pub struct TsoRelaxStats {
     pub relaxed_layer1_vol_meta: usize,
     pub relaxed_layer2_stack: usize,
     pub relaxed_layer2_fresh_alloc: usize,
+    pub relaxed_layer2_private_param: usize,
     pub relaxed_layer3_rdata: usize,
+    pub relaxed_vector_tso: usize,
     pub relaxed_layer4_gs: usize,
     pub relaxed_layer5_hw_tso: usize,
     pub relaxed_tso_override: usize,
@@ -102,14 +108,19 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
         let in_loop = loop_bbs.contains(&b.id);
         for inst in &mut b.insts {
             let guest_rip = inst.guest_rip;
-            let (prov, order, is_store, is_scalar_store) = match &mut inst.op {
-                X86Op::Load { prov, order, .. } | X86Op::LoadScalarFp { prov, order, .. } => {
-                    (*prov, order, false, false)
+            let (prov, order, is_store, is_scalar_store, is_v128) = match &mut inst.op {
+                X86Op::Load { ty, prov, order, .. } => {
+                    (*prov, order, false, false, *ty == crate::ir::MemType::V128)
                 }
-                X86Op::Store { ty, prov, order, .. } => {
-                    (*prov, order, true, *ty != crate::ir::MemType::V128)
-                }
-                X86Op::StoreScalarFp { prov, order, .. } => (*prov, order, true, true),
+                X86Op::LoadScalarFp { prov, order, .. } => (*prov, order, false, false, false),
+                X86Op::Store { ty, prov, order, .. } => (
+                    *prov,
+                    order,
+                    true,
+                    *ty != crate::ir::MemType::V128,
+                    *ty == crate::ir::MemType::V128,
+                ),
+                X86Op::StoreScalarFp { prov, order, .. } => (*prov, order, true, true, false),
                 _ => continue,
             };
 
@@ -153,6 +164,14 @@ pub fn run(func: &mut X86Function, cfg: &TsoConfig) -> TsoRelaxStats {
             {
                 *order = MemOrder::Relaxed;
                 stats.relaxed_layer2_fresh_alloc += 1;
+            } else if cfg.max_layer >= 2
+                && matches!(prov, MemProvenance::ThreadPrivateParam)
+            {
+                *order = MemOrder::Relaxed;
+                stats.relaxed_layer2_private_param += 1;
+            } else if cfg.vector_relaxed && is_v128 {
+                *order = MemOrder::Relaxed;
+                stats.relaxed_vector_tso += 1;
             } else if cfg.max_layer >= 3
                 && !is_store
                 && matches!(prov, MemProvenance::ImmutableRdata { .. })
@@ -238,6 +257,7 @@ mod tests {
             hardware_tso: false,
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
+            vector_relaxed: false,
             max_layer: 1,
         };
         let stats = run(&mut func, &cfg);
@@ -382,5 +402,29 @@ mod tests {
         assert!(matches!(func.blocks[0].insts[0].op, X86Op::Load { order: MemOrder::Relaxed, .. }));
         assert!(matches!(func.blocks[0].insts[1].op, X86Op::Store { order: MemOrder::TsoRelease, .. }));
         assert!(matches!(func.blocks[0].insts[2].op, X86Op::Store { order: MemOrder::Relaxed, .. }));
+    }
+
+    #[test]
+    fn test_phase_c2_and_c3_private_param_and_vector_relaxed() {
+        // mov rax, [rcx]; movdqu xmm0, [rdx]; movdqu [r8], xmm0; ret
+        let code: &[u8] = &[
+            0x48, 0x8b, 0x01,       // mov rax, [rcx]
+            0xf3, 0x0f, 0x6f, 0x02, // movdqu xmm0, [rdx]
+            0xf3, 0x0f, 0x7f, 0x00, // movdqu [rax], xmm0
+            0xc3,                   // ret
+        ];
+        let mut f1 = crate::lift::lift_function("test_c2_c3", 0x140002000, code, &crate::lift::LiftConfig::default()).unwrap();
+        let priv_mask = 1u16 << (crate::Gpr::Rcx as u8);
+        crate::passes::stack_provenance::run_with_callees_and_private_params(&mut f1, &std::collections::BTreeMap::new(), priv_mask);
+        let mut cfg = TsoConfig::default();
+        let st_strict = run(&mut f1, &cfg);
+        assert_eq!(st_strict.relaxed_layer2_private_param, 1, "rcx ThreadPrivateParam load should relax in Layer 2");
+        assert_eq!(st_strict.relaxed_vector_tso, 0, "V128 ops must remain strict when vector_relaxed=false");
+
+        let mut f2 = crate::lift::lift_function("test_c3_vec", 0x140002000, code, &crate::lift::LiftConfig::default()).unwrap();
+        crate::passes::stack_provenance::run_with_callees_and_private_params(&mut f2, &std::collections::BTreeMap::new(), priv_mask);
+        cfg.vector_relaxed = true;
+        let st_vec = run(&mut f2, &cfg);
+        assert_eq!(st_vec.relaxed_vector_tso, 2, "both V128 load and store should relax when vector_relaxed=true");
     }
 }

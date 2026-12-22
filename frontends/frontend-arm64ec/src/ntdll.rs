@@ -341,6 +341,72 @@ impl Drop for NamedPipe {
     }
 }
 
+/// Phase B2: Read a small UTF-8/ASCII text file (e.g. `.c86policy`) via `NtCreateFile`/`NtReadFile`.
+/// Accepts a DOS path (`C:\...`) or NT path (`\??\...`), capped at `max_bytes`.
+pub(crate) fn read_file_to_vec(dos_or_nt_path: &[u16], max_bytes: usize) -> Option<alloc::vec::Vec<u8>> {
+    let nt = if dos_or_nt_path.starts_with(&[b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16]) {
+        alloc::vec::Vec::from(dos_or_nt_path)
+    } else {
+        nt_path(dos_or_nt_path)?
+    };
+    let name = make_unicode_string(&nt)?;
+    let attributes = object_attributes(&name);
+    let mut handle = ptr::null_mut();
+    let mut status = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    let result = unsafe {
+        NtCreateFile(
+            &mut handle,
+            GENERIC_READ | SYNCHRONIZE,
+            &attributes,
+            &mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            ptr::null(),
+            0,
+        )
+    };
+    if result < 0 || handle.is_null() {
+        return None;
+    }
+    let mut out = alloc::vec::Vec::new();
+    let mut buf = [0u8; 4096];
+    while out.len() < max_bytes {
+        let to_read = buf.len().min(max_bytes - out.len()) as u32;
+        let mut rstatus = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let rr = unsafe {
+            NtReadFile(
+                handle,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut rstatus,
+                buf.as_mut_ptr().cast(),
+                to_read,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if rr < 0 || rstatus.information == 0 {
+            break;
+        }
+        let n = rstatus.information.min(buf.len());
+        out.extend_from_slice(&buf[..n]);
+    }
+    unsafe {
+        NtClose(handle);
+    }
+    Some(out)
+}
+
 pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
     let name = make_unicode_string(path)?;
     let attributes = object_attributes(&name);

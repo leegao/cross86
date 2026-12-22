@@ -21,7 +21,7 @@ pub use dual_st::{
     C86_TSO_MT_FLAG, DualStCandidate, score_function_for_dual_st, select_dual_st_rvas,
 };
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, compute_whole_program_no_escape_gprs, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, compute_whole_program_no_escape_gprs, compute_whole_program_param_private_masks, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSD_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -4460,6 +4460,9 @@ fn emit_ir_impl(
                 }
                 X86Op::RepStos { elem_w: Width::W8, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_STOSB_HELPER_IR.to_string());
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence release");
+                    }
                     let _ = writeln!(
                         em.ir,
                         "  call fastcc void @__c86_v2_rep_stosb(i64 {}, i8 {}, i64 {})",
@@ -4467,9 +4470,15 @@ fn emit_ir_impl(
                         val_name(*val),
                         val_name(*count)
                     );
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence acquire");
+                    }
                 }
                 X86Op::RepStos { elem_w: Width::W32, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_STOSD_HELPER_IR.to_string());
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence release");
+                    }
                     let _ = writeln!(
                         em.ir,
                         "  call fastcc void @__c86_v2_rep_stosd(i64 {}, i32 {}, i64 {})",
@@ -4477,9 +4486,15 @@ fn emit_ir_impl(
                         val_name(*val),
                         val_name(*count)
                     );
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence acquire");
+                    }
                 }
                 X86Op::RepStos { elem_w: Width::W64, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_STOSQ_HELPER_IR.to_string());
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence release");
+                    }
                     let _ = writeln!(
                         em.ir,
                         "  call fastcc void @__c86_v2_rep_stosq(i64 {}, i64 {}, i64 {})",
@@ -4487,6 +4502,9 @@ fn emit_ir_impl(
                         val_name(*val),
                         val_name(*count)
                     );
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence acquire");
+                    }
                 }
                 X86Op::RepMovs { elem_w, dst, src, count, df_zero: true } => {
                     let (helper_ir, helper_name) = match elem_w {
@@ -4499,6 +4517,9 @@ fn emit_ir_impl(
                         }
                     };
                     em.needed_intrinsics.insert(helper_ir.to_string());
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence release");
+                    }
                     let _ = writeln!(
                         em.ir,
                         "  call fastcc void {helper_name}(i64 {}, i64 {}, i64 {})",
@@ -4506,6 +4527,9 @@ fn emit_ir_impl(
                         val_name(*src),
                         val_name(*count)
                     );
+                    if opts.tso_memop_fences {
+                        let _ = writeln!(em.ir, "  fence acquire");
+                    }
                 }
                 X86Op::RepScas { elem_w: Width::W8, rep_ne, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_SCASB_HELPER_IR.to_string());
@@ -4519,6 +4543,9 @@ fn emit_ir_impl(
                             val_name(*val),
                             val_name(*count)
                         );
+                        if opts.tso_memop_fences {
+                            let _ = writeln!(em.ir, "  fence acquire");
+                        }
                     }
                 }
                 X86Op::CallDirect { target_va, next_rip, in_gprs, in_xmms } => {
@@ -5905,6 +5932,7 @@ mod tests {
             hardware_tso: false,
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
+            vector_relaxed: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -6052,6 +6080,7 @@ mod tests {
             hardware_tso: false,
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
+            vector_relaxed: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -7043,5 +7072,24 @@ Between calls:
 {ir}");
         assert!(!ir.contains("llvm.loop.unroll.count"), "Unknown #159: must NOT emit force-unroll llvm.loop.unroll.count:
 {ir}");
+    }
+
+    #[test]
+    fn test_phase_c3_rep_movsb_boundary_fences() {
+        // cld; rep movsb; ret
+        let code: &[u8] = &[0xfc, 0xf3, 0xa4, 0xc3];
+        let mut func = lift_function("rep_movsb_fn", 0x140004000, code, &LiftConfig::default()).unwrap();
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let mut opts = EmitOptions::default();
+        opts.tso_memop_fences = true;
+        let (ir_strict, _, _) = emit_guest_context_function_ir(&func, "rep_movsb_fn", &opts, true).unwrap();
+        assert!(ir_strict.contains("fence release"), "strict RepMovs must emit entry fence release:
+{ir_strict}");
+        assert!(ir_strict.contains("fence acquire"), "strict RepMovs must emit exit fence acquire:
+{ir_strict}");
+        opts.tso_memop_fences = false;
+        let (ir_rel, _, _) = emit_guest_context_function_ir(&func, "rep_movsb_fn", &opts, true).unwrap();
+        assert!(!ir_rel.contains("fence release"), "relaxed RepMovs must emit 0 boundary fences:
+{ir_rel}");
     }
 }
