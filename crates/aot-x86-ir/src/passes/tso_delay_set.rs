@@ -186,8 +186,20 @@ pub fn analyze_with_features(
                 MemOrder::Relaxed => (state, None),
                 MemOrder::TsoRelease => {
                     if is_atomic_inst(bb, idx, *ty) {
-                        // `stlr`/`stlur` does not act as a full barrier for subsequent ops.
-                        (FwdState::Dirty, None)
+                        // Phase B3: Even on RCPC2/android-2020/2022 (and i8), if a full `dmb ish`
+                        // already dominates with zero intervening shared ops, emit a plain store
+                        // (StoreBarrier::None). If only stores occurred since `dmb ish`, `stlr`/`stlur`
+                        // orders prior stores and preserves `StoreOnlyAfterFullFence` instead of
+                        // dropping to `Dirty` and forcing the next unaligned store to emit `dmb ish`.
+                        match state {
+                            FwdState::CleanAfterFullFence => {
+                                (FwdState::StoreOnlyAfterFullFence, Some(StoreBarrier::None))
+                            }
+                            FwdState::StoreOnlyAfterFullFence => {
+                                (FwdState::StoreOnlyAfterFullFence, None)
+                            }
+                            FwdState::Dirty => (FwdState::Dirty, None),
+                        }
                     } else {
                         let bar = match state {
                             FwdState::CleanAfterFullFence => StoreBarrier::None,
@@ -210,7 +222,15 @@ pub fn analyze_with_features(
                 MemOrder::Relaxed => (state, None),
                 MemOrder::TsoRelease => {
                     if is_atomic_inst(bb, idx, fp_mem_ty(*fp_w)) {
-                        (FwdState::Dirty, None)
+                        match state {
+                            FwdState::CleanAfterFullFence => {
+                                (FwdState::StoreOnlyAfterFullFence, Some(StoreBarrier::None))
+                            }
+                            FwdState::StoreOnlyAfterFullFence => {
+                                (FwdState::StoreOnlyAfterFullFence, None)
+                            }
+                            FwdState::Dirty => (FwdState::Dirty, None),
+                        }
                     } else {
                         let bar = match state {
                             FwdState::CleanAfterFullFence => StoreBarrier::None,
@@ -406,16 +426,15 @@ pub fn analyze_with_features(
     for b in &func.blocks {
         let mut cur = bwd_out[&b.id];
         for (idx, inst) in b.insts.iter().enumerate().rev() {
-            let is_non_atomic_tso_load = match &inst.op {
-                X86Op::Load { ty, order, .. } => {
-                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, *ty)
-                }
-                X86Op::LoadScalarFp { fp_w, order, .. } => {
-                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, fp_mem_ty(*fp_w))
-                }
+            // Phase B3: Elide acquire on BOTH fence-based AND atomic (`ldapr`/`ldapur`/`ldarb`)
+            // TsoAcquire loads whenever a full `dmb ish` post-dominates on all paths before any
+            // other shared op (`aot-llvm-v2` checks `elide_load_acquire` before atomic emission).
+            let is_tso_acquire_load = match &inst.op {
+                X86Op::Load { order, .. } => *order == MemOrder::TsoAcquire,
+                X86Op::LoadScalarFp { order, .. } => *order == MemOrder::TsoAcquire,
                 _ => false,
             };
-            if is_non_atomic_tso_load && cur {
+            if is_tso_acquire_load && cur {
                 plan.elided_load_acquires.insert((b.id, idx));
                 plan.loads_elided += 1;
             }
@@ -436,18 +455,14 @@ pub fn analyze_with_features(
         let mut chain_ok: BTreeSet<usize> = BTreeSet::new();
         for idx in (0..b.insts.len()).rev() {
             let inst = &b.insts[idx];
-            let (is_non_atomic_tso_load, dst_opt) = match &inst.op {
-                X86Op::Load { ty, order, .. } => (
-                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, *ty),
-                    inst.dst,
-                ),
-                X86Op::LoadScalarFp { fp_w, order, .. } => (
-                    *order == MemOrder::TsoAcquire && !is_atomic_inst(b.id, idx, fp_mem_ty(*fp_w)),
-                    inst.dst,
-                ),
+            // Phase B3: Addr-dep `L1 -addr-> L2` orders L1 before L2 under `aarch64.cat`
+            // regardless of whether L1 would otherwise emit `ldapr`/`ldapur`/`ldarb` or `dmb ishld`.
+            let (is_tso_acquire_load, dst_opt) = match &inst.op {
+                X86Op::Load { order, .. } => (*order == MemOrder::TsoAcquire, inst.dst),
+                X86Op::LoadScalarFp { order, .. } => (*order == MemOrder::TsoAcquire, inst.dst),
                 _ => (false, None),
             };
-            if !is_non_atomic_tso_load || plan.elided_load_acquires.contains(&(b.id, idx)) {
+            if !is_tso_acquire_load || plan.elided_load_acquires.contains(&(b.id, idx)) {
                 continue;
             }
             let Some(v1) = dst_opt else { continue };
@@ -457,15 +472,14 @@ pub fn analyze_with_features(
             for j in (idx + 1)..b.insts.len() {
                 let nxt = &b.insts[j];
                 match &nxt.op {
-                    X86Op::Load { ty, addr, order, .. } => {
+                    X86Op::Load { ty: _, addr, order, .. } => {
                         if *order == MemOrder::Relaxed {
                             continue;
                         }
                         if *order == MemOrder::TsoAcquire {
                             let addr_dep = addr.base.map_or(false, |v| deps.contains(&v))
                                 || addr.index.map_or(false, |(v, _)| deps.contains(&v));
-                            let l2_ordered = is_atomic_inst(b.id, j, *ty)
-                                || !plan.elided_load_acquires.contains(&(b.id, j))
+                            let l2_ordered = !plan.elided_load_acquires.contains(&(b.id, j))
                                 || chain_ok.contains(&j);
                             if addr_dep && l2_ordered {
                                 elidable = true;
@@ -473,15 +487,14 @@ pub fn analyze_with_features(
                         }
                         break;
                     }
-                    X86Op::LoadScalarFp { fp_w, addr, order, .. } => {
+                    X86Op::LoadScalarFp { fp_w: _, addr, order, .. } => {
                         if *order == MemOrder::Relaxed {
                             continue;
                         }
                         if *order == MemOrder::TsoAcquire {
                             let addr_dep = addr.base.map_or(false, |v| deps.contains(&v))
                                 || addr.index.map_or(false, |(v, _)| deps.contains(&v));
-                            let l2_ordered = is_atomic_inst(b.id, j, fp_mem_ty(*fp_w))
-                                || !plan.elided_load_acquires.contains(&(b.id, j))
+                            let l2_ordered = !plan.elided_load_acquires.contains(&(b.id, j))
                                 || chain_ok.contains(&j);
                             if addr_dep && l2_ordered {
                                 elidable = true;
@@ -814,5 +827,48 @@ mod tests {
             "3 intermediate loads in 4-hop addr-dep chain must have dmb ishld elided, got {}",
             plan.loads_elided
         );
+    }
+
+    #[test]
+    fn phase_b3_rcpc2_elides_atomic_load_before_dmb_ish_and_addr_dep_chain() {
+        // and rcx, -16; mov rax, [rcx] (16B-aligned heap TsoAcquire -> atomic on android-2020)
+        // mov rdx, [rax+8] (addr-dep on rax -> elides L1)
+        // movzx r8d, byte ptr [rdx] (1B atomic TsoAcquire before unaligned store -> elides L3)
+        // mov [r9+3], rdx (unaligned 8B TsoRelease -> dmb ish + str)
+        // ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xe1, 0xf0,       // and rcx, -16
+            0x48, 0x8b, 0x01,             // mov rax, [rcx]
+            0x48, 0x8b, 0x50, 0x08,       // mov rdx, [rax+8]
+            0x44, 0x0f, 0xb6, 0x02,       // movzx r8d, byte ptr [rdx]
+            0x49, 0x89, 0x51, 0x03,       // mov [r9+3], rdx
+            0xc3,                         // ret
+        ];
+        let mut func = crate::lift::lift_function("b3_rcpc2_elide", 0x140009100, code, &crate::lift::LiftConfig::default()).expect("lift");
+        crate::passes::run_default_pipeline(&mut func, &crate::passes::tso_relax::TsoConfig::default());
+        let plan = analyze(&func, true);
+        assert!(
+            plan.loads_elided >= 2,
+            "Phase B3 must elide both aligned addr-dep L1 and pre-dmb-ish 1B L3 under +rcpc-immo, got {}",
+            plan.loads_elided
+        );
+    }
+
+    #[test]
+    fn phase_b3_rcpc2_store_after_full_fence_elides_and_preserves_store_only() {
+        // mfence; mov [rcx], al; mov [rcx+1], al; mov [rcx+3], rax; ret
+        let code: &[u8] = &[
+            0x0f, 0xae, 0xf0,             // mfence
+            0x88, 0x01,                   // mov byte ptr [rcx], al
+            0x88, 0x41, 0x01,             // mov byte ptr [rcx+1], al
+            0x48, 0x89, 0x41, 0x03,       // mov qword ptr [rcx+3], rax
+            0xc3,                         // ret
+        ];
+        let mut func = crate::lift::lift_function("b3_rcpc2_store_chain", 0x140009200, code, &crate::lift::LiftConfig::default()).expect("lift");
+        crate::passes::run_default_pipeline(&mut func, &crate::passes::tso_relax::TsoConfig::default());
+        let plan = analyze(&func, true);
+        assert!(plan.stores_elided >= 1, "S1 after mfence must get StoreBarrier::None, got {}", plan.stores_elided);
+        assert!(plan.stores_store_only >= 1, "S3 after atomic S2 must stay StoreStore (not Full), got {}", plan.stores_store_only);
+        assert_eq!(plan.stores_full, 0, "no full dmb ish should be emitted after mfence");
     }
 }

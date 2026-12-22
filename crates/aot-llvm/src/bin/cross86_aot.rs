@@ -276,6 +276,103 @@ fn partition_shards<'a>(
     shards
 }
 
+
+/// Phase A3: LPT (Longest Processing Time first) IR-weight shard bin-packing.
+/// Co-locates `<= 128B` leaf helpers with their same-4KiB-page cluster so LLVM inlining
+/// across same-page helpers is preserved, while balancing heavy functions evenly across
+/// worker shards to eliminate straggler shards.
+fn partition_shards_lpt(
+    funcs: &[aot_cfg::FunctionSpanSet],
+    ir_weights: &BTreeMap<u32, usize>,
+    max_funcs: usize,
+    max_guest_bytes: usize,
+    min_shards: usize,
+    bisect: &BisectFilter,
+) -> Vec<Vec<aot_cfg::FunctionSpanSet>> {
+    if funcs.is_empty() {
+        return Vec::new();
+    }
+    let mut active_count = 0usize;
+    let mut active_bytes = 0usize;
+    for f in funcs {
+        if bisect.allows(f.root_rva) {
+            active_count += 1;
+            active_bytes = active_bytes.saturating_add(function_guest_bytes(f));
+        }
+    }
+    if active_count == 0 {
+        return vec![funcs.to_vec()];
+    }
+    let by_funcs = if max_funcs > 0 { (active_count + max_funcs - 1) / max_funcs } else { 1 };
+    let by_bytes = if max_guest_bytes > 0 { (active_bytes + max_guest_bytes - 1) / max_guest_bytes } else { 1 };
+    let mut num_shards = by_funcs.max(by_bytes).max(min_shards.max(1)).min(active_count.max(1));
+    // Avoid a 1-shard straggler wave (e.g. 5 shards on 2 or 4 cores -> 4 balanced shards)
+    // whenever dropping 1 shard still fits within `max_guest_bytes`.
+    if min_shards > 1 && num_shards > min_shards && (num_shards % min_shards) == 1 {
+        let reduced = num_shards - 1;
+        if max_guest_bytes == 0 || (active_bytes + reduced - 1) / reduced <= max_guest_bytes {
+            num_shards = reduced;
+        }
+    }
+    if num_shards <= 1 {
+        return vec![funcs.to_vec()];
+    }
+
+    let mut small_page_groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut work_units: Vec<(usize, usize, u32, Vec<usize>)> = Vec::new();
+    for (idx, f) in funcs.iter().enumerate() {
+        let active = bisect.allows(f.root_rva);
+        let gb = if active { function_guest_bytes(f) } else { 0 };
+        if active && gb <= 128 {
+            small_page_groups.entry(f.root_rva & !0xFFF).or_default().push(idx);
+        } else {
+            let w = if active {
+                ir_weights.get(&f.root_rva).copied().unwrap_or(gb.max(1))
+            } else {
+                0
+            };
+            work_units.push((w, gb, f.root_rva, vec![idx]));
+        }
+    }
+    for (_page, idxs) in small_page_groups {
+        let mut total_w = 0usize;
+        let mut total_b = 0usize;
+        let first_rva = funcs[idxs[0]].root_rva;
+        for &idx in &idxs {
+            let f = &funcs[idx];
+            let gb = function_guest_bytes(f);
+            total_b = total_b.saturating_add(gb);
+            total_w = total_w.saturating_add(ir_weights.get(&f.root_rva).copied().unwrap_or(gb.max(1)));
+        }
+        work_units.push((total_w, total_b, first_rva, idxs));
+    }
+
+    work_units.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_shards];
+    let mut bin_weights: Vec<usize> = vec![0; num_shards];
+    for (w, _b, _rva, idxs) in work_units {
+        let mut best = 0usize;
+        for i in 1..num_shards {
+            if bin_weights[i] < bin_weights[best] {
+                best = i;
+            }
+        }
+        bins[best].extend(idxs);
+        bin_weights[best] = bin_weights[best].saturating_add(w);
+    }
+
+    let mut out = Vec::with_capacity(num_shards);
+    for mut idxs in bins {
+        if idxs.is_empty() {
+            continue;
+        }
+        idxs.sort_unstable();
+        out.push(idxs.into_iter().map(|i| funcs[i].clone()).collect());
+    }
+    out
+}
+
 fn load_fallback_manifest(path: &str) -> Result<BTreeSet<u32>, String> {
     let txt = fs::read_to_string(path)
         .map_err(|e| format!("failed to read --fallback-manifest '{path}': {e}"))?;
@@ -848,6 +945,7 @@ fn run() -> Result<(), String> {
     let mut v2_sharded_allowed_rvas: Option<BTreeSet<u32>> = None;
     let mut v2_dual_st_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut v2_lifted_st_ir: BTreeMap<u64, String> = BTreeMap::new();
+    let mut v2_ir_weights: BTreeMap<u32, usize> = BTreeMap::new();
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
         let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
@@ -860,99 +958,201 @@ fn run() -> Result<(), String> {
         let mut v2_sharded_rai_cnt: usize = 0;
         let mut v2_sharded_bare_ret_cnt: usize = 0;
         let max_v2 = v2_max_funcs.unwrap_or(usize::MAX);
-        for f in &funcs {
-            if allowed_rvas.len() >= max_v2 {
-                break;
-            }
-            let root_rva = f.root_rva;
-            if !bisect.allows(root_rva) || v2_exclude_rvas.contains(&root_rva) {
-                continue;
-            }
-            if f.spans.len() > 1 {
-                continue;
-            }
-            let primary_span = f
-                .spans
-                .iter()
-                .find(|&&(b, _)| b == root_rva)
-                .copied()
-                .unwrap_or(f.spans[0]);
-            let guest_size = primary_span.1.saturating_sub(primary_span.0);
-            let Some(bytes) = pe.read_bytes_rva(primary_span.0, guest_size as usize) else {
-                continue;
-            };
-            let guest_va = pe.image_base + root_rva as u64;
-            let sym = format!("c86_aot_fn_{root_rva:08x}");
-            match aot_x86_ir::lift::lift_function_with_rodata(
-                &sym,
-                guest_va,
-                bytes,
-                v2_lift_cfg,
-                &v2_rodata_slices,
-            ) {
-              Ok(mut v2_fn) => {
-                aot_x86_ir::passes::run_pipeline_with_full_context(
-                    &mut v2_fn,
-                    v2_tso_cfg,
-                    &BTreeMap::new(),
-                    &v2_lift_cfg.rdata_ranges,
-                    &v2_allocators,
-                );
-                allowed_rvas.insert(root_rva);
-                if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
-                    sync_summaries.push(aot_x86_ir::passes::tso_classify::summarize_function_sync(
-                        &v2_fn,
-                        guest_size,
-                        pe.image_base,
-                        &pe.volatile_info_ranges,
-                    ));
+
+        // Phase A3: Parallelize v2 metadata pre-pass across `jobs` threads via std::thread::scope.
+        let eligible_idxs: Vec<usize> = funcs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, f)| {
+                let root_rva = f.root_rva;
+                if !bisect.allows(root_rva) || v2_exclude_rvas.contains(&root_rva) || f.spans.len() > 1 {
+                    return None;
                 }
-                let has_normal_ret = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Ret { .. }));
-                let has_ind_jmp = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Deopt { .. }));
-                let has_call = v2_fn.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, aot_x86_ir::X86Op::CallDirect { .. } | aot_x86_ir::X86Op::CallExternal { .. })));
-                if has_normal_ret && !has_ind_jmp {
-                    v2_sharded_rai_cnt += 1;
-                    if !has_call {
-                        v2_sharded_bare_ret_cnt += 1;
-                    }
-                }
-                // Record direct call edges for .c86deps transitive caller closure.
-                let mut edges: Vec<u32> = Vec::new();
-                for bb in &v2_fn.blocks {
-                    for inst in &bb.insts {
-                        if let aot_x86_ir::X86Op::CallDirect { target_va, .. } = &inst.op {
-                            if *target_va >= pe.image_base {
-                                let tgt_rva = (*target_va - pe.image_base) as u32;
-                                if !edges.contains(&tgt_rva) {
-                                    edges.push(tgt_rva);
+                Some(idx)
+            })
+            .collect();
+
+        enum PrePassOutcome {
+            Ok {
+                idx: usize,
+                root_rva: u32,
+                guest_va: u64,
+                ir_weight: usize,
+                sync_summary: Option<aot_x86_ir::passes::tso_classify::FunctionSyncSummary>,
+                rai_safe: bool,
+                bare_ret_safe: bool,
+                edges: Vec<u32>,
+                summary: Option<aot_llvm_v2::FnSummary>,
+                dual_st_cand: Option<aot_llvm_v2::DualStCandidate>,
+            },
+            Err {
+                idx: usize,
+                reason: String,
+            },
+        }
+
+        let pe_ref = &pe;
+        let funcs_ref = &funcs;
+        let rodata_ref = &v2_rodata_slices;
+        let allocs_ref = &v2_allocators;
+        let aligned_allocs_ref = &v2_aligned_allocators;
+        let num_pre_workers = jobs.min(eligible_idxs.len().max(1)).max(1);
+        let next_work = AtomicUsize::new(0);
+        let worker_outcomes: Vec<Vec<PrePassOutcome>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..num_pre_workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut local = Vec::new();
+                        let empty_no_escape = BTreeMap::new();
+                        loop {
+                            let pos = next_work.fetch_add(1, Ordering::Relaxed);
+                            if pos >= eligible_idxs.len() {
+                                break;
+                            }
+                            let idx = eligible_idxs[pos];
+                            let f = &funcs_ref[idx];
+                            let root_rva = f.root_rva;
+                            let primary_span = f
+                                .spans
+                                .iter()
+                                .find(|&&(b, _)| b == root_rva)
+                                .copied()
+                                .unwrap_or(f.spans[0]);
+                            let guest_size = primary_span.1.saturating_sub(primary_span.0);
+                            let Some(bytes) = pe_ref.read_bytes_rva(primary_span.0, guest_size as usize) else {
+                                continue;
+                            };
+                            let guest_va = pe_ref.image_base + root_rva as u64;
+                            let sym = format!("c86_aot_fn_{root_rva:08x}");
+                            match aot_x86_ir::lift::lift_function_with_rodata(
+                                &sym,
+                                guest_va,
+                                bytes,
+                                v2_lift_cfg,
+                                rodata_ref,
+                            ) {
+                                Ok(mut v2_fn) => {
+                                    aot_x86_ir::passes::run_pipeline_with_full_context(
+                                        &mut v2_fn,
+                                        v2_tso_cfg,
+                                        &empty_no_escape,
+                                        &v2_lift_cfg.rdata_ranges,
+                                        allocs_ref,
+                                    );
+                                    let ir_weight: usize = v2_fn.blocks.iter().map(|b| b.insts.len() + 1).sum();
+                                    let sync_summary = if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+                                        Some(aot_x86_ir::passes::tso_classify::summarize_function_sync(
+                                            &v2_fn,
+                                            guest_size,
+                                            pe_ref.image_base,
+                                            &pe_ref.volatile_info_ranges,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    let has_normal_ret = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Ret { .. }));
+                                    let has_ind_jmp = v2_fn.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Deopt { .. }));
+                                    let has_call = v2_fn.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i.op, aot_x86_ir::X86Op::CallDirect { .. } | aot_x86_ir::X86Op::CallExternal { .. })));
+                                    let rai_safe = has_normal_ret && !has_ind_jmp;
+                                    let bare_ret_safe = rai_safe && !has_call;
+                                    let mut edges: Vec<u32> = Vec::new();
+                                    for bb in &v2_fn.blocks {
+                                        for inst in &bb.insts {
+                                            if let aot_x86_ir::X86Op::CallDirect { target_va, .. } = &inst.op {
+                                                if *target_va >= pe_ref.image_base {
+                                                    let tgt_rva = (*target_va - pe_ref.image_base) as u32;
+                                                    if !edges.contains(&tgt_rva) {
+                                                        edges.push(tgt_rva);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let summary = aot_llvm_v2::summarize_v2_fast_callee_with_allocs(&v2_fn, sym, aligned_allocs_ref);
+                                    let dual_st_cand = if tso_dual_st && !tso_relaxed {
+                                        Some(aot_llvm_v2::score_function_for_dual_st(
+                                            &v2_fn,
+                                            root_rva,
+                                            bytes.len() as u32,
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    local.push(PrePassOutcome::Ok {
+                                        idx,
+                                        root_rva,
+                                        guest_va,
+                                        ir_weight,
+                                        sync_summary,
+                                        rai_safe,
+                                        bare_ret_safe,
+                                        edges,
+                                        summary,
+                                        dual_st_cand,
+                                    });
+                                }
+                                Err(err) => {
+                                    let key = format!("{err:?}");
+                                    let short = if key.len() > 96 { key[..96].to_string() } else { key };
+                                    local.push(PrePassOutcome::Err { idx, reason: short });
                                 }
                             }
                         }
+                        local
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("pre-pass worker panicked")).collect()
+        });
+
+        let mut flat: Vec<PrePassOutcome> = worker_outcomes.into_iter().flatten().collect();
+        flat.sort_by_key(|o| match o {
+            PrePassOutcome::Ok { idx, .. } | PrePassOutcome::Err { idx, .. } => *idx,
+        });
+        for outcome in flat {
+            if allowed_rvas.len() >= max_v2 {
+                break;
+            }
+            match outcome {
+                PrePassOutcome::Ok {
+                    idx,
+                    root_rva,
+                    guest_va,
+                    ir_weight,
+                    sync_summary,
+                    rai_safe,
+                    bare_ret_safe,
+                    edges,
+                    summary,
+                    dual_st_cand,
+                } => {
+                    allowed_rvas.insert(root_rva);
+                    v2_ir_weights.insert(root_rva, ir_weight);
+                    if let Some(ss) = sync_summary {
+                        sync_summaries.push(ss);
+                    }
+                    if rai_safe {
+                        v2_sharded_rai_cnt += 1;
+                        if bare_ret_safe {
+                            v2_sharded_bare_ret_cnt += 1;
+                        }
+                    }
+                    if !edges.is_empty() {
+                        v2_direct_call_edges.insert(root_rva, edges);
+                    }
+                    if let Some(s) = summary {
+                        summaries.insert(guest_va, s);
+                    } else {
+                        collect_fallback_callee_targets(&pe, &funcs[idx].spans, &mut v2_external_align_roots);
+                    }
+                    if let Some(c) = dual_st_cand {
+                        dual_st_cands.push(c);
                     }
                 }
-                if !edges.is_empty() {
-                    v2_direct_call_edges.insert(root_rva, edges);
+                PrePassOutcome::Err { idx, reason } => {
+                    collect_fallback_callee_targets(&pe, &funcs[idx].spans, &mut v2_external_align_roots);
+                    *v2_fallback_reasons.entry(reason).or_insert(0) += 1;
                 }
-                if let Some(summary) = aot_llvm_v2::summarize_v2_fast_callee_with_allocs(&v2_fn, sym, &v2_aligned_allocators) {
-                    summaries.insert(guest_va, summary);
-                } else {
-                    collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
-                }
-                if tso_dual_st && !tso_relaxed {
-                    dual_st_cands.push(aot_llvm_v2::score_function_for_dual_st(
-                        &v2_fn,
-                        root_rva,
-                        bytes.len() as u32,
-                    ));
-                }
-                // Drop `v2_fn` immediately — zero IR text or AST retained across shards.
-              }
-              Err(err) => {
-                collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
-                let key = format!("{err:?}");
-                let short = if key.len() > 96 { &key[..96] } else { &key };
-                *v2_fallback_reasons.entry(short.to_string()).or_insert(0) += 1;
-              }
             }
         }
         for f in &funcs {
@@ -1480,7 +1680,14 @@ fn run() -> Result<(), String> {
         .map(|(sym, spec)| (sym.clone(), spec.clone()))
         .collect();
 
-    let chunks: Vec<&[_]> = partition_shards(&funcs, shard_size, shard_bytes, &bisect);
+    let chunks: Vec<Vec<aot_cfg::FunctionSpanSet>> = if sharded && use_v2_ir {
+        partition_shards_lpt(&funcs, &v2_ir_weights, shard_size, shard_bytes, jobs, &bisect)
+    } else {
+        partition_shards(&funcs, shard_size, shard_bytes, &bisect)
+            .into_iter()
+            .map(|sl| sl.to_vec())
+            .collect()
+    };
     let num_shards = chunks.len();
     let ctx = ShardCompileContext {
         input_pe,
@@ -1546,7 +1753,7 @@ fn run() -> Result<(), String> {
                                 if shard_idx >= num_shards {
                                     break;
                                 }
-                                let res = compile_shard(&ctx, shard_idx, chunks[shard_idx]);
+                                let res = compile_shard(&ctx, shard_idx, &chunks[shard_idx]);
                                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                                 if done % 10 == 0 || done == num_shards {
                                     eprintln!(
@@ -2655,8 +2862,8 @@ fn compile_shard(
             }
             ir.push_str(&ext_decls);
             emit_llvm_declarations_with(&mut ir, true, true);
-            if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") || ir.contains("!prof !98") {
-                let _ = writeln!(ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
+            if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") || ir.contains("!prof !98") || ir.contains("!llvm.loop !96") {
+                let _ = writeln!(ir, "!95 = !{{!\"llvm.loop.unroll.disable\"}}\n!96 = distinct !{{!96, !95}}\n!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
             }
             if ir.contains("@llvm.aarch64.dmb") {
                 let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
@@ -2702,8 +2909,8 @@ fn compile_shard(
             ctx.v2_direct_call_edges,
         );
         emit_llvm_declarations_with(&mut ir, !ctx.v2_deopt, !emit_ext_call_stub);
-        if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") || ir.contains("!prof !98") {
-            let _ = writeln!(ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
+        if ir.contains("!invariant.load !99") || ir.contains("!c86.tso.st_only !99") || ir.contains("!prof !98") || ir.contains("!llvm.loop !96") {
+            let _ = writeln!(ir, "!95 = !{{!\"llvm.loop.unroll.disable\"}}\n!96 = distinct !{{!96, !95}}\n!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
         }
         if ir.contains("@llvm.aarch64.dmb") {
             let _ = writeln!(ir, "declare void @llvm.aarch64.dmb(i32)");
@@ -2816,5 +3023,34 @@ mod tests {
         assert_eq!(shards[0].len(), 2);
         assert_eq!(shards[1].len(), 2);
         assert_eq!(shards[2].len(), 1);
+    }
+
+    #[test]
+    fn partition_shards_lpt_balances_ir_weights_colocates_leaves_and_aligns_waves() {
+        // 2 heavy functions + 4 tiny leaf helpers on the same 4KiB page (0x1000..0x10f0).
+        let funcs = vec![
+            mk_fn(0x1000, 64),
+            mk_fn(0x1040, 64),
+            mk_fn(0x1080, 64),
+            mk_fn(0x10c0, 64),
+            mk_fn(0x5000, 10_000),
+            mk_fn(0x9000, 10_000),
+        ];
+        let mut weights = BTreeMap::new();
+        weights.insert(0x1000, 50);
+        weights.insert(0x1040, 50);
+        weights.insert(0x1080, 50);
+        weights.insert(0x10c0, 50);
+        weights.insert(0x5000, 5_000);
+        weights.insert(0x9000, 5_000);
+
+        let shards = partition_shards_lpt(&funcs, &weights, 250, 12_000, 2, &empty_bisect());
+        assert_eq!(shards.len(), 2, "2 heavy funcs + 1 leaf-page group should pack into 2 balanced shards");
+        // Verify all 4 leaf helpers on page 0x1000 stayed co-located in the same shard.
+        let leaf_shards: Vec<usize> = [0x1000u32, 0x1040, 0x1080, 0x10c0]
+            .iter()
+            .map(|rva| shards.iter().position(|sh| sh.iter().any(|f| f.root_rva == *rva)).unwrap())
+            .collect();
+        assert!(leaf_shards.iter().all(|&s| s == leaf_shards[0]), "same-4KiB-page <=128B leaves must stay co-located: {leaf_shards:?}");
     }
 }

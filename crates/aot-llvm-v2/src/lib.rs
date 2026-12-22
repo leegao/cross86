@@ -1361,6 +1361,85 @@ fn build_smc_slow_thunk_ir(
     (sym, ir)
 }
 
+
+/// Phase A3: Identify natural loop backedges `(latch_bb, header_bb)` whose loop body
+/// contains `>= 4` TSO barriers (non-relaxed loads/stores, fences, or atomics).
+/// Attaching `!llvm.loop !96` (`llvm.loop.unroll.count = 2`) prevents LLVM `-O2` from
+/// 8x-unrolling barrier-heavy hash-table fill loops (e.g. `ZSTD_fillHashTable` `0x3be10`)
+/// into massive barrier walls.
+fn compute_barrier_capped_backedges(
+    func: &X86Function,
+) -> BTreeSet<(BlockId, BlockId)> {
+    let mut capped = BTreeSet::new();
+    let mut bb_idx: BTreeMap<BlockId, usize> = BTreeMap::new();
+    for (i, b) in func.blocks.iter().enumerate() {
+        bb_idx.insert(b.id, i);
+    }
+    let n = func.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut backedges: Vec<(usize, usize)> = Vec::new();
+    for (i, b) in func.blocks.iter().enumerate() {
+        for s_id in b.term.successors() {
+            if let Some(&j) = bb_idx.get(&s_id) {
+                preds[j].push(i);
+                if j <= i {
+                    backedges.push((i, j));
+                }
+            }
+        }
+    }
+    if backedges.is_empty() {
+        return capped;
+    }
+    let bb_barriers: Vec<usize> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .filter(|inst| match &inst.op {
+                    X86Op::Load { order, .. }
+                    | X86Op::Store { order, .. }
+                    | X86Op::LoadScalarFp { order, .. }
+                    | X86Op::StoreScalarFp { order, .. } => *order != MemOrder::Relaxed,
+                    X86Op::Fence(_)
+                    | X86Op::AtomicCmpxchg { .. }
+                    | X86Op::AtomicXadd { .. }
+                    | X86Op::AtomicXchg { .. } => true,
+                    _ => false,
+                })
+                .count()
+        })
+        .collect();
+    for (latch, hdr) in backedges {
+        let mut in_loop = vec![false; n];
+        in_loop[hdr] = true;
+        let mut stack = Vec::new();
+        if !in_loop[latch] {
+            in_loop[latch] = true;
+            stack.push(latch);
+        }
+        while let Some(u) = stack.pop() {
+            for &p_idx in &preds[u] {
+                if !in_loop[p_idx] {
+                    in_loop[p_idx] = true;
+                    stack.push(p_idx);
+                }
+            }
+        }
+        let total_barriers: usize = in_loop
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| m)
+            .map(|(idx, _)| bb_barriers[idx])
+            .sum();
+        if total_barriers >= 4 {
+            capped.insert((func.blocks[latch].id, func.blocks[hdr].id));
+        }
+    }
+    capped
+}
+
 fn emit_ir_impl(
     func: &X86Function,
     opts: &EmitOptions,
@@ -1640,9 +1719,19 @@ fn emit_ir_impl(
                     if addr.seg_gs { uses_gs = true; }
                     if addr.rip_rel { rip_rel_count += 1; }
                 }
+                X86Op::Div { .. } | X86Op::DeoptExit { .. } => {
+                    // Unknown #158: Cold deopt targets are compile-time guest VAs and must be slid by %image_slide.
+                    rip_rel_count += 1;
+                }
                 _ => {}
             }
         }
+        if matches!(b.term, Terminator::Deopt { .. }) {
+            rip_rel_count += 1;
+        }
+    }
+    if opts.eh_spec.is_some() {
+        rip_rel_count += 1;
     }
     let uses_rip_rel = rip_rel_count > 0;
     if rip_rel_count >= 2 && func.entry_rip >= 0x1_0000 {
@@ -1965,6 +2054,7 @@ fn emit_ir_impl(
             &mut cache,
         )
     });
+    let barrier_capped_backedges = compute_barrier_capped_backedges(func);
     for b in &func.blocks {
         let mut cur_sync = block_entry_sync.get(&b.id).cloned().unwrap_or_default();
         let mut local_split_idx = 0usize;
@@ -3036,9 +3126,15 @@ fn emit_ir_impl(
                                 let _ = writeln!(flush_ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
                             }
                         }
+                        let slid_rip_tmp = em.next_tmp();
+                        let slid_rip_ir = if let Some(anchor_base) = em.rip_anchor_base {
+                            let delta = deopt.guest_rip.wrapping_sub(anchor_base) as i64;
+                            format!("  {slid_rip_tmp} = add i64 %rip_anchor, {delta}\n")
+                        } else {
+                            format!("  {slid_rip_tmp} = add i64 %image_slide, {}\n", deopt.guest_rip as i64)
+                        };
                         cold_deopt_blocks.push(format!(
-                            "{trap_bb}:\n{flush_ir}  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"({bundle}) ]\n  unreachable\n",
-                            deopt.guest_rip
+                            "{trap_bb}:\n{flush_ir}{slid_rip_ir}  call void @__c86_deopt_exit(i64 {slid_rip_tmp}) [ \"deopt\"({bundle}) ]\n  unreachable\n"
                         ));
                     }
                 }
@@ -3743,6 +3839,79 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {f64v} = bitcast i64 {} to double", val_name(*src));
                         let _ = writeln!(em.ir, "  {f32v} = fptrunc double {f64v} to float");
                         let _ = writeln!(em.ir, "  {} = bitcast float {f32v} to i32", val_name(dst));
+                    }
+                }
+                X86Op::X87F64ToExt80Sig(src) => {
+                    if let Some(dst) = inst.dst {
+                        // IEEE-754 f64 bits -> 64-bit x87 ext80 significand (with explicit integer bit):
+                        // - exp == 0 && mant == 0 (zero): 0
+                        // - exp == 0 && mant != 0 (subnormal): mant << ctlz(mant)
+                        // - exp != 0 (normal/Inf/NaN): (1 << 63) | (mant << 11)
+                        em.needed_intrinsics.insert("declare i64 @llvm.ctlz.i64(i64, i1)".to_string());
+                        let sv = val_name(*src);
+                        let exp_raw = em.next_tmp();
+                        let exp = em.next_tmp();
+                        let mant = em.next_tmp();
+                        let is_exp0 = em.next_tmp();
+                        let is_mant0 = em.next_tmp();
+                        let norm_sh = em.next_tmp();
+                        let norm_sig = em.next_tmp();
+                        let lz = em.next_tmp();
+                        let sub_sig = em.next_tmp();
+                        let exp0_sig = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {exp_raw} = lshr i64 {sv}, 52");
+                        let _ = writeln!(em.ir, "  {exp} = and i64 {exp_raw}, 2047");
+                        let _ = writeln!(em.ir, "  {mant} = and i64 {sv}, 4503599627370495");
+                        let _ = writeln!(em.ir, "  {is_exp0} = icmp eq i64 {exp}, 0");
+                        let _ = writeln!(em.ir, "  {is_mant0} = icmp eq i64 {mant}, 0");
+                        let _ = writeln!(em.ir, "  {norm_sh} = shl i64 {mant}, 11");
+                        let _ = writeln!(em.ir, "  {norm_sig} = or i64 {norm_sh}, -9223372036854775808");
+                        let _ = writeln!(em.ir, "  {lz} = call i64 @llvm.ctlz.i64(i64 {mant}, i1 false)");
+                        let _ = writeln!(em.ir, "  {sub_sig} = shl i64 {mant}, {lz}");
+                        let _ = writeln!(em.ir, "  {exp0_sig} = select i1 {is_mant0}, i64 0, i64 {sub_sig}");
+                        let _ = writeln!(em.ir, "  {} = select i1 {is_exp0}, i64 {exp0_sig}, i64 {norm_sig}", val_name(dst));
+                    }
+                }
+                X86Op::X87F64ToExt80Exp(src) => {
+                    if let Some(dst) = inst.dst {
+                        // IEEE-754 f64 bits -> 16-bit x87 ext80 (sign << 15) | biased_exp15:
+                        // - exp == 0 && mant == 0 (zero): 0
+                        // - exp == 0 && mant != 0 (subnormal): 15372 - ctlz(mant)
+                        // - exp == 2047 (Inf/NaN): 0x7FFF (32767)
+                        // - normal: exp + 15360
+                        em.needed_intrinsics.insert("declare i64 @llvm.ctlz.i64(i64, i1)".to_string());
+                        let sv = val_name(*src);
+                        let sign64 = em.next_tmp();
+                        let sign_bit = em.next_tmp();
+                        let exp_raw = em.next_tmp();
+                        let exp = em.next_tmp();
+                        let mant = em.next_tmp();
+                        let is_exp0 = em.next_tmp();
+                        let is_mant0 = em.next_tmp();
+                        let is_inf = em.next_tmp();
+                        let norm_exp = em.next_tmp();
+                        let non0_exp = em.next_tmp();
+                        let lz = em.next_tmp();
+                        let sub_exp = em.next_tmp();
+                        let exp0_exp = em.next_tmp();
+                        let final_exp = em.next_tmp();
+                        let combined = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {sign64} = lshr i64 {sv}, 48");
+                        let _ = writeln!(em.ir, "  {sign_bit} = and i64 {sign64}, 32768");
+                        let _ = writeln!(em.ir, "  {exp_raw} = lshr i64 {sv}, 52");
+                        let _ = writeln!(em.ir, "  {exp} = and i64 {exp_raw}, 2047");
+                        let _ = writeln!(em.ir, "  {mant} = and i64 {sv}, 4503599627370495");
+                        let _ = writeln!(em.ir, "  {is_exp0} = icmp eq i64 {exp}, 0");
+                        let _ = writeln!(em.ir, "  {is_mant0} = icmp eq i64 {mant}, 0");
+                        let _ = writeln!(em.ir, "  {is_inf} = icmp eq i64 {exp}, 2047");
+                        let _ = writeln!(em.ir, "  {norm_exp} = add i64 {exp}, 15360");
+                        let _ = writeln!(em.ir, "  {non0_exp} = select i1 {is_inf}, i64 32767, i64 {norm_exp}");
+                        let _ = writeln!(em.ir, "  {lz} = call i64 @llvm.ctlz.i64(i64 {mant}, i1 false)");
+                        let _ = writeln!(em.ir, "  {sub_exp} = sub i64 15372, {lz}");
+                        let _ = writeln!(em.ir, "  {exp0_exp} = select i1 {is_mant0}, i64 0, i64 {sub_exp}");
+                        let _ = writeln!(em.ir, "  {final_exp} = select i1 {is_exp0}, i64 {exp0_exp}, i64 {non0_exp}");
+                        let _ = writeln!(em.ir, "  {combined} = or i64 {sign_bit}, {final_exp}");
+                        let _ = writeln!(em.ir, "  {} = trunc i64 {combined} to i16", val_name(dst));
                     }
                 }
                 X86Op::X87SiToF64 { src_w, src } => {
@@ -4579,7 +4748,13 @@ fn emit_ir_impl(
                                         let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
                                         let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
                                         let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
-                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                        if let Some(anchor_base) = em.rip_anchor_base {
+                                            let delta = site.landing_pad_va.wrapping_sub(anchor_base) as i64;
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %rip_anchor, {delta}");
+                                        } else {
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %image_slide, {}", site.landing_pad_va as i64);
+                                        }
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 %eh_rip_{eh_tag}) [ \"deopt\"(i64 0) ]");
                                         let _ = writeln!(lp, "  unreachable");
                                     } else {
                                         let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
@@ -4623,7 +4798,13 @@ fn emit_ir_impl(
                                     let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
                                     let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
                                     let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
-                                    let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                    if let Some(anchor_base) = em.rip_anchor_base {
+                                            let delta = site.landing_pad_va.wrapping_sub(anchor_base) as i64;
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %rip_anchor, {delta}");
+                                        } else {
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %image_slide, {}", site.landing_pad_va as i64);
+                                        }
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 %eh_rip_{eh_tag}) [ \"deopt\"(i64 0) ]");
                                     let _ = writeln!(lp, "  unreachable");
                                 } else {
                                     let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
@@ -4753,7 +4934,13 @@ fn emit_ir_impl(
                                         let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
                                         let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
                                         let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
-                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                        if let Some(anchor_base) = em.rip_anchor_base {
+                                            let delta = site.landing_pad_va.wrapping_sub(anchor_base) as i64;
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %rip_anchor, {delta}");
+                                        } else {
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %image_slide, {}", site.landing_pad_va as i64);
+                                        }
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 %eh_rip_{eh_tag}) [ \"deopt\"(i64 0) ]");
                                         let _ = writeln!(lp, "  unreachable");
                                     } else {
                                         let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
@@ -4930,7 +5117,13 @@ fn emit_ir_impl(
                                         let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
                                         let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
                                         let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
-                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 {}) [ \"deopt\"(i64 0) ]", site.landing_pad_va);
+                                        if let Some(anchor_base) = em.rip_anchor_base {
+                                            let delta = site.landing_pad_va.wrapping_sub(anchor_base) as i64;
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %rip_anchor, {delta}");
+                                        } else {
+                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %image_slide, {}", site.landing_pad_va as i64);
+                                        }
+                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 %eh_rip_{eh_tag}) [ \"deopt\"(i64 0) ]");
                                         let _ = writeln!(lp, "  unreachable");
                                     } else {
                                         let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
@@ -5141,7 +5334,12 @@ fn emit_ir_impl(
         }
         match &b.term {
             Terminator::Jump(t) => {
-                let _ = writeln!(em.ir, "  br label %{}", bb_name(*t));
+                let loop_md = if barrier_capped_backedges.contains(&(b.id, *t)) {
+                    ", !llvm.loop !96"
+                } else {
+                    ""
+                };
+                let _ = writeln!(em.ir, "  br label %{}{loop_md}", bb_name(*t));
             }
             Terminator::CondBranch {
                 cond,
@@ -5150,9 +5348,16 @@ fn emit_ir_impl(
             } => {
                 let c1 = em.next_tmp();
                 let _ = writeln!(em.ir, "  {c1} = icmp ne i8 {}, 0", val_name(*cond));
+                let loop_md = if barrier_capped_backedges.contains(&(b.id, *then_bb))
+                    || barrier_capped_backedges.contains(&(b.id, *else_bb))
+                {
+                    ", !llvm.loop !96"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     em.ir,
-                    "  br i1 {c1}, label %{}, label %{}",
+                    "  br i1 {c1}, label %{}, label %{}{loop_md}",
                     bb_name(*then_bb),
                     bb_name(*else_bb)
                 );
@@ -5256,7 +5461,14 @@ fn emit_ir_impl(
                 }
             },
             Terminator::Deopt { target_rip, deopt } => {
-                let tr = val_name(*target_rip);
+                // Unknown #158: `Terminator::Deopt` targets are compile-time unslid VAs
+                // (`deopt.guest_rip`); slide them by `%image_slide` so ASLR-relocated
+                // modules return a valid runtime RIP to the JIT/deopt unwinder.
+                let tr = if deopt.guest_rip != 0 {
+                    em.emit_rip_va(deopt.guest_rip)
+                } else {
+                    val_name(*target_rip)
+                };
                 em.emit_deopt_call(&tr, deopt);
                 let _ = writeln!(em.ir, "  unreachable");
             }
@@ -5317,7 +5529,7 @@ fn emit_ir_impl(
             let _ = writeln!(em.ir, "{decl}");
         }
         let _ = writeln!(em.ir, "\nattributes #0 = {{ nounwind uwtable }}\nattributes #1 = {{ cold noreturn }}");
-        let _ = writeln!(em.ir, "!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
+        let _ = writeln!(em.ir, "!95 = !{{!\"llvm.loop.unroll.disable\"}}\n!96 = distinct !{{!96, !95}}\n!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
     }
 
     Ok((em.ir, em.needed_intrinsics, em.needs_deopt_decl))
@@ -6671,5 +6883,105 @@ Between calls:
         let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v44_sse_lock");
         let dis = disassemble_coff(&obj, "v44_sse_lock");
         assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn v45_unknown158_deopt_and_div_trap_apply_aslr_image_slide() {
+        // 1. Entry-instruction deopt (`fninit` = db e3; ret) — same pattern as `fpreset` in zstd.exe.
+        let code_deopt: &[u8] = &[0xdb, 0xe3, 0xc3];
+        let mut func = lift_function("v45_fpreset_deopt", 0x140114570, code_deopt, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "v45_fpreset_deopt", &opts, false).expect("emit");
+        assert!(
+            ir.contains("%image_slide = load i64"),
+            "Terminator::Deopt must count toward rip_rel_count and load %image_slide:
+{ir}"
+        );
+        assert!(
+            ir.contains("add i64 %image_slide, 5369841008") || ir.contains("add i64 %rip_anchor"),
+            "Terminator::Deopt must slide guest_rip (0x140114570 = 5369841008) by %image_slide:
+{ir}"
+        );
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v45_fpreset_deopt");
+        let dis = disassemble_coff(&obj, "#v45_fpreset_deopt");
+        assert_zero_forbidden_ec_regs(&dis);
+
+        // 2. Integer `div rcx` (#DE trap path) must also load %image_slide and slide guest_rip.
+        let code_div: &[u8] = &[0x48, 0xf7, 0xf1, 0xc3]; // div rcx; ret
+        let mut func_div = lift_function("v45_div_slide", 0x140020000, code_div, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func_div, &TsoConfig::default());
+        let (ir_div, _, _) = emit_guest_context_function_ir(&func_div, "v45_div_slide", &opts, false).expect("emit div");
+        assert!(
+            ir_div.contains("%image_slide = load i64"),
+            "X86Op::Div #DE trap must count toward rip_rel_count and load %image_slide:
+{ir_div}"
+        );
+        assert!(
+            ir_div.contains("add i64 %image_slide, 5368840192") || ir_div.contains("add i64 %rip_anchor"),
+            "X86Op::Div #DE trap must slide guest_rip (0x140020000 = 5368840192):
+{ir_div}"
+        );
+        let obj_div = compile_ir_to_arm64ec_obj(&ir_div, &opts).expect("compile v45_div_slide");
+        let dis_div = disassemble_coff(&obj_div, "#v45_div_slide");
+        assert_zero_forbidden_ec_regs(&dis_div);
+    }
+
+    #[test]
+    fn v45_phase_a2_fstp_ext80_and_direct_tail_jump_compile_clean_arm64ec() {
+        // 1. `fld qword ptr [rcx]; fstp tbyte ptr [rdx]; ret` (closes __mingw_pformat fallback)
+        let code_x87: &[u8] = &[
+            0xdd, 0x01, // fld qword ptr [rcx]
+            0xdb, 0x3a, // fstp tbyte ptr [rdx]
+            0xc3,       // ret
+        ];
+        let mut func = lift_function("v45_fstp_ext80", 0x1401179a0, code_x87, &LiftConfig::default()).expect("lift");
+        assert!(!func.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Deopt { .. })), "fstp m80fp must not emit Terminator::Deopt");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "v45_fstp_ext80", &opts, false).expect("emit fstp");
+        assert!(ir.contains("llvm.ctlz.i64"), "ext80 conversion must handle subnormals via llvm.ctlz.i64:
+{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v45_fstp_ext80");
+        let dis = disassemble_coff(&obj, "#v45_fstp_ext80");
+        assert_zero_forbidden_ec_regs(&dis);
+
+        // 2. Direct sibling tail-call `jmp +0x1000` (outside function body) -> TailJump with zero Deopt
+        let code_tail: &[u8] = &[0xe9, 0xfb, 0x0f, 0x00, 0x00]; // jmp 0x1400b72a0
+        let mut func_t = lift_function("v45_sibling_tail", 0x1400b62a0, code_tail, &LiftConfig::default()).expect("lift");
+        assert!(!func_t.blocks.iter().any(|b| matches!(b.term, aot_x86_ir::Terminator::Deopt { .. })), "direct sibling tail-call must emit TailJump, not Deopt");
+        passes::run_default_pipeline(&mut func_t, &TsoConfig::default());
+        let (ir_t, _, _) = emit_guest_context_function_ir(&func_t, "v45_sibling_tail", &opts, false).expect("emit tail");
+        assert!(ir_t.contains("%image_slide") || ir_t.contains("%rip_anchor"), "direct TailJump must slide target VA:
+{ir_t}");
+        let obj_t = compile_ir_to_arm64ec_obj(&ir_t, &opts).expect("compile v45_sibling_tail");
+        let dis_t = disassemble_coff(&obj_t, "#v45_sibling_tail");
+        assert_zero_forbidden_ec_regs(&dis_t);
+    }
+
+    #[test]
+    fn v45_phase_a3_barrier_heavy_loop_disables_unroll_without_force_count() {
+        // Loop with >= 4 TSO barriers (4 unaligned heap stores in a loop) must attach
+        // `!llvm.loop !96` with `llvm.loop.unroll.disable` (Unknown #159: NEVER `unroll.count`!).
+        let code: &[u8] = &[
+            // loop:
+            0x48, 0x89, 0x41, 0x01, // mov [rcx+1], rax
+            0x48, 0x89, 0x41, 0x09, // mov [rcx+9], rax
+            0x48, 0x89, 0x41, 0x11, // mov [rcx+17], rax
+            0x48, 0x89, 0x41, 0x19, // mov [rcx+25], rax
+            0x48, 0xff, 0xca,       // dec rdx
+            0x75, 0xeb,             // jnz loop
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("v45_barrier_loop", 0x14003be10, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "v45_barrier_loop", &opts, false).expect("emit");
+        assert!(ir.contains("!llvm.loop !96"), "barrier-heavy loop must attach !llvm.loop !96:
+{ir}");
+        assert!(ir.contains("llvm.loop.unroll.disable"), "metadata must use llvm.loop.unroll.disable:
+{ir}");
+        assert!(!ir.contains("llvm.loop.unroll.count"), "Unknown #159: must NOT emit force-unroll llvm.loop.unroll.count:
+{ir}");
     }
 }

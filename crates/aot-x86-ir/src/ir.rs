@@ -780,6 +780,10 @@ pub enum X86Op {
     X87F32ToF64(ValueId),
     /// Phase 5.3: `FST`/`FSTP m32fp` (`double` bits in `W64` -> `float` bits in `W32`).
     X87F64ToF32(ValueId),
+    /// Phase A2: `FSTP m80fp` (`double` bits in `W64` -> 64-bit x87 ext80 significand).
+    X87F64ToExt80Sig(ValueId),
+    /// Phase A2: `FSTP m80fp` (`double` bits in `W64` -> 16-bit x87 ext80 sign+exponent).
+    X87F64ToExt80Exp(ValueId),
     /// Phase 5.3: `FILD m16/m32/m64` (signed integer -> `double` bits in `W64`).
     X87SiToF64 {
         src_w: Width,
@@ -864,6 +868,8 @@ impl X86Inst {
             | X86Op::X87UnaryF64 { src, .. }
             | X86Op::X87F32ToF64(src)
             | X86Op::X87F64ToF32(src)
+            | X86Op::X87F64ToExt80Sig(src)
+            | X86Op::X87F64ToExt80Exp(src)
             | X86Op::X87SiToF64 { src, .. }
             | X86Op::X87F64ToSi { src, .. } => {
                 out.push(*src);
@@ -1074,6 +1080,8 @@ impl X86Inst {
             | X86Op::X87UnaryF64 { src, .. }
             | X86Op::X87F32ToF64(src)
             | X86Op::X87F64ToF32(src)
+            | X86Op::X87F64ToExt80Sig(src)
+            | X86Op::X87F64ToExt80Exp(src)
             | X86Op::X87SiToF64 { src, .. }
             | X86Op::X87F64ToSi { src, .. } => {
                 f(src);

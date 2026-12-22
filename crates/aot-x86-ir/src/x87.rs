@@ -133,7 +133,7 @@ pub fn classify_x87_insn(inst: &Instruction) -> X87InsnKind {
             }
         }
         Fstp => {
-            if is_ext80_memory(inst) {
+            if inst.memory_size() == MemorySize::Bcd {
                 return X87InsnKind::ColdDeopt(X87DeoptReason::Ext80Tbyte);
             }
             let min_d = if inst.op_kind(0) == OpKind::Register {

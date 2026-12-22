@@ -39,6 +39,7 @@ pub struct PdataRaw {
     pub chain_parent_beg: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct FunctionSpanSet {
     pub root_rva: u32,
     pub spans: Vec<(u32, u32)>,

@@ -1973,11 +1973,44 @@ pub fn lift_function_with_rodata(
                         if let Some(&tbb) = rip_to_bb.get(&target) {
                             term = Some(Terminator::Jump(tbb));
                         } else {
-                            let tv = builder.emit_const(Width::W64, target, rip);
-                            let deopt = builder.snapshot_deopt(target);
-                            term = Some(Terminator::Deopt {
+                            // Phase A2: Direct sibling tail-call (`jmp out_of_fn_va`).
+                            // Emit a RIP-relative LEA (adds `%image_slide` under ASLR) and
+                            // exit cleanly via `Terminator::TailJump` (flushes live GPRs +
+                            // written XMMs, stores slid `target_rip` to `%state->rip`, returns)
+                            // without requiring `--v2-deopt` or host stackmap unwind.
+                            let tv = builder
+                                .emit(
+                                    Some(Width::W64),
+                                    false,
+                                    X86Op::Lea(AddrExpr {
+                                        base: None,
+                                        index: None,
+                                        disp: target as i64,
+                                        seg_gs: false,
+                                        rip_rel: true,
+                                    }),
+                                    rip,
+                                )
+                                .0
+                                .expect("lea dst");
+                            let out_gprs: Vec<(Gpr, ValueId)> = Gpr::ALL
+                                .iter()
+                                .filter_map(|&g| builder.cur_gpr.get(&g).copied().map(|v| (g, v)))
+                                .collect();
+                            let out_xmms: Vec<(Xmm, ValueId)> = Xmm::ALL
+                                .iter()
+                                .filter_map(|&x| {
+                                    if builder.written_xmms.contains(&x) {
+                                        Some((x, builder.cur_xmm[&x]))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            term = Some(Terminator::TailJump {
                                 target_rip: tv,
-                                deopt,
+                                out_gprs,
+                                out_xmms,
                             });
                         }
                     } else if let Some(sw) = switches.get(&rip) {
@@ -3851,6 +3884,48 @@ pub fn lift_function_with_rodata(
                 }
                 Mnemonic::Fst | Mnemonic::Fstp => {
                     if crate::x87::is_ext80_memory(inst) {
+                        if m == Mnemonic::Fstp
+                            && inst.memory_size() == iced_x86::MemorySize::Float80
+                            && !builder.cur_x87.is_empty()
+                        {
+                            let top = builder.cur_x87.remove(0);
+                            let (addr_lo, prov) = builder.build_mem_addr(inst)?;
+                            let mut addr_hi = addr_lo.clone();
+                            addr_hi.disp = addr_hi.disp.wrapping_add(8);
+                            let sig = builder
+                                .emit(Some(Width::W64), false, X86Op::X87F64ToExt80Sig(top), rip)
+                                .0
+                                .unwrap();
+                            let exp = builder
+                                .emit(Some(Width::W16), false, X86Op::X87F64ToExt80Exp(top), rip)
+                                .0
+                                .unwrap();
+                            builder.emit(
+                                None,
+                                false,
+                                X86Op::Store {
+                                    ty: MemType::I64,
+                                    addr: addr_lo,
+                                    val: sig,
+                                    prov,
+                                    order: MemOrder::TsoRelease,
+                                },
+                                rip,
+                            );
+                            builder.emit(
+                                None,
+                                false,
+                                X86Op::Store {
+                                    ty: MemType::I16,
+                                    addr: addr_hi,
+                                    val: exp,
+                                    prov,
+                                    order: MemOrder::TsoRelease,
+                                },
+                                rip,
+                            );
+                            continue;
+                        }
                         if builder.cur_x87.is_empty() {
                             let tv = builder.emit_const(Width::W64, rip, rip);
                             let deopt = builder.snapshot_deopt(rip);
