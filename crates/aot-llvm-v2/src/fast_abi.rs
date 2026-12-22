@@ -142,6 +142,84 @@ impl V2FastCallee {
 }
 
 /// Single-function `V2FastCallee` check (used by unit tests and leaf helpers).
+
+/// Checkpoint v49 (P0.2): Exact reason a lifted v2 function was excluded from `_v2fast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum V2FastRejectReason {
+    /// Entry-flag dependence (`X86Op::EntryFlags`).
+    EntryFlags,
+    /// Function contains `Terminator::TailJump` (incompatible with `V2FastInner`).
+    HasTailJump,
+    /// Function has no `Terminator::Ret` (noreturn / deopt-only).
+    NoRet,
+    /// Function emits `@__c86_deopt_exit` (`Div`, `DeoptExit`, or `Terminator::Deopt`) —
+    /// Unknown #164: `_v2fast` elides guest return-address pushes and `"deopt"` bundles.
+    HasDeopt,
+    /// Live-in GPR count exceeds the ARM64 fastcc budget (11 with `%state`, 12 without).
+    InGprsOverflow,
+    /// Live-in XMM count exceeds 8.
+    InXmmsOverflow,
+    /// Modified-out GPR count exceeds 8 (ARM64 fastcc return budget, Unknown #122).
+    OutGprsOverflow,
+    /// Modified-out XMM count exceeds 8.
+    OutXmmsOverflow,
+}
+
+impl V2FastRejectReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::EntryFlags => "entry_flags",
+            Self::HasTailJump => "tail_jump",
+            Self::NoRet => "no_ret",
+            Self::HasDeopt => "has_deopt",
+            Self::InGprsOverflow => "in_gprs>cap",
+            Self::InXmmsOverflow => "in_xmms>8",
+            Self::OutGprsOverflow => "out_gprs>8",
+            Self::OutXmmsOverflow => "out_xmms>8",
+        }
+    }
+}
+
+/// Checkpoint v49 (P0.2): Aggregated `_v2fast` acceptance & rejection-reason histogram.
+#[derive(Debug, Clone, Default)]
+pub struct V2FastStats {
+    pub accepted: usize,
+    pub rejected: BTreeMap<V2FastRejectReason, usize>,
+}
+
+impl V2FastStats {
+    pub fn record_reject(&mut self, reason: V2FastRejectReason) {
+        *self.rejected.entry(reason).or_insert(0) += 1;
+    }
+
+    pub fn merge_rejects(&mut self, other: &BTreeMap<V2FastRejectReason, usize>) {
+        for (&r, &c) in other {
+            *self.rejected.entry(r).or_insert(0) += c;
+        }
+    }
+
+    pub fn format_summary(&self) -> String {
+        let total = self.accepted + self.rejected.values().sum::<usize>();
+        let pct = if total > 0 {
+            (self.accepted as f64) * 100.0 / (total as f64)
+        } else {
+            0.0
+        };
+        let parts: Vec<String> = self
+            .rejected
+            .iter()
+            .map(|(r, c)| format!("{}={c}", r.label()))
+            .collect();
+        format!(
+            "{}/{} accepted ({:.1}%); rejected: [{}]",
+            self.accepted,
+            total,
+            pct,
+            parts.join(", ")
+        )
+    }
+}
+
 pub fn analyze_v2_fast_callee(func: &X86Function, sym: &str) -> Option<V2FastCallee> {
     let mut map = build_v2_fast_callees(&[(func.entry_rip, sym, func)]);
     map.remove(&func.entry_rip)
@@ -1046,6 +1124,18 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
     sym: impl Into<String>,
     allocators: &AllocatorSet,
 ) -> Option<FnSummary> {
+    summarize_v2_fast_callee_with_reason(func, sym, allocators, true).ok()
+}
+
+/// Checkpoint v49 (P0.2/P2.3): Extracts `FnSummary` or the exact `V2FastRejectReason`.
+/// When `aggressive_interproc` is `false`, skips expensive per-callsite alignment and
+/// private-parameter provenance extraction (P2.3).
+pub fn summarize_v2_fast_callee_with_reason<'a>(
+    func: &'a X86Function,
+    sym: impl Into<String>,
+    allocators: &AllocatorSet,
+    aggressive_interproc: bool,
+) -> Result<FnSummary, V2FastRejectReason> {
     let sym = sym.into();
     let mut has_ret = false;
     let mut has_deopt = false;
@@ -1068,7 +1158,7 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
                 defs.insert(dst, DefKind::Inst(&inst.op));
             }
             match &inst.op {
-                X86Op::EntryFlags => return None,
+                X86Op::EntryFlags => return Err(V2FastRejectReason::EntryFlags),
                 X86Op::EntryGpr(g) => {
                     all_entry_gprs.insert(*g);
                 }
@@ -1124,13 +1214,13 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
                 // EmitMode::V2FastInner unconditionally rejects Terminator::TailJump;
                 // mixed Ret+TailJump functions must stay GuestContext so callers never
                 // emit undefined direct references to `#..._v2`.
-                return None;
+                return Err(V2FastRejectReason::HasTailJump);
             }
             _ => {}
         }
     }
     if !has_ret {
-        return None;
+        return Err(V2FastRejectReason::NoRet);
     }
 
     // Unknown #130: Identify provably unchanged entry-block callee-saved stack slots.
@@ -1380,11 +1470,17 @@ pub fn summarize_v2_fast_callee_with_allocs<'a>(
         }
     }
     let guest_bytes = max_rip.saturating_sub(min_rip).saturating_add(16).min(u32::MAX as u64) as u32;
-    let local_align_map = align_provenance::analyze_with_params(func, &BTreeMap::new(), allocators);
-    let call_arg_aligns = align_provenance::extract_call_arg_aligns(func, &local_align_map);
-    let lea_taken_vas = align_provenance::extract_lea_taken_vas(func);
-    let call_arg_private = extract_call_arg_private(func);
-    Some(FnSummary {
+    let (call_arg_aligns, lea_taken_vas, call_arg_private) = if aggressive_interproc {
+        let local_align_map = align_provenance::analyze_with_params(func, &BTreeMap::new(), allocators);
+        (
+            align_provenance::extract_call_arg_aligns(func, &local_align_map),
+            align_provenance::extract_lea_taken_vas(func),
+            extract_call_arg_private(func),
+        )
+    } else {
+        (Vec::new(), BTreeSet::new(), Vec::new())
+    };
+    Ok(FnSummary {
         sym,
         guest_page_start,
         guest_page_end,
@@ -1962,8 +2058,31 @@ pub fn build_v2_fast_callees_from_summaries_full(
     external_roots: &BTreeSet<u64>,
     inline_memop_targets: &BTreeSet<u64>,
 ) -> BTreeMap<u64, V2FastCallee> {
+    build_v2_fast_callees_with_stats(summaries, external_roots, inline_memop_targets, true).0
+}
 
-    let mut active: BTreeSet<u64> = summaries.keys().copied().collect();
+/// Checkpoint v49 (Unknown #164 + P0.2 + P2.3): Builds the `_v2fast` callee map while
+/// recording exact rejection reasons and unconditionally excluding `has_deopt` callees.
+pub fn build_v2_fast_callees_with_stats(
+    summaries: BTreeMap<u64, FnSummary>,
+    external_roots: &BTreeSet<u64>,
+    inline_memop_targets: &BTreeSet<u64>,
+    compute_param_aligns: bool,
+) -> (BTreeMap<u64, V2FastCallee>, V2FastStats) {
+    let mut stats = V2FastStats::default();
+    let mut active: BTreeSet<u64> = BTreeSet::new();
+    for (&va, s) in &summaries {
+        // Unknown #164: A `_v2fast` callee CANNOT emit `@__c86_deopt_exit`. `_v2fast`
+        // callsites elide the guest return-address push (`[rsp]`) and omit LLVM
+        // `"deopt"` operand bundles; if a `_v2fast` callee deopts, outer `_v2fast`
+        // frames are unwound without register reconstruction and `[rsp]` holds stale
+        // garbage when the JIT executes `retq`.
+        if s.has_deopt {
+            stats.record_reject(V2FastRejectReason::HasDeopt);
+        } else {
+            active.insert(va);
+        }
+    }
 
     loop {
         // Compute monotone fixpoint of (needs_state, mod_gprs, mod_xmms, need_gprs, need_xmms)
@@ -2167,21 +2286,31 @@ pub fn build_v2_fast_callees_from_summaries_full(
             }
         }
 
-        // Prune any function that exceeds the ARM64 fastcc 8-register budget.
-        let mut to_remove: Vec<u64> = Vec::new();
+        // Prune any function that exceeds the ARM64 fastcc register budget.
+        let mut to_remove: Vec<(u64, V2FastRejectReason)> = Vec::new();
         for &va in &active {
-            let max_in_gprs = if needs_state[&va] { 11 } else { 12 }; // Phase C4: widen input GPR cap (outputs remain <=8 for Unknown #122)
-            if need_gprs[&va].len() > max_in_gprs
-                || need_xmms[&va].len() > 8
-                || mod_gprs[&va].len() > 8
-                || mod_xmms[&va].len() > 8
-            {
-                to_remove.push(va);
+            let max_in_gprs = 16; // Checkpoint v49 (P1.1): fastcc passes >8 integer args on host stack; outputs remain <=8 for Unknown #122
+            let reason = if mod_gprs[&va].len() > 8 {
+                Some(V2FastRejectReason::OutGprsOverflow)
+            } else if need_gprs[&va].len() > max_in_gprs {
+                Some(V2FastRejectReason::InGprsOverflow)
+            } else if need_xmms[&va].len() > 8 { // v49 empirical finding: >8 XMM fastcc args spill 128B+ Q-regs on host stack (+85% .text bloat on AIO)
+                Some(V2FastRejectReason::InXmmsOverflow)
+            } else if mod_xmms[&va].len() > 8 {
+                Some(V2FastRejectReason::OutXmmsOverflow)
+            } else {
+                None
+            };
+            if let Some(r) = reason {
+                to_remove.push((va, r));
             }
         }
         if to_remove.is_empty() {
-            let mut param_align_map =
-                compute_interproc_param_aligns(&summaries, &active, &need_gprs, external_roots);
+            let mut param_align_map = if compute_param_aligns {
+                compute_interproc_param_aligns(&summaries, &active, &need_gprs, external_roots)
+            } else {
+                BTreeMap::new()
+            };
             let mut result = BTreeMap::new();
             for &va in &active {
                 let s = &summaries[&va];
@@ -2203,10 +2332,12 @@ pub fn build_v2_fast_callees_from_summaries_full(
                     },
                 );
             }
-            return result;
+            stats.accepted = result.len();
+            return (result, stats);
         }
-        for va in to_remove {
+        for (va, reason) in to_remove {
             active.remove(&va);
+            stats.record_reject(reason);
         }
     }
 }
@@ -2478,7 +2609,8 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert(0x140020000, sum);
         let fast = build_v2_fast_callees_from_summaries(map);
-        assert!(fast[&0x140020000].needs_state, "V2FastCallee with Div must have needs_state=true");
+        // Unknown #164: has_deopt functions are excluded from _v2fast unconditionally.
+        assert!(!fast.contains_key(&0x140020000), "Unknown #164: has_deopt function must stay GuestContext");
     }
 
     #[test]
@@ -2560,5 +2692,36 @@ mod tests {
         let sig = analyze_v2_fast_callee(&func, "sum10").expect("10-GPR input leaf should now be _v2fast eligible under Phase C4!");
         assert!(sig.entry_gprs.len() >= 10, "expected >=10 entry GPRs (10 inputs + rsp): {:?}", sig.entry_gprs);
         assert!(sig.is_cross_shard_eligible(), "1-GPR output must remain cross-shard eligible");
+    }
+
+    #[test]
+    fn v49_u164_has_deopt_callee_excluded_from_v2fast() {
+        // Function with `div rcx` (has_deopt=true) must be excluded from `_v2fast`
+        // unconditionally (Unknown #164) and recorded as V2FastRejectReason::HasDeopt.
+        let code: &[u8] = &[
+            0x48, 0x89, 0xC8, // mov rax, rcx
+            0x31, 0xD2,       // xor edx, edx
+            0x48, 0xF7, 0xF1, // div rcx
+            0xC3,             // ret
+        ];
+        let mut func = aot_x86_ir::lift::lift_function("div_fn", 0x14000_9000, code, &LiftConfig::default())
+            .expect("lift div_fn");
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let sum = summarize_v2_fast_callee(&func, "div_fn").expect("summary should still be extracted");
+        assert!(sum.has_deopt, "div_fn must have has_deopt=true");
+        let mut summaries = BTreeMap::new();
+        summaries.insert(func.entry_rip, sum);
+        let (fast, stats) = build_v2_fast_callees_with_stats(
+            summaries,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        assert!(
+            !fast.contains_key(&func.entry_rip),
+            "Unknown #164: has_deopt function must NEVER be promoted to _v2fast"
+        );
+        assert_eq!(stats.accepted, 0);
+        assert_eq!(stats.rejected.get(&V2FastRejectReason::HasDeopt).copied(), Some(1));
     }
 }

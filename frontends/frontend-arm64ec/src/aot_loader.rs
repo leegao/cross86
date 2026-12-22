@@ -1875,12 +1875,19 @@ enum DispatchTarget {
     V2Shape { trampoline: u64, body_fn: u64 },
 }
 
+/// Matches `aot_cfg::abi_shape::C86_META_FLAG_HAS_DEOPT` (`1 << 2`).
+/// Entries with this bit may invoke `@__c86_deopt_exit` and MUST NEVER be cached in
+/// `@c86_ic_cache` (Unknown #165), because `@__c86_ext_call`'s IC fast-path does not
+/// establish a new `thunk_sp` deopt boundary.
+const C86_META_FLAG_HAS_DEOPT: u8 = 1 << 2;
+
 enum LookupResult {
     Hit {
         target: DispatchTarget,
         image_slide: u64,
         smc_epoch_ptr: u64,
         ic_cache_addr: u64,
+        has_deopt: bool,
     },
     /// Module is registered, but either has no `.aot.dll` or this RIP has no valid native entry.
     MissInKnownModule,
@@ -1889,7 +1896,7 @@ enum LookupResult {
 }
 
 #[inline]
-fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<DispatchTarget> {
+fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<(DispatchTarget, bool)> {
     let use_st_rva = if !is_multi_threaded() {
         m.st_rvas
             .as_ref()
@@ -1902,11 +1909,12 @@ fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<DispatchTarget> {
         C86MetaTable::V1 { entries_ptr } => {
             let e = unsafe { entries_ptr.add(idx).read() };
             if (e.flags & AOT_FLAG_NATIVE_BODY) != 0 && e.aot_fn != 0 {
+                let has_deopt = m.deopt_table.is_some();
                 if let Some(st_rva) = use_st_rva {
                     AOT_ST_DISPATCH_HITS.fetch_add(1, Ordering::Relaxed);
-                    Some(DispatchTarget::V1Direct(m.dll_base.wrapping_add(st_rva as u64)))
+                    Some((DispatchTarget::V1Direct(m.dll_base.wrapping_add(st_rva as u64)), has_deopt))
                 } else {
-                    Some(DispatchTarget::V1Direct(e.aot_fn))
+                    Some((DispatchTarget::V1Direct(e.aot_fn), has_deopt))
                 }
             } else {
                 None
@@ -1925,22 +1933,26 @@ fn resolve_entry(m: &AotModuleState, idx: usize) -> Option<DispatchTarget> {
             if tramp == 0 {
                 return None;
             }
+            let has_deopt = (e.flags & C86_META_FLAG_HAS_DEOPT) != 0;
             let body_rva = if let Some(st_rva) = use_st_rva {
                 AOT_ST_DISPATCH_HITS.fetch_add(1, Ordering::Relaxed);
                 st_rva
             } else {
                 e.aot_body_rva
             };
-            Some(DispatchTarget::V2Shape {
-                trampoline: tramp,
-                body_fn: dll_base.wrapping_add(body_rva as u64),
-            })
+            Some((
+                DispatchTarget::V2Shape {
+                    trampoline: tramp,
+                    body_fn: dll_base.wrapping_add(body_rva as u64),
+                },
+                has_deopt,
+            ))
         }
     }
 }
 
 #[inline]
-fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(DispatchTarget, u64, u64)> {
+fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(DispatchTarget, u64, u64, bool)> {
     if guest_rip < m.guest_base || guest_rip >= m.guest_base.saturating_add(m.guest_size) {
         return None;
     }
@@ -1953,9 +1965,9 @@ fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(DispatchTarge
     if cached != 0 && (cached as u32) == rva {
         let idx = ((cached >> 32) as usize).wrapping_sub(1);
         if idx < m.entry_count && !is_entry_invalid(m, idx) {
-            if let Some(target) = resolve_entry(m, idx) {
+            if let Some((target, has_deopt)) = resolve_entry(m, idx) {
                 AOT_FAST_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-                return Some((target, m.image_slide, smc_epoch_ptr));
+                return Some((target, m.image_slide, smc_epoch_ptr, has_deopt));
             }
         }
     }
@@ -1974,10 +1986,10 @@ fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(DispatchTarge
     if is_entry_invalid(m, idx) {
         return None;
     }
-    let target = resolve_entry(m, idx)?;
+    let (target, has_deopt) = resolve_entry(m, idx)?;
     let packed = (rva as u64) | (((idx + 1) as u64) << 32);
     m.fast_cache[slot_idx].store(packed, Ordering::Release);
-    Some((target, m.image_slide, smc_epoch_ptr))
+    Some((target, m.image_slide, smc_epoch_ptr, has_deopt))
 }
 
 #[inline]
@@ -1992,11 +2004,12 @@ fn lookup_aot_fn(guest_rip: u64) -> LookupResult {
         if guest_rip >= slot.guest_base && guest_rip < slot.guest_end {
             return match slot.aot {
                 Some(ref m) => match lookup_in_module(m, guest_rip) {
-                    Some((target, image_slide, smc_epoch_ptr)) => LookupResult::Hit {
+                    Some((target, image_slide, smc_epoch_ptr, has_deopt)) => LookupResult::Hit {
                         target,
                         image_slide,
                         smc_epoch_ptr,
                         ic_cache_addr: m.ic_cache_addr,
+                        has_deopt,
                     },
                     None => LookupResult::MissInKnownModule,
                 },
@@ -3047,6 +3060,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                         image_slide,
                         smc_epoch_ptr,
                         ic_cache_addr,
+                        has_deopt,
                     } = lookup_aot_fn(cur_rip)
                     else {
                         break;
@@ -3071,6 +3085,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                             dump_aot_profile("periodic");
                         }
                     }
+                    let deopts_before = AOT_DEOPT_HITS.load(Ordering::Relaxed);
                     let (ic_tramp, ic_body) = match target {
                         DispatchTarget::V1Direct(fn_ptr) => {
                             unsafe { jit_to_aot_thunk(fn_ptr, st_ptr, thunk_sp_ptr) };
@@ -3082,8 +3097,16 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                         }
                     };
                     drop(anchor_guard);
+                    let did_deopt = AOT_DEOPT_HITS.load(Ordering::Relaxed) != deopts_before;
                     let callee_next_rip = st.next_rip;
-                    let can_cache_ic = ic_cache_addr != 0
+                    // Unknown #165: NEVER cache a `C86_META_FLAG_HAS_DEOPT` entry (or an entry
+                    // that just deopted) in `@c86_ic_cache`. `@__c86_ext_call`'s IC fast-path
+                    // calls the callee directly on the caller's host stack without establishing
+                    // a new `thunk_sp`, so a deopt inside an IC-cached callee unwinds right
+                    // through `@__c86_ext_call` and destroys all outer AOT caller frames.
+                    let can_cache_ic = !has_deopt
+                        && !did_deopt
+                        && ic_cache_addr != 0
                         && smc_epoch_ptr == saved_smc
                         && smc_epoch_ptr != 0
                         && (unsafe { (*(smc_epoch_ptr as *const AtomicU64)).load(Ordering::Relaxed) } as u32) == 0;

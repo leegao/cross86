@@ -21,7 +21,7 @@ pub use dual_st::{
     C86_TSO_MT_FLAG, DualStCandidate, score_function_for_dual_st, select_dual_st_rvas,
 };
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, compute_whole_program_no_escape_gprs, compute_whole_program_param_private_masks, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, FnSummary, V2FastCallee};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, build_v2_fast_callees_with_stats, compute_whole_program_no_escape_gprs, compute_whole_program_param_private_masks, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, summarize_v2_fast_callee_with_reason, FnSummary, V2FastCallee, V2FastRejectReason, V2FastStats};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSD_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -127,15 +127,31 @@ pub enum InlineMemOp {
     Memset,
     Memmove,
     Strlen,
+    Memcmp,
+    Strcmp,
+    Strchr,
+    Memchr,
 }
 
 impl InlineMemOp {
+    fn arity(self) -> u8 {
+        match self {
+            InlineMemOp::Strlen => 1,
+            InlineMemOp::Strcmp | InlineMemOp::Strchr => 2,
+            InlineMemOp::Memcpy | InlineMemOp::Memset | InlineMemOp::Memmove | InlineMemOp::Memcmp | InlineMemOp::Memchr => 3,
+        }
+    }
+
     fn sym_name(self) -> &'static str {
         match self {
             InlineMemOp::Memcpy => "@__c86_inline_memcpy",
             InlineMemOp::Memset => "@__c86_inline_memset",
             InlineMemOp::Memmove => "@__c86_inline_memmove",
             InlineMemOp::Strlen => "@__c86_inline_strlen",
+            InlineMemOp::Memcmp => "@__c86_inline_memcmp",
+            InlineMemOp::Strcmp => "@__c86_inline_strcmp",
+            InlineMemOp::Strchr => "@__c86_inline_strchr",
+            InlineMemOp::Memchr => "@__c86_inline_memchr",
         }
     }
 
@@ -249,6 +265,115 @@ impl InlineMemOp {
                 "  br i1 %z, label %done, label %loop\n",
                 "done:\n",
                 "  ret i64 %i\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Memcmp => concat!(
+                "define internal fastcc i64 @__c86_inline_memcmp(i64 %s1, i64 %s2, i64 %len) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %z = icmp eq i64 %len, 0\n",
+                "  %eq = icmp eq i64 %s1, %s2\n",
+                "  %skip = or i1 %z, %eq\n",
+                "  br i1 %skip, label %ret0, label %loop.pre\n",
+                "loop.pre:\n",
+                "  %p1 = inttoptr i64 %s1 to ptr\n",
+                "  %p2 = inttoptr i64 %s2 to ptr\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %loop.pre ], [ %i1, %next ]\n",
+                "  %q1 = getelementptr inbounds i8, ptr %p1, i64 %i\n",
+                "  %q2 = getelementptr inbounds i8, ptr %p2, i64 %i\n",
+                "  %b1 = load i8, ptr %q1, align 1\n",
+                "  %b2 = load i8, ptr %q2, align 1\n",
+                "  %ne = icmp ne i8 %b1, %b2\n",
+                "  br i1 %ne, label %diff, label %next\n",
+                "next:\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  %cont = icmp ult i64 %i1, %len\n",
+                "  br i1 %cont, label %loop, label %ret0\n",
+                "diff:\n",
+                "  %u1 = zext i8 %b1 to i32\n",
+                "  %u2 = zext i8 %b2 to i32\n",
+                "  %d32 = sub nsw i32 %u1, %u2\n",
+                "  %d64 = zext i32 %d32 to i64\n",
+                "  ret i64 %d64\n",
+                "ret0:\n",
+                "  ret i64 0\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Strcmp => concat!(
+                "define internal fastcc i64 @__c86_inline_strcmp(i64 %s1, i64 %s2) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %p1 = inttoptr i64 %s1 to ptr\n",
+                "  %p2 = inttoptr i64 %s2 to ptr\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]\n",
+                "  %q1 = getelementptr inbounds i8, ptr %p1, i64 %i\n",
+                "  %q2 = getelementptr inbounds i8, ptr %p2, i64 %i\n",
+                "  %b1 = load i8, ptr %q1, align 1\n",
+                "  %b2 = load i8, ptr %q2, align 1\n",
+                "  %ne = icmp ne i8 %b1, %b2\n",
+                "  %nul = icmp eq i8 %b1, 0\n",
+                "  %stop = or i1 %ne, %nul\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  br i1 %stop, label %done, label %loop\n",
+                "done:\n",
+                "  %u1 = zext i8 %b1 to i32\n",
+                "  %u2 = zext i8 %b2 to i32\n",
+                "  %d32 = sub nsw i32 %u1, %u2\n",
+                "  %d64 = zext i32 %d32 to i64\n",
+                "  ret i64 %d64\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Strchr => concat!(
+                "define internal fastcc i64 @__c86_inline_strchr(i64 %s, i64 %c) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %p = inttoptr i64 %s to ptr\n",
+                "  %t = trunc i64 %c to i8\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %entry ], [ %i1, %next ]\n",
+                "  %q = getelementptr inbounds i8, ptr %p, i64 %i\n",
+                "  %b = load i8, ptr %q, align 1\n",
+                "  %hit = icmp eq i8 %b, %t\n",
+                "  br i1 %hit, label %found, label %chk_nul\n",
+                "chk_nul:\n",
+                "  %nul = icmp eq i8 %b, 0\n",
+                "  br i1 %nul, label %not_found, label %next\n",
+                "next:\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  br label %loop\n",
+                "found:\n",
+                "  %res = add i64 %s, %i\n",
+                "  ret i64 %res\n",
+                "not_found:\n",
+                "  ret i64 0\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Memchr => concat!(
+                "define internal fastcc i64 @__c86_inline_memchr(i64 %s, i64 %c, i64 %len) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %z = icmp eq i64 %len, 0\n",
+                "  br i1 %z, label %not_found, label %loop.pre\n",
+                "loop.pre:\n",
+                "  %p = inttoptr i64 %s to ptr\n",
+                "  %t = trunc i64 %c to i8\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %loop.pre ], [ %i1, %next ]\n",
+                "  %q = getelementptr inbounds i8, ptr %p, i64 %i\n",
+                "  %b = load i8, ptr %q, align 1\n",
+                "  %hit = icmp eq i8 %b, %t\n",
+                "  br i1 %hit, label %found, label %next\n",
+                "next:\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  %cont = icmp ult i64 %i1, %len\n",
+                "  br i1 %cont, label %loop, label %not_found\n",
+                "found:\n",
+                "  %res = add i64 %s, %i\n",
+                "  ret i64 %res\n",
+                "not_found:\n",
+                "  ret i64 0\n",
                 "}\n",
             ).to_string(),
         }
@@ -510,6 +635,107 @@ fn find_rcpc3_pairs(
         i += 1;
     }
     (starts, skips)
+}
+
+
+/// Checkpoint v49 (P0.6): Optimistic fixed-point analysis proving which `i64`
+/// `ValueId`s are guaranteed to have zero upper 32 bits (`val <= u32::MAX`).
+/// Allows `X86Op::Zext(W64, Trunc(W32, x))` to lower directly to `add i64 x, 0`
+/// instead of a redundant `trunc` + `zext` (`mov wN, wN`) across loop phis.
+fn compute_known_zero_upper32(
+    func: &X86Function,
+    val_widths: &BTreeMap<ValueId, Width>,
+) -> (BTreeSet<ValueId>, BTreeMap<ValueId, ValueId>) {
+    let mut trunc_w32_from_w64: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut known: BTreeSet<ValueId> = BTreeSet::new();
+    let mut phis: Vec<(ValueId, Vec<ValueId>)> = Vec::new();
+    let mut copies: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut ands: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+    let mut or_xors: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+    let mut selects: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
+
+    for b in &func.blocks {
+        for phi in &b.phis {
+            if phi.width == Width::W64 && !phi.incoming.is_empty() {
+                known.insert(phi.dst);
+                phis.push((phi.dst, phi.incoming.iter().map(|&(_, v)| v).collect()));
+            }
+        }
+        for inst in &b.insts {
+            let Some(dst) = inst.dst else { continue };
+            match &inst.op {
+                X86Op::Const(Width::W64, c) if *c <= u32::MAX as u64 => {
+                    known.insert(dst);
+                }
+                X86Op::Zext(Width::W64, src) => {
+                    let sw = val_widths.get(src).copied().unwrap_or(Width::W32);
+                    if matches!(sw, Width::W8 | Width::W16 | Width::W32) {
+                        known.insert(dst);
+                    }
+                }
+                X86Op::Trunc(Width::W32, src) => {
+                    if val_widths.get(src).copied().unwrap_or(Width::W64) == Width::W64 {
+                        trunc_w32_from_w64.insert(dst, *src);
+                    }
+                }
+                X86Op::Copy(Width::W64, src) => {
+                    known.insert(dst);
+                    copies.push((dst, *src));
+                }
+                X86Op::Alu { kind: AluKind::And, width: Width::W64, lhs, rhs: Some(rhs), .. } => {
+                    known.insert(dst);
+                    ands.push((dst, *lhs, *rhs));
+                }
+                X86Op::Alu { kind: AluKind::Or | AluKind::Xor, width: Width::W64, lhs, rhs: Some(rhs), .. } => {
+                    known.insert(dst);
+                    or_xors.push((dst, *lhs, *rhs));
+                }
+                X86Op::Select { width: Width::W64, true_val: tval, false_val: fval, .. } => {
+                    known.insert(dst);
+                    selects.push((dst, *tval, *fval));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (dst, srcs) in &phis {
+            if known.contains(dst) && !srcs.iter().all(|v| known.contains(v)) {
+                known.remove(dst);
+                changed = true;
+            }
+        }
+        for &(dst, src) in &copies {
+            if known.contains(&dst) && !known.contains(&src) {
+                known.remove(&dst);
+                changed = true;
+            }
+        }
+        for &(dst, l, r) in &ands {
+            if known.contains(&dst) && !(known.contains(&l) || known.contains(&r)) {
+                known.remove(&dst);
+                changed = true;
+            }
+        }
+        for &(dst, l, r) in &or_xors {
+            if known.contains(&dst) && !(known.contains(&l) && known.contains(&r)) {
+                known.remove(&dst);
+                changed = true;
+            }
+        }
+        for &(dst, t, f) in &selects {
+            if known.contains(&dst) && !(known.contains(&t) && known.contains(&f)) {
+                known.remove(&dst);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (known, trunc_w32_from_w64)
 }
 
 fn llvm_int_ty(w: Width) -> &'static str {
@@ -2002,6 +2228,7 @@ fn emit_ir_impl(
     }
 
     let is_guest_context = matches!(mode, EmitMode::GuestContext { .. });
+    let (known_zero_upper32, trunc_w32_from_w64) = compute_known_zero_upper32(func, &em.val_widths);
     let block_entry_sync = if has_state_ptr {
         state_sync::compute_block_entry_sync(func, is_guest_context, v2_fast_callees, &inline_memop_toks)
     } else {
@@ -2332,6 +2559,14 @@ fn emit_ir_impl(
                         let dst_ty = llvm_int_ty(*dst_w);
                         if src_w == *dst_w {
                             let _ = writeln!(em.ir, "  {} = add {dst_ty} {}, 0", val_name(dst), val_name(*src));
+                        } else if *dst_w == Width::W64
+                            && src_w == Width::W32
+                            && trunc_w32_from_w64
+                                .get(src)
+                                .map_or(false, |orig| known_zero_upper32.contains(orig))
+                        {
+                            let orig = trunc_w32_from_w64[src];
+                            let _ = writeln!(em.ir, "  {} = add i64 {}, 0", val_name(dst), val_name(orig));
                         } else {
                             let _ = writeln!(
                                 em.ir,
@@ -4929,18 +5164,28 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  fence release");
                         }
                         let res_var = em.next_tmp();
-                        if memop == InlineMemOp::Strlen {
-                            let _ = writeln!(
-                                em.ir,
-                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v})",
-                                memop.sym_name()
-                            );
-                        } else {
-                            let _ = writeln!(
-                                em.ir,
-                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
-                                memop.sym_name()
-                            );
+                        match memop.arity() {
+                            1 => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc i64 {}(i64 {rcx_v})",
+                                    memop.sym_name()
+                                );
+                            }
+                            2 => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v})",
+                                    memop.sym_name()
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
+                                    memop.sym_name()
+                                );
+                            }
                         }
                         if opts.tso_memop_fences {
                             let _ = writeln!(em.ir, "  fence acquire");
@@ -5115,18 +5360,28 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  fence release");
                         }
                         let res_var = em.next_tmp();
-                        if memop == InlineMemOp::Strlen {
-                            let _ = writeln!(
-                                em.ir,
-                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v})",
-                                memop.sym_name()
-                            );
-                        } else {
-                            let _ = writeln!(
-                                em.ir,
-                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
-                                memop.sym_name()
-                            );
+                        match memop.arity() {
+                            1 => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc i64 {}(i64 {rcx_v})",
+                                    memop.sym_name()
+                                );
+                            }
+                            2 => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v})",
+                                    memop.sym_name()
+                                );
+                            }
+                            _ => {
+                                let _ = writeln!(
+                                    em.ir,
+                                    "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
+                                    memop.sym_name()
+                                );
+                            }
                         }
                         if opts.tso_memop_fences {
                             let _ = writeln!(em.ir, "  fence acquire");
@@ -5994,6 +6249,7 @@ mod tests {
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
             vector_relaxed: false,
+            disable_loop_unroll: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -6142,6 +6398,7 @@ mod tests {
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
             vector_relaxed: false,
+            disable_loop_unroll: false,
             max_layer: 4,
         };
         passes::run_default_pipeline(&mut func, &tso_cfg);
@@ -7185,8 +7442,9 @@ Between calls:
         let mut summaries = BTreeMap::new();
         summaries.insert(va, sum);
         let fast = build_v2_fast_callees_from_summaries(summaries);
-        assert!(fast.contains_key(&va), "9-GPR div fn must qualify for _v2fast under Phase C4");
-        assert!(fast[&va].needs_state, "9-GPR div fn must have needs_state=true");
+        // Unknown #164: has_deopt functions stay GuestContext (not _v2fast) so deopt unwind
+        // always has guest return addresses on [rsp] and valid outer frame state.
+        assert!(!fast.contains_key(&va), "Unknown #164: 9-GPR div fn must stay GuestContext");
         let opts = EmitOptions::default();
         let (ir, _, needs_deopt) =
             emit_guest_context_function_ir_with_callees(&func, "div_9gpr", &opts, false, &fast)
@@ -7219,5 +7477,89 @@ Between calls:
         let (ir_rel, _, _) = emit_guest_context_function_ir(&func, "rep_movsb_fn", &opts, true).unwrap();
         assert!(!ir_rel.contains("fence release"), "relaxed RepMovs must emit 0 boundary fences:
 {ir_rel}");
+    }
+
+    #[test]
+    fn v49_p05_inline_memcmp_strcmp_strchr_memchr_compile_arm64ec() {
+        let thunk_va = 0x140020000u64;
+        // call rel32 (thunk_va); ret
+        let caller_va = 0x140010000u64;
+        let rel = (thunk_va as i64 - (caller_va as i64 + 5)) as i32;
+        let mut code = vec![0xe8];
+        code.extend_from_slice(&rel.to_le_bytes());
+        code.push(0xc3);
+        for (op, expected_sym) in [
+            (InlineMemOp::Memcmp, "@__c86_inline_memcmp"),
+            (InlineMemOp::Strcmp, "@__c86_inline_strcmp"),
+            (InlineMemOp::Strchr, "@__c86_inline_strchr"),
+            (InlineMemOp::Memchr, "@__c86_inline_memchr"),
+        ] {
+            let mut func = lift_function("v49_memop_caller", caller_va, &code, &LiftConfig::default()).unwrap();
+            passes::run_default_pipeline(&mut func, &TsoConfig::default());
+            let mut opts = EmitOptions::default();
+            opts.memop_targets.insert(thunk_va, op);
+            let (ir, _, _) = emit_guest_context_function_ir(&func, "v49_memop_caller", &opts, false).unwrap();
+            assert!(ir.contains(expected_sym), "expected {expected_sym} in IR:\n{ir}");
+            assert!(!ir.contains("@__c86_ext_call"), "inline {op:?} must bypass @__c86_ext_call:\n{ir}");
+            let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile inline memop");
+            let dis = disassemble_coff(&obj, "#v49_memop_caller");
+            assert_zero_forbidden_ec_regs(&dis);
+        }
+    }
+
+    #[test]
+    fn v49_p06_known_zero_upper32_elides_redundant_loop_zext() {
+        // xor eax, eax; loop: add eax, 1; mov edx, eax; cmp eax, ecx; jb loop; mov eax, edx; ret
+        let code: &[u8] = &[
+            0x31, 0xc0,             // xor eax, eax
+            0x83, 0xc0, 0x01,       // add eax, 1
+            0x89, 0xc2,             // mov edx, eax
+            0x39, 0xc8,             // cmp eax, ecx
+            0x72, 0xf7,             // jb -9
+            0x89, 0xd0,             // mov eax, edx
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("v49_zero_u32", 0x140030000, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir(&func, "v49_zero_u32", &opts, false).unwrap();
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile v49_zero_u32");
+        let dis = disassemble_coff(&obj, "#v49_zero_u32");
+        assert_zero_forbidden_ec_regs(&dis);
+        // `mov edx, eax` and `mov eax, edx` should not re-emit redundant zext i32 -> i64 on known-zero-upper32 values.
+        let zext_cnt = ir.matches("zext i32 ").count();
+        assert!(zext_cnt <= 2, "expected <=2 zext i32 after known_zero_upper32 pruning, got {zext_cnt}:\n{ir}");
+    }
+
+    #[test]
+    fn v49_p11_fastcc_16_entry_gprs_with_state_compiles_arm64ec() {
+        // Function that passes all 16 GPRs + ptr %state into a _v2fast inner function.
+        let code: &[u8] = &[0x48, 0x01, 0xd1, 0x48, 0x89, 0xc8, 0xc3]; // add rcx, rdx; mov rax, rcx; ret
+        let mut func = lift_function("v49_16gpr_fast", 0x140040000, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let sig = V2FastCallee {
+            sym: "v49_16gpr_fast".to_string(),
+            guest_page_start: 0x140040,
+            guest_page_end: 0x140040,
+            guest_bytes: code.len() as u32,
+            needs_state: true,
+            clobbers_state: true,
+            entry_gprs: vec![
+                Gpr::Rax, Gpr::Rcx, Gpr::Rdx, Gpr::Rbx, Gpr::Rsp, Gpr::Rbp, Gpr::Rsi, Gpr::Rdi,
+                Gpr::R8, Gpr::R9, Gpr::R10, Gpr::R11, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15,
+            ],
+            entry_xmms: vec![],
+            out_gprs: vec![Gpr::Rax, Gpr::Rsp],
+            out_xmms: vec![],
+            no_escape_gprs: 0,
+            param_aligns: BTreeMap::new(),
+        };
+        let mut fast_map = BTreeMap::new();
+        fast_map.insert(0x140040000u64, sig);
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(&func, "v49_16gpr_fast", &opts, false, &fast_map).unwrap();
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile 16-GPR + %state fastcc ARM64EC");
+        let dis = disassemble_coff(&obj, "#v49_16gpr_fast");
+        assert_zero_forbidden_ec_regs(&dis);
     }
 }

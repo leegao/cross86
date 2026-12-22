@@ -357,6 +357,7 @@ fn partition_shards<'a>(
 fn partition_shards_lpt(
     funcs: &[aot_cfg::FunctionSpanSet],
     ir_weights: &BTreeMap<u32, usize>,
+    call_edges: &BTreeMap<u32, Vec<u32>>,
     max_funcs: usize,
     max_guest_bytes: usize,
     min_shards: usize,
@@ -422,17 +423,95 @@ fn partition_shards_lpt(
 
     work_units.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
 
+    // Checkpoint v49 (P1.3): Build undirected call-graph affinity map so callers and callees
+    // co-locate in the same LLVM shard (within a 20% LPT balance slack) for intra-shard inlining.
+    let mut affinity_adj: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (&src_rva, dsts) in call_edges {
+        for &dst_rva in dsts {
+            if src_rva != dst_rva {
+                affinity_adj.entry(src_rva).or_default().insert(dst_rva);
+                affinity_adj.entry(dst_rva).or_default().insert(src_rva);
+            }
+        }
+    }
+    let total_w: usize = work_units.iter().map(|u| u.0).sum();
+    let balance_slack: usize = (total_w / num_shards.max(1)) / 5;
+
     let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_shards];
     let mut bin_weights: Vec<usize> = vec![0; num_shards];
+    let mut bin_rvas: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); num_shards];
     for (w, _b, _rva, idxs) in work_units {
+        let min_w = *bin_weights.iter().min().unwrap_or(&0);
+        let max_allowed_w = min_w.saturating_add(balance_slack);
         let mut best = 0usize;
-        for i in 1..num_shards {
-            if bin_weights[i] < bin_weights[best] {
-                best = i;
+        let mut best_aff = 0usize;
+        let mut found_affine = false;
+        if !affinity_adj.is_empty() {
+            for i in 0..num_shards {
+                if bin_weights[i] > max_allowed_w {
+                    continue;
+                }
+                let mut aff = 0usize;
+                for &idx in &idxs {
+                    if let Some(nbrs) = affinity_adj.get(&funcs[idx].root_rva) {
+                        for n in nbrs {
+                            if bin_rvas[i].contains(n) {
+                                aff += 1;
+                            }
+                        }
+                    }
+                }
+                if aff > 0 && (!found_affine || aff > best_aff || (aff == best_aff && bin_weights[i] < bin_weights[best])) {
+                    best = i;
+                    best_aff = aff;
+                    found_affine = true;
+                }
             }
+        }
+        if !found_affine {
+            best = 0;
+            for i in 1..num_shards {
+                if bin_weights[i] < bin_weights[best] {
+                    best = i;
+                }
+            }
+        }
+        for &idx in &idxs {
+            bin_rvas[best].insert(funcs[idx].root_rva);
         }
         bins[best].extend(idxs);
         bin_weights[best] = bin_weights[best].saturating_add(w);
+    }
+    if !call_edges.is_empty() {
+        let mut rva_to_bin: BTreeMap<u32, usize> = BTreeMap::new();
+        for (bi, rset) in bin_rvas.iter().enumerate() {
+            for &r in rset {
+                rva_to_bin.insert(r, bi);
+            }
+        }
+        let mut total_edges = 0usize;
+        let mut intra_edges = 0usize;
+        for (&src, dsts) in call_edges {
+            if let Some(&sb) = rva_to_bin.get(&src) {
+                for &dst in dsts {
+                    if let Some(&db) = rva_to_bin.get(&dst) {
+                        total_edges += 1;
+                        if sb == db {
+                            intra_edges += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if total_edges > 0 {
+            eprintln!(
+                "[v2] P1.3 call-graph shard clustering ({} shards): {}/{} direct call edges intra-shard ({:.1}%)",
+                num_shards,
+                intra_edges,
+                total_edges,
+                100.0 * intra_edges as f64 / total_edges as f64,
+            );
+        }
     }
 
     let mut out = Vec::with_capacity(num_shards);
@@ -517,6 +596,8 @@ fn run() -> Result<(), String> {
     let mut tso_vector_relaxed = false;
     let mut tso_strict_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_dual_st = false;
+    let mut tso_aggressive_interproc = false;
+    let mut tso_no_loop_unroll = false;
     let mut tso_dual_budget_pct: u32 = 12;
     let mut keep_objs = false;
     let mut strict_no_fallback = false;
@@ -582,6 +663,10 @@ fn run() -> Result<(), String> {
             tso_relaxed = true;
         } else if a == "--tso-dual-st" {
             tso_dual_st = true;
+        } else if a == "--tso-aggressive-interproc" {
+            tso_aggressive_interproc = true;
+        } else if a == "--tso-no-loop-unroll" {
+            tso_no_loop_unroll = true;
         } else if let Some(v) = a.strip_prefix("--tso-dual-budget-pct=") {
             tso_dual_budget_pct = v
                 .parse::<u32>()
@@ -895,6 +980,7 @@ fn run() -> Result<(), String> {
             relaxed_tso: tso_relaxed,
             store_release_non_loop_scalars: false,
             vector_relaxed: tso_vector_relaxed,
+            disable_loop_unroll: tso_no_loop_unroll,
             max_layer: tso_max_layer,
         })
     } else {
@@ -985,6 +1071,10 @@ fn run() -> Result<(), String> {
             (aot_llvm_v2::InlineMemOp::Memset, &["memset"][..]),
             (aot_llvm_v2::InlineMemOp::Memmove, &["memmove"][..]),
             (aot_llvm_v2::InlineMemOp::Strlen, &["strlen"][..]),
+            (aot_llvm_v2::InlineMemOp::Memcmp, &["memcmp"][..]),
+            (aot_llvm_v2::InlineMemOp::Strcmp, &["strcmp"][..]),
+            (aot_llvm_v2::InlineMemOp::Strchr, &["strchr"][..]),
+            (aot_llvm_v2::InlineMemOp::Memchr, &["memchr"][..]),
         ] {
             let iat_rvas = pe.import_iat_rvas_matching(|sym| {
                 let low = sym.to_ascii_lowercase();
@@ -1034,7 +1124,7 @@ fn run() -> Result<(), String> {
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
         let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
-        let v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
+        let _v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
         let mut summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
         let mut allowed_rvas: BTreeSet<u32> = BTreeSet::new();
         let mut dual_st_cands: Vec<aot_llvm_v2::DualStCandidate> = Vec::new();
@@ -1067,7 +1157,7 @@ fn run() -> Result<(), String> {
                 rai_safe: bool,
                 bare_ret_safe: bool,
                 edges: Vec<u32>,
-                summary: Option<aot_llvm_v2::FnSummary>,
+                summary: Result<aot_llvm_v2::FnSummary, aot_llvm_v2::V2FastRejectReason>,
                 dual_st_cand: Option<aot_llvm_v2::DualStCandidate>,
             },
             Err {
@@ -1079,7 +1169,7 @@ fn run() -> Result<(), String> {
         let pe_ref = &pe;
         let funcs_ref = &funcs;
         let rodata_ref = &v2_rodata_slices;
-        let allocs_ref = &v2_allocators;
+        let _allocs_ref = &v2_allocators;
         let aligned_allocs_ref = &v2_aligned_allocators;
         let num_pre_workers = jobs.min(eligible_idxs.len().max(1)).max(1);
         let next_work = AtomicUsize::new(0);
@@ -1088,7 +1178,7 @@ fn run() -> Result<(), String> {
                 .map(|_| {
                     s.spawn(|| {
                         let mut local = Vec::new();
-                        let empty_no_escape = BTreeMap::new();
+                        let _empty_no_escape: BTreeMap<u64, u16> = BTreeMap::new();
                         loop {
                             let pos = next_work.fetch_add(1, Ordering::Relaxed);
                             if pos >= eligible_idxs.len() {
@@ -1117,12 +1207,9 @@ fn run() -> Result<(), String> {
                                 rodata_ref,
                             ) {
                                 Ok(mut v2_fn) => {
-                                    aot_x86_ir::passes::run_pipeline_with_full_context(
+                                    aot_x86_ir::passes::run_pipeline_for_prepass(
                                         &mut v2_fn,
-                                        v2_tso_cfg,
-                                        &empty_no_escape,
                                         &v2_lift_cfg.rdata_ranges,
-                                        allocs_ref,
                                     );
                                     let ir_weight: usize = v2_fn.blocks.iter().map(|b| b.insts.len() + 1).sum();
                                     let sync_summary = if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
@@ -1153,7 +1240,7 @@ fn run() -> Result<(), String> {
                                             }
                                         }
                                     }
-                                    let summary = aot_llvm_v2::summarize_v2_fast_callee_with_allocs(&v2_fn, sym, aligned_allocs_ref);
+                                    let summary = aot_llvm_v2::summarize_v2_fast_callee_with_reason(&v2_fn, sym, aligned_allocs_ref, tso_aggressive_interproc);
                                     let dual_st_cand = if tso_dual_st && !tso_relaxed {
                                         Some(aot_llvm_v2::score_function_for_dual_st(
                                             &v2_fn,
@@ -1191,6 +1278,7 @@ fn run() -> Result<(), String> {
         });
 
         let mut flat: Vec<PrePassOutcome> = worker_outcomes.into_iter().flatten().collect();
+        let mut prepass_rejects: BTreeMap<aot_llvm_v2::V2FastRejectReason, usize> = BTreeMap::new();
         flat.sort_by_key(|o| match o {
             PrePassOutcome::Ok { idx, .. } | PrePassOutcome::Err { idx, .. } => *idx,
         });
@@ -1225,10 +1313,14 @@ fn run() -> Result<(), String> {
                     if !edges.is_empty() {
                         v2_direct_call_edges.insert(root_rva, edges);
                     }
-                    if let Some(s) = summary {
-                        summaries.insert(guest_va, s);
-                    } else {
-                        collect_fallback_callee_targets(&pe, &funcs[idx].spans, &mut v2_external_align_roots);
+                    match summary {
+                        Ok(s) => {
+                            summaries.insert(guest_va, s);
+                        }
+                        Err(reason) => {
+                            *prepass_rejects.entry(reason).or_insert(0) += 1;
+                            collect_fallback_callee_targets(&pe, &funcs[idx].spans, &mut v2_external_align_roots);
+                        }
                     }
                     if let Some(c) = dual_st_cand {
                         dual_st_cands.push(c);
@@ -1253,30 +1345,36 @@ fn run() -> Result<(), String> {
             &summaries,
             &v2_inline_memop_set,
         );
-        v2_param_private_masks = aot_llvm_v2::compute_whole_program_param_private_masks(
-            &summaries,
-            &v2_callee_no_escape,
-            &v2_external_align_roots,
-        );
-        eprintln!(
-            "[v2] Phase C2 interproc param_private (sharded): {}/{} callees with proven thread-private ptr params",
-            v2_param_private_masks.len(),
-            summary_cnt,
-        );
-        if !v2_deopt {
-            summaries.retain(|_, s| !s.has_deopt);
+        if tso_aggressive_interproc {
+            v2_param_private_masks = aot_llvm_v2::compute_whole_program_param_private_masks(
+                &summaries,
+                &v2_callee_no_escape,
+                &v2_external_align_roots,
+            );
+            eprintln!(
+                "[v2] Phase C2 interproc param_private (sharded): {}/{} callees with proven thread-private ptr params",
+                v2_param_private_masks.len(),
+                summary_cnt,
+            );
         }
-        v2_fast_callees = aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
+        let (built_fast, mut v2_fast_stats) = aot_llvm_v2::build_v2_fast_callees_with_stats(
             summaries,
             &v2_external_align_roots,
             &v2_inline_memop_set,
+            tso_aggressive_interproc,
+        );
+        v2_fast_stats.merge_rejects(&prepass_rejects);
+        v2_fast_callees = built_fast;
+        eprintln!(
+            "[v2] _v2fast eligibility (sharded): {}",
+            v2_fast_stats.format_summary()
         );
         let v2_param_aligned_cnt = v2_fast_callees
             .values()
             .filter(|c| !c.param_aligns.is_empty())
             .count();
         eprintln!(
-            "[v2] Unknown #139 interproc param_align: {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN); Unknown #153 whole-program no_escape: {}/{} callees",
+            "[v2] Unknown #139 interproc param_align (aggressive={tso_aggressive_interproc}): {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN); Unknown #153 whole-program no_escape: {}/{} callees",
             v2_fast_callees.len(),
             v2_external_align_roots.len(),
             v2_callee_no_escape.len(),
@@ -1435,24 +1533,29 @@ fn run() -> Result<(), String> {
                 &v2_inline_memop_set,
             );
             let ns_summary_cnt = ns_summaries.len();
-            v2_param_private_masks = aot_llvm_v2::compute_whole_program_param_private_masks(
-                &ns_summaries,
-                &v2_callee_no_escape,
-                &v2_external_align_roots,
-            );
-            eprintln!(
-                "[v2] Phase C2 interproc param_private (non-sharded): {}/{} callees with proven thread-private ptr params",
-                v2_param_private_masks.len(),
-                ns_summary_cnt,
-            );
-            if !v2_deopt {
-                ns_summaries.retain(|_, s| !s.has_deopt);
+            if tso_aggressive_interproc {
+                v2_param_private_masks = aot_llvm_v2::compute_whole_program_param_private_masks(
+                    &ns_summaries,
+                    &v2_callee_no_escape,
+                    &v2_external_align_roots,
+                );
+                eprintln!(
+                    "[v2] Phase C2 interproc param_private (non-sharded): {}/{} callees with proven thread-private ptr params",
+                    v2_param_private_masks.len(),
+                    ns_summary_cnt,
+                );
             }
-            aot_llvm_v2::build_v2_fast_callees_from_summaries_full(
+            let (ns_fast, ns_stats) = aot_llvm_v2::build_v2_fast_callees_with_stats(
                 ns_summaries,
                 &v2_external_align_roots,
                 &v2_inline_memop_set,
-            )
+                tso_aggressive_interproc,
+            );
+            eprintln!(
+                "[v2] _v2fast eligibility (non-sharded): {}",
+                ns_stats.format_summary()
+            );
+            ns_fast
         } else {
             BTreeMap::new()
         };
@@ -1794,7 +1897,7 @@ fn run() -> Result<(), String> {
         .collect();
 
     let chunks: Vec<Vec<aot_cfg::FunctionSpanSet>> = if sharded && use_v2_ir {
-        partition_shards_lpt(&funcs, &v2_ir_weights, shard_size, shard_bytes, jobs, &bisect)
+        partition_shards_lpt(&funcs, &v2_ir_weights, &v2_direct_call_edges, shard_size, shard_bytes, jobs, &bisect)
     } else {
         partition_shards(&funcs, shard_size, shard_bytes, &bisect)
             .into_iter()
@@ -3284,7 +3387,7 @@ mod tests {
         weights.insert(0x5000, 5_000);
         weights.insert(0x9000, 5_000);
 
-        let shards = partition_shards_lpt(&funcs, &weights, 250, 12_000, 2, &empty_bisect());
+        let shards = partition_shards_lpt(&funcs, &weights, &BTreeMap::new(), 250, 12_000, 2, &empty_bisect());
         assert_eq!(shards.len(), 2, "2 heavy funcs + 1 leaf-page group should pack into 2 balanced shards");
         // Verify all 4 leaf helpers on page 0x1000 stayed co-located in the same shard.
         let leaf_shards: Vec<usize> = [0x1000u32, 0x1040, 0x1080, 0x10c0]
@@ -3318,5 +3421,29 @@ mod v48_pgo_tests {
         assert_eq!(parsed2.get(&0x1660), Some(&42000));
         assert_eq!(parsed2.get(&0x1820), Some(&1));
         assert_eq!(parsed2.get(&0x21b0), Some(&99));
+    }
+
+    #[test]
+    fn v49_p13_partition_shards_lpt_colocates_call_graph_neighbors() {
+        let mk = |rva: u32, sz: u32| aot_cfg::FunctionSpanSet {
+            root_rva: rva,
+            spans: vec![(rva, rva + sz)],
+            is_leaf_discovered: false,
+            unwind_flags: 0,
+        };
+        let funcs = vec![mk(0x1000, 300), mk(0x2000, 300), mk(0x5000, 300), mk(0x6000, 300)];
+        let mut weights = BTreeMap::new();
+        for f in &funcs {
+            weights.insert(f.root_rva, 100);
+        }
+        let mut edges = BTreeMap::new();
+        edges.insert(0x1000, vec![0x5000]);
+        edges.insert(0x2000, vec![0x6000]);
+        let shards = partition_shards_lpt(&funcs, &weights, &edges, 2, 100_000, 2, &BisectFilter { exclude_rvas: BTreeSet::new(), only_rvas: BTreeSet::new(), bisect_range: None });
+        assert_eq!(shards.len(), 2);
+        let s0: BTreeSet<u32> = shards[0].iter().map(|f| f.root_rva).collect();
+        let s1: BTreeSet<u32> = shards[1].iter().map(|f| f.root_rva).collect();
+        assert_eq!(s0.contains(&0x1000), s0.contains(&0x5000), "caller/callee 0x1000/0x5000 must co-locate: s0={s0:?}, s1={s1:?}");
+        assert_eq!(s1.contains(&0x2000), s1.contains(&0x6000), "caller/callee 0x2000/0x6000 must co-locate: s0={s0:?}, s1={s1:?}");
     }
 }

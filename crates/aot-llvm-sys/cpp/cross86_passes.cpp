@@ -472,6 +472,47 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
     MDNode* EmptyMD = MDNode::get(Ctx, {});
     bool Changed = false;
 
+    // Checkpoint v49 (P0.3): Thread-private alloca accesses do not need TSO ordering
+    // with respect to shared-memory fences, so they must not block fence coalescing.
+    auto isThreadPrivateAlloca = [](const Value* Ptr) -> bool {
+        if (!Ptr) return false;
+        const Value* Base = Ptr->stripPointerCastsAndAliases();
+        while (auto* GEP = dyn_cast<GEPOperator>(Base)) {
+            Base = GEP->getPointerOperand()->stripPointerCastsAndAliases();
+        }
+        return isa<AllocaInst>(Base);
+    };
+
+    // Checkpoint v49 (P0.3): Check if a BasicBlock begins with a full fence (`dmb ish`)
+    // before any shared memory operation (load/store/call/atomic).
+    auto startsWithFullFence = [&](const BasicBlock* Succ) -> bool {
+        for (const Instruction& SI : *Succ) {
+            if (auto* SFI = dyn_cast<FenceInst>(&SI)) {
+                bool SStOnly = (SFI->getMetadata(StOnlyMDKind) != nullptr);
+                AtomicOrdering SOrd = SFI->getOrdering();
+                bool SAcq = (SOrd == AtomicOrdering::Acquire) && !SStOnly;
+                return !SStOnly && !SAcq;
+            }
+            if (auto* LI = dyn_cast<LoadInst>(&SI)) {
+                if (LI->hasMetadata(LLVMContext::MD_invariant_load) ||
+                    (!LI->isAtomic() && isThreadPrivateAlloca(LI->getPointerOperand()))) {
+                    continue;
+                }
+                return false;
+            }
+            if (auto* STI = dyn_cast<StoreInst>(&SI)) {
+                if (!STI->isAtomic() && isThreadPrivateAlloca(STI->getPointerOperand())) {
+                    continue;
+                }
+                return false;
+            }
+            if (SI.mayReadOrWriteMemory()) {
+                return false;
+            }
+        }
+        return false;
+    };
+
     SmallVector<FenceInst*, 16> ToErase;
     SmallVector<FenceInst*, 16> StOnlyFences;
 
@@ -541,7 +582,8 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
                 SawStore = false;
                 SawCallOrAtomic = false;
             } else if (auto* LI = dyn_cast<LoadInst>(&I)) {
-                if (LI->hasMetadata(LLVMContext::MD_invariant_load)) {
+                if (LI->hasMetadata(LLVMContext::MD_invariant_load) ||
+                    (!LI->isAtomic() && isThreadPrivateAlloca(LI->getPointerOperand()))) {
                     continue;
                 }
                 SawLoad = true;
@@ -549,12 +591,40 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
                     SawCallOrAtomic = true;
                 }
             } else if (auto* SI = dyn_cast<StoreInst>(&I)) {
+                if (!SI->isAtomic() && isThreadPrivateAlloca(SI->getPointerOperand())) {
+                    continue;
+                }
                 SawStore = true;
                 if (SI->isAtomic()) {
                     SawCallOrAtomic = true;
                 }
             } else if (I.mayReadOrWriteMemory()) {
                 SawCallOrAtomic = true;
+            }
+        }
+
+        // Checkpoint v49 (P0.3): Cross-BB trailing acquire/st_only subsumption.
+        // If BB ends with a trailing `fence acquire` (`dmb ishld`) or `st_only` (`dmb ishst`)
+        // with no subsequent shared memory ops in BB, and EVERY successor BB starts with
+        // a full fence (`dmb ish`) before any shared memory op, then the trailing fence is
+        // 100% subsumed by the successor's full fence.
+        if (Pending != nullptr && (PendingIsAcq || PendingIsStOnly) &&
+            !SawLoad && !SawStore && !SawCallOrAtomic) {
+            const Instruction* Term = BB.getTerminator();
+            unsigned NumSuccs = Term ? Term->getNumSuccessors() : 0;
+            if (NumSuccs > 0) {
+                bool AllSuccsFull = true;
+                for (unsigned si = 0; si < NumSuccs; ++si) {
+                    const BasicBlock* Succ = Term->getSuccessor(si);
+                    if (Succ == &BB || !startsWithFullFence(Succ)) {
+                        AllSuccsFull = false;
+                        break;
+                    }
+                }
+                if (AllSuccsFull) {
+                    ToErase.push_back(Pending);
+                    Changed = true;
+                }
             }
         }
     }

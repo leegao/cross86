@@ -23,6 +23,7 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
@@ -110,6 +111,15 @@ extern "C" void c86_llvm_init_aarch64(void) {
         LLVMInitializeAArch64TargetMC();
         LLVMInitializeAArch64AsmPrinter();
         LLVMInitializeAArch64AsmParser();
+        // Checkpoint v49 (P0.4): Collapse multi-epilogue q6..q15 duplication on ARM64EC
+        // (ARM64EC callee-saves q6..q15 = 10 vector regs; default tail-dup duplicates whole
+        // epilogues across cold return blocks, inflating .text and I-cache pressure).
+        const char* cl_args[] = {
+            "cross86_aot",
+            "-tail-dup-size=2",
+            // Unknown #166: -enable-shrink-wrap=true breaks LLVM 21 ARM64EC Win64 SEH prologue directives.
+        };
+        llvm::cl::ParseCommandLineOptions(static_cast<int>(sizeof(cl_args) / sizeof(cl_args[0])), cl_args, "", nullptr, nullptr, /*LongOptionsUseDoubleDash=*/false);
     });
 }
 

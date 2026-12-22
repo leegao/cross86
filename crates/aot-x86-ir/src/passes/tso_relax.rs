@@ -60,6 +60,9 @@ pub struct TsoConfig {
     /// Phase C3 (`--tso-vector-relaxed`): relax 128-bit SIMD (`MemType::V128`)
     /// loads/stores to `MemOrder::Relaxed` even in strict TSO mode (matches FEX `VectorTSO=0`).
     pub vector_relaxed: bool,
+    /// Checkpoint v49 (P2.1): When `true` (`--tso-no-loop-unroll`), skip
+    /// `tso_smt::unroll_hot_self_loops_2x` for A/B benchmarking strict TSO I-cache vs barrier trade-offs.
+    pub disable_loop_unroll: bool,
     /// Highest relaxation layer enabled (`0` = strict TSO everywhere, `1..=5`).
     pub max_layer: u8,
 }
@@ -73,6 +76,7 @@ impl Default for TsoConfig {
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
             vector_relaxed: false,
+            disable_loop_unroll: false,
             max_layer: 4,
         }
     }
@@ -258,6 +262,7 @@ mod tests {
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
             vector_relaxed: false,
+            disable_loop_unroll: false,
             max_layer: 1,
         };
         let stats = run(&mut func, &cfg);

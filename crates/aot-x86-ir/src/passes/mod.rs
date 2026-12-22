@@ -82,6 +82,23 @@ pub fn run_pipeline_with_private_params(
     rdata_provenance::run(func, rdata_ranges);
     tso_relax::run(func, tso_cfg);
     if !tso_cfg.relaxed_tso && !tso_cfg.hardware_tso {
-        tso_smt::unroll_hot_self_loops_2x(func);
+        if !tso_cfg.disable_loop_unroll {
+            tso_smt::unroll_hot_self_loops_2x(func);
+        }
     }
+}
+
+/// Checkpoint v49 (P1.5): Lightweight pre-pass pipeline for sharded metadata extraction.
+/// Runs only the passes required by `summarize_v2_fast_callee` and `tso_classify`
+/// (flag cleanup, address folding, stack & `.rdata` provenance), skipping `tso_relax`,
+/// `fresh_alloc_provenance`, and `tso_smt::unroll_hot_self_loops_2x`.
+pub fn run_pipeline_for_prepass(
+    func: &mut X86Function,
+    rdata_ranges: &[(u64, u64)],
+) {
+    win64_flag_clobber::run(func);
+    dead_flags::run(func);
+    addr_fold::run(func);
+    stack_provenance::run_with_callees_and_private_params(func, &BTreeMap::new(), 0);
+    rdata_provenance::run(func, rdata_ranges);
 }
