@@ -900,6 +900,7 @@ fn run() -> Result<(), String> {
             (aot_llvm_v2::InlineMemOp::Memcpy, &["memcpy"][..]),
             (aot_llvm_v2::InlineMemOp::Memset, &["memset"][..]),
             (aot_llvm_v2::InlineMemOp::Memmove, &["memmove"][..]),
+            (aot_llvm_v2::InlineMemOp::Strlen, &["strlen"][..]),
         ] {
             let iat_rvas = pe.import_iat_rvas_matching(|sym| {
                 let low = sym.to_ascii_lowercase();
@@ -2054,11 +2055,87 @@ fn emit_meta_sections(
         writeln!(ir, "}}\n").unwrap();
     }
     if emit_ext_call_stub {
-        // Phase 3.6: Cross-DLL external-call bridge pointer (patched by aot_loader at DLL load time)
-        // + 3-instruction unmangled naked tail-call stub to `__cross86_aot_to_jit_bridge(target_rip, state)`.
-        writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8\n").unwrap();
-        writeln!(ir, "define dso_local void @__c86_ext_call(i64 %target_rip, ptr %state) naked noinline uwtable {{").unwrap();
-        writeln!(ir, "  call void asm sideeffect \"adrp x16, c86_ext_call_handler_ptr\\0Aldr x16, [x16, :lo12:c86_ext_call_handler_ptr]\\0Abr x16\", \"\"()").unwrap();
+        // Phase 3.6 + Phase C1: Cross-DLL external-call bridge pointer + 256-slot (8 KB)
+        // write-once lock-free inline indirect-call dispatch cache (`@c86_ic_cache`, 4x i64/slot:
+        // [guest_rip, trampoline_or_fn, body_fn_or_0, 0]). On hit with SMC epoch low-32 == 0,
+        // dispatches directly via `blr` without entering the Rust bridge (`#cross86_aot_ext_call_bridge`).
+        writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
+        writeln!(ir, "@c86_ic_cache = dso_local dllexport global [1024 x i64] zeroinitializer, align 32\n").unwrap();
+        writeln!(ir, "define dso_local void @__c86_ext_call(i64 %target_rip, ptr %state) noinline uwtable {{").unwrap();
+        writeln!(ir, "entry:").unwrap();
+        writeln!(ir, "  %valid_rip = icmp ugt i64 %target_rip, 1").unwrap();
+        writeln!(ir, "  br i1 %valid_rip, label %chk_smc, label %slow").unwrap();
+        writeln!(ir, "chk_smc:").unwrap();
+        writeln!(ir, "  %smc_ptr_p = getelementptr inbounds i8, ptr %state, i64 184").unwrap();
+        writeln!(ir, "  %smc_ptr_i = load i64, ptr %smc_ptr_p, align 8").unwrap();
+        writeln!(ir, "  %smc_ok = icmp ne i64 %smc_ptr_i, 0").unwrap();
+        writeln!(ir, "  br i1 %smc_ok, label %chk_epoch, label %slow").unwrap();
+        writeln!(ir, "chk_epoch:").unwrap();
+        writeln!(ir, "  %smc_ptr = inttoptr i64 %smc_ptr_i to ptr").unwrap();
+        writeln!(ir, "  %epoch = load atomic i64, ptr %smc_ptr monotonic, align 8").unwrap();
+        writeln!(ir, "  %epoch_lo = trunc i64 %epoch to i32").unwrap();
+        writeln!(ir, "  %epoch_clean = icmp eq i32 %epoch_lo, 0").unwrap();
+        writeln!(ir, "  br i1 %epoch_clean, label %probe, label %slow").unwrap();
+        writeln!(ir, "probe:").unwrap();
+        writeln!(ir, "  %h1 = lshr i64 %target_rip, 4").unwrap();
+        writeln!(ir, "  %h2 = lshr i64 %target_rip, 12").unwrap();
+        writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
+        writeln!(ir, "  %slot = and i64 %hx, 255").unwrap();
+        writeln!(ir, "  %base_idx = shl nuw nsw i64 %slot, 2").unwrap();
+        writeln!(ir, "  %slot_rip_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %base_idx").unwrap();
+        writeln!(ir, "  %cached_rip = load atomic i64, ptr %slot_rip_p acquire, align 8").unwrap();
+        writeln!(ir, "  %hit = icmp eq i64 %cached_rip, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %hit, label %fast_hit, label %slow").unwrap();
+        writeln!(ir, "fast_hit:").unwrap();
+        writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
+        writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
+        writeln!(ir, "  %tramp_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
+        writeln!(ir, "  %body_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
+        writeln!(ir, "  %tramp_i = load i64, ptr %tramp_p, align 8").unwrap();
+        writeln!(ir, "  %body_i = load i64, ptr %body_p, align 8").unwrap();
+        writeln!(ir, "  %next_p = getelementptr inbounds i8, ptr %state, i64 160").unwrap();
+        writeln!(ir, "  %saved_next = load i64, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %rsp_p = getelementptr inbounds i8, ptr %state, i64 32").unwrap();
+        writeln!(ir, "  %rsp_val = load i64, ptr %rsp_p, align 8").unwrap();
+        writeln!(ir, "  %ra_p = inttoptr i64 %rsp_val to ptr").unwrap();
+        writeln!(ir, "  %ret_rip = load i64, ptr %ra_p, align 1").unwrap();
+        writeln!(ir, "  %is_shape = icmp ne i64 %body_i, 0").unwrap();
+        writeln!(ir, "  br i1 %is_shape, label %call_shape, label %call_v1").unwrap();
+        writeln!(ir, "call_shape:").unwrap();
+        writeln!(ir, "  store i64 %ret_rip, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %tramp_fn = inttoptr i64 %tramp_i to ptr").unwrap();
+        writeln!(ir, "  %body_ptr = inttoptr i64 %body_i to ptr").unwrap();
+        writeln!(ir, "  call void %tramp_fn(ptr %state, ptr %body_ptr)").unwrap();
+        writeln!(ir, "  br label %after_call").unwrap();
+        writeln!(ir, "call_v1:").unwrap();
+        writeln!(ir, "  store i64 0, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %v1_fn = inttoptr i64 %tramp_i to ptr").unwrap();
+        writeln!(ir, "  call void %v1_fn(ptr %state)").unwrap();
+        writeln!(ir, "  br label %after_call").unwrap();
+        writeln!(ir, "after_call:").unwrap();
+        writeln!(ir, "  %post_next = load i64, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %post_rsp = load i64, ptr %rsp_p, align 8").unwrap();
+        writeln!(ir, "  %expected_rsp = add i64 %rsp_val, 8").unwrap();
+        writeln!(ir, "  %ok_rip = icmp eq i64 %post_next, %ret_rip").unwrap();
+        writeln!(ir, "  %ok_rsp = icmp eq i64 %post_rsp, %expected_rsp").unwrap();
+        writeln!(ir, "  %ok = and i1 %ok_rip, %ok_rsp").unwrap();
+        writeln!(ir, "  br i1 %ok, label %done, label %slow_tail").unwrap();
+        writeln!(ir, "done:").unwrap();
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "slow_tail:").unwrap();
+        writeln!(ir, "  %use_orig1 = icmp eq i64 %post_next, 0").unwrap();
+        writeln!(ir, "  %same_rip = icmp eq i64 %post_next, %target_rip").unwrap();
+        writeln!(ir, "  %same_rsp = icmp eq i64 %post_rsp, %rsp_val").unwrap();
+        writeln!(ir, "  %use_orig2 = and i1 %same_rip, %same_rsp").unwrap();
+        writeln!(ir, "  %use_orig = or i1 %use_orig1, %use_orig2").unwrap();
+        writeln!(ir, "  %resume_rip = select i1 %use_orig, i64 %target_rip, i64 %post_next").unwrap();
+        writeln!(ir, "  %h_tail = load ptr, ptr @c86_ext_call_handler_ptr, align 8").unwrap();
+        writeln!(ir, "  tail call void %h_tail(i64 %resume_rip, ptr %state)").unwrap();
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "slow:").unwrap();
+        writeln!(ir, "  %h = load ptr, ptr @c86_ext_call_handler_ptr, align 8").unwrap();
+        writeln!(ir, "  tail call void %h(i64 %target_rip, ptr %state)").unwrap();
         writeln!(ir, "  ret void").unwrap();
         writeln!(ir, "}}\n").unwrap();
     }

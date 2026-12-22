@@ -126,6 +126,7 @@ pub enum InlineMemOp {
     Memcpy,
     Memset,
     Memmove,
+    Strlen,
 }
 
 impl InlineMemOp {
@@ -134,6 +135,7 @@ impl InlineMemOp {
             InlineMemOp::Memcpy => "@__c86_inline_memcpy",
             InlineMemOp::Memset => "@__c86_inline_memset",
             InlineMemOp::Memmove => "@__c86_inline_memmove",
+            InlineMemOp::Strlen => "@__c86_inline_strlen",
         }
     }
 
@@ -231,6 +233,22 @@ impl InlineMemOp {
                 "  br i1 %bc, label %bwd.loop, label %done\n",
                 "done:\n",
                 "  ret i64 %dst\n",
+                "}\n",
+            ).to_string(),
+            InlineMemOp::Strlen => concat!(
+                "define internal fastcc i64 @__c86_inline_strlen(i64 %s) noinline nounwind uwtable \"no-builtins\" {\n",
+                "entry:\n",
+                "  %p = inttoptr i64 %s to ptr\n",
+                "  br label %loop\n",
+                "loop:\n",
+                "  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]\n",
+                "  %pi = getelementptr inbounds i8, ptr %p, i64 %i\n",
+                "  %b = load i8, ptr %pi, align 1\n",
+                "  %z = icmp eq i8 %b, 0\n",
+                "  %i1 = add nuw i64 %i, 1\n",
+                "  br i1 %z, label %done, label %loop\n",
+                "done:\n",
+                "  ret i64 %i\n",
                 "}\n",
             ).to_string(),
         }
@@ -4845,11 +4863,19 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  fence release");
                         }
                         let res_var = em.next_tmp();
-                        let _ = writeln!(
-                            em.ir,
-                            "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
-                            memop.sym_name()
-                        );
+                        if memop == InlineMemOp::Strlen {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v})",
+                                memop.sym_name()
+                            );
+                        } else {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
+                                memop.sym_name()
+                            );
+                        }
                         if opts.tso_memop_fences {
                             let _ = writeln!(em.ir, "  fence acquire");
                         }
@@ -5023,11 +5049,19 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  fence release");
                         }
                         let res_var = em.next_tmp();
-                        let _ = writeln!(
-                            em.ir,
-                            "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
-                            memop.sym_name()
-                        );
+                        if memop == InlineMemOp::Strlen {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v})",
+                                memop.sym_name()
+                            );
+                        } else {
+                            let _ = writeln!(
+                                em.ir,
+                                "  {res_var} = call fastcc i64 {}(i64 {rcx_v}, i64 {rdx_v}, i64 {r8_v})",
+                                memop.sym_name()
+                            );
+                        }
                         if opts.tso_memop_fences {
                             let _ = writeln!(em.ir, "  fence acquire");
                         }
@@ -6517,6 +6551,32 @@ WITH_EH:
         let helper_body = &dis_helper[h_start..h_end];
         assert!(!helper_body.contains("bl\t"), "no-builtins inline memcpy must not emit bl libcall:\n{helper_body}");
         assert!(helper_body.contains("ldp\tq0, q1"), "inline memcpy should vectorize to NEON ldp/stp:\n{helper_body}");
+    }
+
+    #[test]
+    fn unknown161_inline_strlen_lowers_without_ext_call_or_libcalls() {
+        // call rel32(+0x1000) (registered as strlen thunk); ret
+        let code: &[u8] = &[0xe8, 0x00, 0x10, 0x00, 0x00, 0xc3];
+        let entry_va = 0x140031000u64;
+        let thunk_va = entry_va + 5 + 0x1000;
+        let mut func = lift_function("u161_strlen_caller", entry_va, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let mut opts = EmitOptions::default();
+        opts.memop_targets.insert(thunk_va, InlineMemOp::Strlen);
+        let (ir, _intr, _deopt) = emit_guest_context_function_ir_with_callees(
+            &func, "u161_strlen_caller", &opts, false, &BTreeMap::new(),
+        ).expect("emit");
+        assert!(ir.contains("@__c86_inline_strlen"), "must call @__c86_inline_strlen:\n{ir}");
+        assert!(!ir.contains("@__c86_ext_call"), "must NOT fall back to @__c86_ext_call:\n{ir}");
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "u161_strlen_caller");
+        assert_zero_forbidden_ec_regs(&dis);
+        let dis_helper = disassemble_coff(&obj, "__c86_inline_strlen");
+        let h_start = dis_helper.find("<__c86_inline_strlen>:").expect("helper symbol");
+        let h_end = dis_helper[h_start..].find("\n\nDisassembly of section").map(|i| h_start + i).unwrap_or(dis_helper.len());
+        let helper_body = &dis_helper[h_start..h_end];
+        assert!(!helper_body.contains("bl\t"), "no-builtins inline strlen must not emit bl libcall:\n{helper_body}");
+        assert!(helper_body.contains("ldrb"), "inline strlen should scan bytes with ldrb:\n{helper_body}");
     }
 
     #[test]
