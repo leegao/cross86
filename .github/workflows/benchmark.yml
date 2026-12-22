@@ -64,6 +64,11 @@ on:
         required: false
         default: "120"
         type: string
+      v2_deopt:
+        description: Pass --v2-deopt to cross86_aot for v2 backend runs
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -382,12 +387,16 @@ jobs:
           TARGET_PROFILE: ${{ matrix.target_profile }}
           EXTRA_FLAGS: ${{ matrix.extra_flags }}
           TSO_MODE: ${{ matrix.tso_mode }}
+          V2_DEOPT: ${{ inputs.v2_deopt || false }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
           EXTRA_ARGS=()
           if [[ -n "$EXTRA_FLAGS" ]]; then
             read -ra EXTRA_ARGS <<< "$EXTRA_FLAGS"
+          fi
+          if [[ "$AOT_BACKEND" == "v2" && "$V2_DEOPT" == "true" ]]; then
+            EXTRA_ARGS+=("--v2-deopt")
           fi
           START_NS=$(date +%s%N)
           ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--target-profile=${TARGET_PROFILE}" "--tso-mode=${TSO_MODE}" "${EXTRA_ARGS[@]}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
@@ -397,7 +406,7 @@ jobs:
           DLL_BYTES=$(stat -c%s "game/${EXE_NAME}.aot.dll")
           echo "${COMPILE_SEC}" > "game/compile_seconds_${MODE}.txt"
           echo "${DLL_BYTES}" > "game/dll_bytes_${MODE}.txt"
-          echo "Compiled (${MODE}, profile=${TARGET_PROFILE}, tso=${TSO_MODE}, extra='${EXTRA_FLAGS}') in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
+          echo "Compiled (${MODE}, profile=${TARGET_PROFILE}, tso=${TSO_MODE}, extra='${EXTRA_ARGS[*]}') in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
           python3 scripts/check_arm64ec_regs.py game/*.obj
           rm -f game/*.obj game/*.rsp game/*.o
 
@@ -617,6 +626,7 @@ jobs:
           EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
           EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
           ITERATIONS: ${{ inputs.iterations || '3' }}
+          V2_DEOPT: ${{ inputs.v2_deopt || false }}
         run: |
           python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
           import os, re, glob, statistics, json
@@ -625,6 +635,7 @@ jobs:
           exe_name = os.environ["EXE_NAME"]
           exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
+          v2_deopt = os.environ["V2_DEOPT"]
           modes = os.environ["BENCHMARK_MODES"].split()
           results = {}
 
@@ -660,7 +671,7 @@ jobs:
               json.dump(results, f, indent=2)
 
           cmd_str = f"{exe_name} {exe_args}".strip()
-          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, {iterations} iterations)\n")
+          print(f"## AOT Benchmark: `{cmd_str}` (preset: `{preset}`, v2_deopt: `{v2_deopt}`, {iterations} iterations)\n")
           print("| Mode | Compile Time (s) | `.aot.dll` Size (MiB) | Min (s) | Median (s) | Mean (s) | Max (s) | Runs / Status |")
           print("|------|-----------------:|----------------------:|--------:|-----------:|---------:|--------:|---------------|")
           for mode in modes:
