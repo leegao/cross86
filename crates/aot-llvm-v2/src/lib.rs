@@ -425,6 +425,17 @@ pub fn cpuid_helper_ir(with_handler_ptr: bool) -> String {
     s
 }
 
+/// Checkpoint v50 (P1.4): Per-function PGO hotness hint derived from `--pgo-profile`
+/// (`AOT_PROFILE_RVA` counts). Controls LLVM `inlinehint` / `cold optsize` attributes
+/// and PIC-1 indirect-call inline-cache site selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PgoFnHint {
+    #[default]
+    None,
+    Hot,
+    Cold,
+}
+
 #[derive(Debug, Clone)]
 pub struct EmitOptions {
     pub triple: String,
@@ -473,6 +484,11 @@ pub struct EmitOptions {
     /// `needs_deopt == false` so `div`/`idiv` functions stay in native v2 instead of
     /// falling back to continuation-less v1.
     pub inline_state_deopt: bool,
+    /// Checkpoint v50 (P1.2): Enable per-callsite 1-entry monomorphic inline cache (PIC-1)
+    /// on hot indirect `CallExternal` sites (loop-nested or `PgoFnHint::Hot`, capped at 4/fn).
+    pub enable_pic1: bool,
+    /// Checkpoint v50 (P1.4): PGO hot/cold function hint (`inlinehint` vs `cold optsize`).
+    pub pgo_hint: PgoFnHint,
 }
 
 impl Default for EmitOptions {
@@ -494,6 +510,8 @@ impl Default for EmitOptions {
             tso_memop_fences: true,
             external_cpuid_helper: false,
             inline_state_deopt: false,
+            enable_pic1: false,
+            pgo_hint: PgoFnHint::None,
         }
     }
 }
@@ -1459,7 +1477,8 @@ pub fn emit_guest_context_function_ir_with_callees(
             let _ = writeln!(full, "target triple = \"{}\"\n", opts.triple);
         }
         full.push_str(&inner_ir);
-        let _ = writeln!(full, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable {{");
+        let wrap_pgo = if opts.pgo_hint == PgoFnHint::Cold { " cold optsize" } else { "" };
+        let _ = writeln!(full, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable{wrap_pgo} {{");
         let _ = writeln!(full, "entry:");
         let mut call_args: Vec<String> = Vec::new();
         if self_sig.needs_state {
@@ -1690,6 +1709,132 @@ fn compute_barrier_capped_backedges(
         }
     }
     capped
+}
+
+/// Checkpoint v50 (P1.2): Emits either a per-callsite 1-entry write-once monomorphic
+/// inline cache (PIC-1) or a plain `@__c86_ext_call(target, %state)` for a non-EH `CallExternal`.
+///
+/// Safety invariants:
+/// - Populated exclusively by `@__c86_pic1_miss` copying an existing `@c86_ic_cache` entry,
+///   which the runtime already filters to `!has_deopt` AOT targets (Unknown #165).
+/// - Checked against `smc_epoch` low-32 == 0 on every hit (Unknown #133C).
+/// - Lock-free write-once CAS on slot[3] prevents torn reads under multithreaded polymorphism.
+#[allow(clippy::too_many_arguments)]
+fn emit_call_external_dispatch(
+    em: &mut Emitter,
+    fn_entry_rip: u64,
+    bb_id: BlockId,
+    local_split_idx: &mut usize,
+    use_pic1: bool,
+    tgt_ext: &str,
+    ra_v: &str,
+    rsp_pre_v: &str,
+    rsp_call: &str,
+) {
+    if use_pic1 {
+        *local_split_idx += 1;
+        let split = *local_split_idx;
+        let tag = format!("{}_{split}", bb_id.0);
+        let cont_lbl = format!("{}_s_{split}", bb_name(bb_id));
+        let pic_sym = format!("__c86_pic1_{fn_entry_rip:x}_{}_{split}", bb_id.0);
+        em.needed_intrinsics.insert(format!(
+            "@\"{pic_sym}\" = internal global [4 x i64] zeroinitializer, align 32"
+        ));
+        em.needed_intrinsics.insert(
+            "declare void @__c86_pic1_miss(i64, ptr, ptr)".to_string(),
+        );
+        let cached = em.next_tmp();
+        let rip_eq = em.next_tmp();
+        let try_hit = em.next_tmp();
+        let _ = writeln!(em.ir, "  {cached} = load atomic i64, ptr @\"{pic_sym}\" acquire, align 8");
+        let _ = writeln!(em.ir, "  {rip_eq} = icmp eq i64 {cached}, {tgt_ext}");
+        let _ = writeln!(em.ir, "  {try_hit} = and i1 %smc_has, {rip_eq}");
+        let _ = writeln!(em.ir, "  br i1 {try_hit}, label %pic_chk_{tag}, label %pic_miss_{tag}, !prof !98");
+
+        let _ = writeln!(em.ir, "pic_chk_{tag}:");
+        let smcp = em.next_tmp();
+        let ep = em.next_tmp();
+        let eplo = em.next_tmp();
+        let epok = em.next_tmp();
+        let _ = writeln!(em.ir, "  {smcp} = inttoptr i64 %smc_ptr_i to ptr");
+        let _ = writeln!(em.ir, "  {ep} = load atomic i64, ptr {smcp} monotonic, align 8");
+        let _ = writeln!(em.ir, "  {eplo} = trunc i64 {ep} to i32");
+        let _ = writeln!(em.ir, "  {epok} = icmp eq i32 {eplo}, 0");
+        let _ = writeln!(em.ir, "  br i1 {epok}, label %pic_hit_{tag}, label %pic_miss_{tag}, !prof !98");
+
+        let _ = writeln!(em.ir, "pic_hit_{tag}:");
+        let nextp = em.next_tmp();
+        let saved_next = em.next_tmp();
+        let tp = em.next_tmp();
+        let bp = em.next_tmp();
+        let ti = em.next_tmp();
+        let bi = em.next_tmp();
+        let is_sh = em.next_tmp();
+        let _ = writeln!(em.ir, "  {nextp} = getelementptr inbounds i8, ptr %state, i64 160");
+        let _ = writeln!(em.ir, "  {saved_next} = load i64, ptr {nextp}, align 8");
+        let _ = writeln!(em.ir, "  {tp} = getelementptr inbounds [4 x i64], ptr @\"{pic_sym}\", i64 0, i64 1");
+        let _ = writeln!(em.ir, "  {bp} = getelementptr inbounds [4 x i64], ptr @\"{pic_sym}\", i64 0, i64 2");
+        let _ = writeln!(em.ir, "  {ti} = load i64, ptr {tp}, align 8");
+        let _ = writeln!(em.ir, "  {bi} = load i64, ptr {bp}, align 8");
+        let _ = writeln!(em.ir, "  {is_sh} = icmp ne i64 {bi}, 0");
+        let _ = writeln!(em.ir, "  br i1 {is_sh}, label %pic_sh_{tag}, label %pic_v1_{tag}");
+
+        let _ = writeln!(em.ir, "pic_sh_{tag}:");
+        let tfn = em.next_tmp();
+        let bptr = em.next_tmp();
+        let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {nextp}, align 8");
+        let _ = writeln!(em.ir, "  {tfn} = inttoptr i64 {ti} to ptr");
+        let _ = writeln!(em.ir, "  {bptr} = inttoptr i64 {bi} to ptr");
+        let _ = writeln!(em.ir, "  call void {tfn}(ptr %state, ptr {bptr})");
+        let _ = writeln!(em.ir, "  br label %pic_post_{tag}");
+
+        let _ = writeln!(em.ir, "pic_v1_{tag}:");
+        let v1fn = em.next_tmp();
+        let _ = writeln!(em.ir, "  store i64 0, ptr {nextp}, align 8");
+        let _ = writeln!(em.ir, "  {v1fn} = inttoptr i64 {ti} to ptr");
+        let _ = writeln!(em.ir, "  call void {v1fn}(ptr %state)");
+        let _ = writeln!(em.ir, "  br label %pic_post_{tag}");
+
+        let _ = writeln!(em.ir, "pic_post_{tag}:");
+        let pnext = em.next_tmp();
+        let rspp = em.next_tmp();
+        let prsp = em.next_tmp();
+        let ok1 = em.next_tmp();
+        let ok2 = em.next_tmp();
+        let ok = em.next_tmp();
+        let _ = writeln!(em.ir, "  {pnext} = load i64, ptr {nextp}, align 8");
+        let _ = writeln!(em.ir, "  {rspp} = getelementptr inbounds i8, ptr %state, i64 32");
+        let _ = writeln!(em.ir, "  {prsp} = load i64, ptr {rspp}, align 8");
+        let _ = writeln!(em.ir, "  {ok1} = icmp eq i64 {pnext}, {ra_v}");
+        let _ = writeln!(em.ir, "  {ok2} = icmp eq i64 {prsp}, {rsp_pre_v}");
+        let _ = writeln!(em.ir, "  {ok} = and i1 {ok1}, {ok2}");
+        let _ = writeln!(em.ir, "  store i64 {saved_next}, ptr {nextp}, align 8");
+        let _ = writeln!(em.ir, "  br i1 {ok}, label %{cont_lbl}, label %pic_tail_{tag}, !prof !98");
+
+        let _ = writeln!(em.ir, "pic_tail_{tag}:");
+        let same_rsp = em.next_tmp();
+        let u1 = em.next_tmp();
+        let sr = em.next_tmp();
+        let u2 = em.next_tmp();
+        let uo = em.next_tmp();
+        let res = em.next_tmp();
+        let _ = writeln!(em.ir, "  {same_rsp} = icmp eq i64 {prsp}, {rsp_call}");
+        let _ = writeln!(em.ir, "  {u1} = icmp eq i64 {pnext}, 0");
+        let _ = writeln!(em.ir, "  {sr} = icmp eq i64 {pnext}, {tgt_ext}");
+        let _ = writeln!(em.ir, "  {u2} = and i1 {sr}, {same_rsp}");
+        let _ = writeln!(em.ir, "  {uo} = or i1 {u1}, {u2}");
+        let _ = writeln!(em.ir, "  {res} = select i1 {uo}, i64 {tgt_ext}, i64 {pnext}");
+        let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {res}, ptr %state)");
+        let _ = writeln!(em.ir, "  br label %{cont_lbl}");
+
+        let _ = writeln!(em.ir, "pic_miss_{tag}:");
+        let _ = writeln!(em.ir, "  call void @__c86_pic1_miss(i64 {tgt_ext}, ptr %state, ptr @\"{pic_sym}\")");
+        let _ = writeln!(em.ir, "  br label %{cont_lbl}");
+
+        let _ = writeln!(em.ir, "{cont_lbl}:");
+    } else {
+        let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt_ext}, ptr %state)");
+    }
 }
 
 fn emit_ir_impl(
@@ -2027,7 +2172,11 @@ fn emit_ir_impl(
                 }
                 None => String::new(),
             };
-            let _ = writeln!(em.ir, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable{pers_clause} {{");
+            let pgo_attr = match opts.pgo_hint {
+                PgoFnHint::Cold => " cold optsize",
+                PgoFnHint::Hot | PgoFnHint::None => "",
+            };
+            let _ = writeln!(em.ir, "define dso_local void @\"#{sym_name}\"(ptr %state) uwtable{pgo_attr}{pers_clause} {{");
         }
         EmitMode::V2FastInner { sig } => {
             let mut params: Vec<String> = Vec::new();
@@ -2044,9 +2193,14 @@ fn emit_ir_impl(
             let is_ext = opts.external_v2_fast_abi && sig.is_cross_shard_eligible();
             let linkage_kw = if is_ext { "dso_local" } else { "internal" };
             let inner_sym = sig.ir_sym(opts.external_v2_fast_abi);
+            let pgo_attr = match opts.pgo_hint {
+                PgoFnHint::Hot => " inlinehint",
+                PgoFnHint::Cold => " cold optsize",
+                PgoFnHint::None => "",
+            };
             let _ = writeln!(
                 em.ir,
-                "define {linkage_kw} fastcc {ret_ty} @\"{inner_sym}\"({}) uwtable {{",
+                "define {linkage_kw} fastcc {ret_ty} @\"{inner_sym}\"({}) uwtable{pgo_attr} {{",
                 params.join(", ")
             );
         }
@@ -2140,6 +2294,54 @@ fn emit_ir_impl(
     // Precompute each block's LLVM exit label so PHI nodes match predecessors even
     // when inline `X86Op::Div`, unaligned-safe atomics, EH invokes, or Unknown #133C
     // cross-page SMC guards split a block (Unknown #88/#92/#133C).
+    // Checkpoint v50 (P1.2): Single source of truth for which non-EH `CallExternal` tokens
+    // emit a per-callsite 1-entry monomorphic inline cache (PIC-1). Selected for blocks inside
+    // natural loops or `PgoFnHint::Hot` functions, capped at 4 sites per function.
+    let pic1_call_toks: BTreeSet<ValueId> = if opts.enable_pic1 && has_state_ptr {
+        let mut loop_blocks = BTreeSet::new();
+        let mut bb_pos: BTreeMap<BlockId, usize> = BTreeMap::new();
+        for (idx, blk) in func.blocks.iter().enumerate() {
+            bb_pos.insert(blk.id, idx);
+        }
+        for (idx, blk) in func.blocks.iter().enumerate() {
+            for succ in blk.term.successors() {
+                if let Some(&s_idx) = bb_pos.get(&succ) {
+                    if s_idx <= idx {
+                        for k in s_idx..=idx {
+                            loop_blocks.insert(func.blocks[k].id);
+                        }
+                    }
+                }
+            }
+        }
+        let mut toks = BTreeSet::new();
+        'pic_scan: for blk in &func.blocks {
+            if opts.pgo_hint != PgoFnHint::Hot && !loop_blocks.contains(&blk.id) {
+                continue;
+            }
+            for inst in &blk.insts {
+                if matches!(&inst.op, X86Op::CallExternal { .. }) {
+                    if let Some(tok) = inst.dst {
+                        let is_memop = inline_memop_toks.contains(&tok);
+                        let is_eh = opts.eh_spec.as_ref().and_then(|eh| eh.find_site(inst.guest_rip)).is_some();
+                        if !is_memop && !is_eh {
+                            toks.insert(tok);
+                            if toks.len() >= 4 {
+                                break 'pic_scan;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        toks
+    } else {
+        BTreeSet::new()
+    };
+    if !pic1_call_toks.is_empty() {
+        uses_smc_guard = true;
+    }
+
     let block_exit_labels: BTreeMap<BlockId, String> = func
         .blocks
         .iter()
@@ -2191,7 +2393,8 @@ fn emit_ir_impl(
                     } else {
                         0
                     };
-                    base + eh_split + smc_split + st_split
+                    let pic1_split = if i.dst.map_or(false, |t| pic1_call_toks.contains(&t)) { 1 } else { 0 };
+                    base + eh_split + smc_split + st_split + pic1_split
                 })
                 .sum();
             let lbl = if n_splits == 0 {
@@ -4874,6 +5077,42 @@ fn emit_ir_impl(
                         );
                         let guard_smc = cross_page && !opts.allow_cross_page_v2_inlining && !callee.is_small_smc_inlineable(opts.cross_page_inline_max_bytes);
                         let call_attrs = if guard_smc { " noinline" } else { "" };
+                        // Checkpoint v50 (P1.1 Part 2A): `clobbers_state` `_v2fast` callees leave
+                        // untouched XMMs in `%state` instead of taking all 16 XMMs as `fastcc` args.
+                        // Flush any caller-modified XMM not in `callee.entry_xmms` to `%state` first
+                        // (saving/restoring the outer slot if we are ourselves inside `V2FastInner`).
+                        let mut saved_fast_xmms = SavedV2StateSlots::default();
+                        if callee.clobbers_state && has_state_ptr {
+                            for &(g, v) in in_gprs {
+                                if g == Gpr::Rsp
+                                    || callee.entry_gprs.contains(&g)
+                                    || omitted_v2_entry_vals.contains(&v)
+                                    || cur_sync.get_gpr(g) == Some(v)
+                                {
+                                    continue;
+                                }
+                                if v2_inner_sig.is_some() {
+                                    saved_fast_xmms.save_gpr_slot(&mut em, g);
+                                }
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                            }
+                            for &(x, v) in in_xmms {
+                                if callee.entry_xmms.contains(&x)
+                                    || omitted_v2_entry_vals.contains(&v)
+                                    || cur_sync.get_xmm(x) == Some(v)
+                                {
+                                    continue;
+                                }
+                                if v2_inner_sig.is_some() {
+                                    saved_fast_xmms.save_xmm_slot(&mut em, x);
+                                }
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                            }
+                        }
                         let eh_site = opts.eh_spec.as_ref().and_then(|eh| eh.find_site(inst.guest_rip).map(|s| (eh, s)));
                         if guard_smc && has_state_ptr {
                             // Unknown #133C: guard cross-page _v2fast calls with a lightweight
@@ -5142,6 +5381,9 @@ fn emit_ir_impl(
                                 "  {res_var} = call fastcc {rty} @\"{callee_ir_sym}\"({}){call_attrs}",
                                 cargs.join(", ")
                             );
+                        }
+                        if !saved_fast_xmms.is_empty() {
+                            saved_fast_xmms.emit_restore(&mut em);
                         }
                         let _ = writeln!(em.ir, "  {} = add i64 0, 0", val_name(tok));
                         em.call_sources.insert(
@@ -5486,10 +5728,30 @@ fn emit_ir_impl(
                                 }
                                 cold_deopt_blocks.push(lp);
                             } else {
-                                let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt_ext}, ptr %state)");
+                                emit_call_external_dispatch(
+                                    &mut em,
+                                    func.entry_rip,
+                                    b.id,
+                                    &mut local_split_idx,
+                                    pic1_call_toks.contains(&tok),
+                                    &tgt_ext,
+                                    &ra_v,
+                                    &val_name(rsp_pre),
+                                    &rsp_call,
+                                );
                             }
                         } else {
-                            let _ = writeln!(em.ir, "  call void @__c86_ext_call(i64 {tgt_ext}, ptr %state)");
+                            emit_call_external_dispatch(
+                                &mut em,
+                                func.entry_rip,
+                                b.id,
+                                &mut local_split_idx,
+                                pic1_call_toks.contains(&tok),
+                                &tgt_ext,
+                                &ra_v,
+                                &val_name(rsp_pre),
+                                &rsp_call,
+                            );
                         }
                     if opts.single_thread_guarded {
                         local_split_idx += 1;
@@ -5875,7 +6137,169 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  store i64 {}, ptr {p_rip}, align 8", val_name(*target_rip));
                         let _ = writeln!(em.ir, "  ret void");
                     }
-                    EmitMode::StandaloneSsa | EmitMode::V2FastInner { .. } => {
+                    EmitMode::V2FastInner { sig } => {
+                        // Checkpoint v50 (P1.1 Part 2B): Lower same-page direct TailJump via
+                        // `call fastcc` (passing RSP as-is, no `sub rsp, 8`) + `ret`.
+                        let target_va = fast_abi::resolve_direct_tail_jump_target(func, *target_rip)
+                            .ok_or_else(|| {
+                                EmitError::UnsupportedOp("indirect TailJump requires GuestContext".to_string())
+                            })?;
+                        let callee = v2_fast_callees.get(&target_va).ok_or_else(|| {
+                            EmitError::UnsupportedOp("TailJump target is not an active _v2fast callee".to_string())
+                        })?;
+                        if !fast_abi::is_same_guest_page_span(caller_page_span, callee.guest_page_span()) {
+                            return Err(EmitError::UnsupportedOp(
+                                "cross-page TailJump requires GuestContext".to_string(),
+                            ));
+                        }
+                        if opts.external_v2_fast_abi && callee.is_cross_shard_eligible() {
+                            em.needed_intrinsics.insert(callee.declare_fast_ir());
+                        }
+                        let pre_gprs: BTreeMap<Gpr, ValueId> = out_gprs.iter().copied().collect();
+                        let pre_xmms: BTreeMap<Xmm, ValueId> = out_xmms.iter().copied().collect();
+                        let mut saved_fast_xmms = SavedV2StateSlots::default();
+                        if callee.clobbers_state && has_state_ptr {
+                            for &(g, v) in out_gprs {
+                                if g == Gpr::Rsp
+                                    || callee.entry_gprs.contains(&g)
+                                    || omitted_v2_entry_vals.contains(&v)
+                                {
+                                    continue;
+                                }
+                                saved_fast_xmms.save_gpr_slot(&mut em, g);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                let _ = writeln!(em.ir, "  store i64 {}, ptr {p}, align 8", val_name(v));
+                            }
+                            for &(x, v) in out_xmms {
+                                if callee.entry_xmms.contains(&x)
+                                    || omitted_v2_entry_vals.contains(&v)
+                                {
+                                    continue;
+                                }
+                                saved_fast_xmms.save_xmm_slot(&mut em, x);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                            }
+                        }
+                        let callee_ir_sym = callee.ir_sym(opts.external_v2_fast_abi);
+                        let mut cargs: Vec<String> = Vec::new();
+                        if callee.needs_state {
+                            cargs.push("ptr %state".to_string());
+                        }
+                        for &g in &callee.entry_gprs {
+                            if let Some(&gv) = pre_gprs.get(&g) {
+                                cargs.push(format!("i64 {}", val_name(gv)));
+                            } else if sig.entry_gprs.contains(&g) {
+                                cargs.push(format!("i64 {}", Emitter::gpr_arg_name(g)));
+                            } else {
+                                cargs.push("i64 0".to_string());
+                            }
+                        }
+                        for &x in &callee.entry_xmms {
+                            if let Some(&xv) = pre_xmms.get(&x) {
+                                cargs.push(format!("<2 x i64> {}", val_name(xv)));
+                            } else if sig.entry_xmms.contains(&x) {
+                                cargs.push(format!("<2 x i64> %arg_xmm{}", x.0));
+                            } else if has_state_ptr {
+                                let slot = 12 + (x.0 as usize);
+                                let xp = em.next_tmp();
+                                let xv = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {xp} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  {xv} = load <2 x i64>, ptr {xp}, align 16");
+                                cargs.push(format!("<2 x i64> {xv}"));
+                            } else {
+                                cargs.push("<2 x i64> zeroinitializer".to_string());
+                            }
+                        }
+                        let callee_rty = callee.ret_ty();
+                        let callee_total = callee.out_gprs.len() + callee.out_xmms.len();
+                        let can_tail = saved_fast_xmms.is_empty()
+                            && sig.out_gprs == callee.out_gprs
+                            && sig.out_xmms == callee.out_xmms;
+                        let call_kw = if can_tail { "tail call" } else { "call" };
+                        let res_var = em.next_tmp();
+                        if callee_total == 0 {
+                            let _ = writeln!(em.ir, "  {call_kw} fastcc void @\"{callee_ir_sym}\"({})", cargs.join(", "));
+                        } else {
+                            let _ = writeln!(em.ir, "  {res_var} = {call_kw} fastcc {callee_rty} @\"{callee_ir_sym}\"({})", cargs.join(", "));
+                        }
+                        if !saved_fast_xmms.is_empty() {
+                            saved_fast_xmms.emit_restore(&mut em);
+                        }
+                        let sig_rty = sig.ret_ty();
+                        let sig_total = sig.out_gprs.len() + sig.out_xmms.len();
+                        if can_tail {
+                            if sig_total == 0 {
+                                let _ = writeln!(em.ir, "  ret void");
+                            } else {
+                                let _ = writeln!(em.ir, "  ret {sig_rty} {res_var}");
+                            }
+                        } else if sig_total == 0 {
+                            let _ = writeln!(em.ir, "  ret void");
+                        } else {
+                            let mut out_gpr_vals: Vec<String> = Vec::with_capacity(sig.out_gprs.len());
+                            for &g in &sig.out_gprs {
+                                if let Some(ci) = callee.out_gprs.iter().position(|&cg| cg == g) {
+                                    if callee_total == 1 {
+                                        out_gpr_vals.push(res_var.clone());
+                                    } else {
+                                        let ev = em.next_tmp();
+                                        let _ = writeln!(em.ir, "  {ev} = extractvalue {callee_rty} {res_var}, {ci}");
+                                        out_gpr_vals.push(ev);
+                                    }
+                                } else if let Some(&gv) = pre_gprs.get(&g) {
+                                    out_gpr_vals.push(val_name(gv));
+                                } else if sig.entry_gprs.contains(&g) {
+                                    out_gpr_vals.push(Emitter::gpr_arg_name(g).to_string());
+                                } else {
+                                    out_gpr_vals.push("0".to_string());
+                                }
+                            }
+                            let mut out_xmm_vals: Vec<String> = Vec::with_capacity(sig.out_xmms.len());
+                            for &x in &sig.out_xmms {
+                                if let Some(ci) = callee.out_xmms.iter().position(|&cx| cx == x) {
+                                    let field_idx = callee.out_gprs.len() + ci;
+                                    if callee_total == 1 {
+                                        out_xmm_vals.push(res_var.clone());
+                                    } else {
+                                        let ev = em.next_tmp();
+                                        let _ = writeln!(em.ir, "  {ev} = extractvalue {callee_rty} {res_var}, {field_idx}");
+                                        out_xmm_vals.push(ev);
+                                    }
+                                } else if let Some(&xv) = pre_xmms.get(&x) {
+                                    out_xmm_vals.push(val_name(xv));
+                                } else if sig.entry_xmms.contains(&x) {
+                                    out_xmm_vals.push(format!("%arg_xmm{}", x.0));
+                                } else {
+                                    out_xmm_vals.push("zeroinitializer".to_string());
+                                }
+                            }
+                            if sig_total == 1 {
+                                if let Some(v) = out_gpr_vals.first() {
+                                    let _ = writeln!(em.ir, "  ret i64 {v}");
+                                } else {
+                                    let _ = writeln!(em.ir, "  ret <2 x i64> {}", out_xmm_vals[0]);
+                                }
+                            } else {
+                                let mut cur = "poison".to_string();
+                                for (i, v) in out_gpr_vals.iter().enumerate() {
+                                    let nxt = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {nxt} = insertvalue {sig_rty} {cur}, i64 {v}, {i}");
+                                    cur = nxt;
+                                }
+                                for (j, v) in out_xmm_vals.iter().enumerate() {
+                                    let idx = sig.out_gprs.len() + j;
+                                    let nxt = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {nxt} = insertvalue {sig_rty} {cur}, <2 x i64> {v}, {idx}");
+                                    cur = nxt;
+                                }
+                                let _ = writeln!(em.ir, "  ret {sig_rty} {cur}");
+                            }
+                        }
+                    }
+                    EmitMode::StandaloneSsa => {
                         return Err(EmitError::UnsupportedOp("TailJump requires GuestContext".to_string()));
                     }
                 }
@@ -7561,5 +7985,91 @@ Between calls:
         let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile 16-GPR + %state fastcc ARM64EC");
         let dis = disassemble_coff(&obj, "#v49_16gpr_fast");
         assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn v50_p12_pic1_and_p14_pgo_hints_compile_clean_arm64ec() {
+        // Loop calling indirect function pointer `[rbx]` `edx` times:
+        //   push rbx; push rsi; sub rsp, 0x28
+        //   mov rbx, rcx; mov esi, edx
+        // loop:
+        //   call qword ptr [rbx]
+        //   dec esi
+        //   jne loop
+        //   add rsp, 0x28; pop rsi; pop rbx; ret
+        let code: &[u8] = &[
+            0x53, 0x56, 0x48, 0x83, 0xec, 0x28,
+            0x48, 0x89, 0xcb, 0x89, 0xd6,
+            0xff, 0x13,             // call qword ptr [rbx]
+            0xff, 0xce,             // dec esi
+            0x75, 0xfa,             // jne -6 (back to call [rbx])
+            0x48, 0x83, 0xc4, 0x28, 0x5e, 0x5b, 0xc3,
+        ];
+        let mut func = lift_function("pic1_loop", 0x140008000, code, &LiftConfig::default()).unwrap();
+        aot_x86_ir::passes::run_default_pipeline(&mut func, &aot_x86_ir::passes::tso_relax::TsoConfig::default());
+        let mut opts = EmitOptions::default();
+        opts.enable_pic1 = true;
+        opts.pgo_hint = PgoFnHint::Hot;
+        let (ir, intrs, _) = emit_guest_context_function_ir_with_callees(
+            &func,
+            "pic1_loop",
+            &opts,
+            false,
+            &BTreeMap::new(),
+        )
+        .expect("emit PIC-1 loop IR");
+        assert!(ir.contains("@__c86_pic1_miss"), "loop-nested CallExternal must emit PIC-1:\n{ir}");
+        assert!(
+            intrs.iter().any(|d| d.contains("internal global [4 x i64] zeroinitializer")),
+            "PIC-1 must emit per-callsite 4x i64 global: {intrs:?}"
+        );
+        let obj = aot_llvm_sys::compile_ir(&ir, &opts.triple, &opts.cpu, &opts.features, 2)
+            .expect("PIC-1 IR must compile cleanly to ARM64EC");
+        assert!(obj.object_bytes.len() > 64);
+
+        // Also verify Cold hint emits `cold optsize`
+        opts.enable_pic1 = false;
+        opts.pgo_hint = PgoFnHint::Cold;
+        let (ir_cold, _, _) = emit_guest_context_function_ir_with_callees(
+            &func,
+            "pic1_loop_cold",
+            &opts,
+            false,
+            &BTreeMap::new(),
+        )
+        .expect("emit cold IR");
+        assert!(ir_cold.contains("cold optsize"), "Cold PgoFnHint must emit `cold optsize`:\n{ir_cold}");
+    }
+
+    #[test]
+    fn v50_p11_part2b_same_page_direct_tail_jump_v2fast_compiles_arm64ec() {
+        // Wrapper at 0x140005000: add rcx, 1; jmp 0x140005040 (same page)
+        let wrap_code: &[u8] = &[0x48, 0x83, 0xc1, 0x01, 0xe9, 0x37, 0x00, 0x00, 0x00];
+        // Target at 0x140005040: mov rax, rcx; ret
+        let tgt_code: &[u8] = &[0x48, 0x89, 0xc8, 0xc3];
+        let mut f_wrap = lift_function("tj_wrap", 0x140005000, wrap_code, &LiftConfig::default()).unwrap();
+        let mut f_tgt = lift_function("tj_tgt", 0x140005040, tgt_code, &LiftConfig::default()).unwrap();
+        let tso = aot_x86_ir::passes::tso_relax::TsoConfig::default();
+        aot_x86_ir::passes::run_default_pipeline(&mut f_wrap, &tso);
+        aot_x86_ir::passes::run_default_pipeline(&mut f_tgt, &tso);
+        let fast = build_v2_fast_callees(&[
+            (0x140005000, "tj_wrap", &f_wrap),
+            (0x140005040, "tj_tgt", &f_tgt),
+        ]);
+        let opts = EmitOptions::default();
+        let (ir_tgt, intrs_t, _) = emit_guest_context_function_ir_with_callees(&f_tgt, "tj_tgt", &opts, false, &fast).unwrap();
+        let (ir_wrap, intrs_w, _) = emit_guest_context_function_ir_with_callees(&f_wrap, "tj_wrap", &opts, true, &fast).unwrap();
+        assert!(ir_wrap.contains("call fastcc { i64, i64 } @\"#tj_tgt_v2\""), "same-page TailJump wrapper should call _v2fast callee directly:\n{ir_wrap}");
+        assert!(!ir_wrap.contains("sub i64 %v4, 8"), "TailJump must pass RSP as-is without sub rsp, 8:\n{ir_wrap}");
+        let mut full = format!("{ir_tgt}\n{ir_wrap}\n");
+        let mut all_i = intrs_t;
+        all_i.extend(intrs_w);
+        for d in all_i {
+            full.push_str(&d);
+            full.push('\n');
+        }
+        let obj = aot_llvm_sys::compile_ir(&full, &opts.triple, &opts.cpu, &opts.features, 2)
+            .expect("P1.1 Part 2B TailJump _v2fast must compile cleanly to ARM64EC");
+        assert!(obj.object_bytes.len() > 64);
     }
 }

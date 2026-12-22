@@ -3,6 +3,7 @@
 pub mod addr_fold;
 pub mod align_provenance;
 pub mod dead_flags;
+pub mod devirt;
 pub mod fresh_alloc_provenance;
 pub mod phi_simplify;
 pub mod rdata_provenance;

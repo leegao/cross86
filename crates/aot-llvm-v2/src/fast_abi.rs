@@ -265,16 +265,23 @@ pub struct FnSummary {
     prologue_saved_xmms: BTreeSet<Xmm>,
     /// Direct callees referenced by `CallDirect` in this function.
     direct_callees: BTreeSet<u64>,
-    /// For each `(target_va, g)` in a `CallDirect.in_gprs`, which `EntryGpr`s
-    /// can reach that argument if `target_va` needs `g`.
+    /// Checkpoint v50 (P1.1 Part 2B): Same-page direct `Terminator::TailJump` callees.
+    tail_jump_callees: BTreeSet<u64>,
+    /// For each `(target_va, g)` in a `CallDirect.in_gprs` (or direct `TailJump.out_gprs`),
+    /// which `EntryGpr`s can reach that argument if `target_va` needs `g`.
     call_gpr_sources: Vec<(u64, Gpr, Vec<Gpr>)>,
-    /// For each `(target_va, x)` in a `CallDirect.in_xmms`, which `EntryXmm`s
-    /// can reach that argument if `target_va` needs `x`.
+    /// For each `(target_va, x)` in a `CallDirect.in_xmms` (or direct `TailJump.out_xmms`),
+    /// which `EntryXmm`s can reach that argument if `target_va` needs `x`.
     call_xmm_sources: Vec<(u64, Xmm, Vec<Xmm>)>,
-    /// All `EntryGpr`s emitted in `func` (needed if any `CallDirect` falls back
-    /// to `@__c86_ext_call`).
-    all_entry_gprs: BTreeSet<Gpr>,
-    all_entry_xmms: BTreeSet<Xmm>,
+    /// Checkpoint v50 (P1.1 Part 2A): Non-passthrough XMM args at `CallDirect` sites.
+    /// When a `CallDirect` falls back to `@__c86_ext_call`, untouched `EntryXmm(x)` values
+    /// remain live in `%state` and do NOT need to be pulled into `need_xmms`.
+    call_gpr_non_passthrough_sources: Vec<(u64, Gpr, Vec<Gpr>)>,
+    call_xmm_non_passthrough_sources: Vec<(u64, Xmm, Vec<Xmm>)>,
+    /// Checkpoint v50 (P1.1 Part 2B): Entry GPR/XMM sources for `TailJump.out_*` so that if
+    /// `mod_gprs`/`mod_xmms` grows in the fixpoint, `V2FastInner` has the entry reg to return.
+    tail_out_gpr_sources: Vec<(Gpr, Vec<Gpr>)>,
+    tail_out_xmm_sources: Vec<(Xmm, Vec<Xmm>)>,
     /// `CallDirect` targets whose `CallResultGpr(_, g)` can reach `Ret.out_gprs` for `g`.
     ret_gpr_call_deps: Vec<(Gpr, u64)>,
     ret_xmm_call_deps: Vec<(Xmm, u64)>,
@@ -405,6 +412,44 @@ fn trace_direct_entry_xmm(root: ValueId, defs: &HashMap<ValueId, DefKind<'_>>) -
         }
     }
     None
+}
+
+/// Checkpoint v50 (P1.1 Part 2B): Resolves `Terminator::TailJump.target_rip` through
+/// `Copy` chains to a direct RIP-relative target guest VA (`Lea { rip_rel: true, base: None, index: None }`).
+fn resolve_direct_tail_jump_target_defs(
+    root: ValueId,
+    defs: &HashMap<ValueId, DefKind<'_>>,
+) -> Option<u64> {
+    let mut cur = root;
+    let mut visited = HashSet::new();
+    while visited.insert(cur) {
+        match defs.get(&cur) {
+            Some(DefKind::Inst(X86Op::Lea(addr)))
+                if addr.rip_rel && !addr.seg_gs && addr.base.is_none() && addr.index.is_none() =>
+            {
+                return Some(addr.disp as u64);
+            }
+            Some(DefKind::Inst(X86Op::Copy(Width::W64, src))) => cur = *src,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Public helper for `lib.rs` to resolve a direct `Terminator::TailJump` target VA on `func`.
+pub fn resolve_direct_tail_jump_target(func: &X86Function, target_rip: ValueId) -> Option<u64> {
+    let mut defs: HashMap<ValueId, DefKind<'_>> = HashMap::new();
+    for b in &func.blocks {
+        for phi in &b.phis {
+            defs.insert(phi.dst, DefKind::Phi(&phi.incoming));
+        }
+        for inst in &b.insts {
+            if let Some(dst) = inst.dst {
+                defs.insert(dst, DefKind::Inst(&inst.op));
+            }
+        }
+    }
+    resolve_direct_tail_jump_target_defs(target_rip, &defs)
 }
 
 /// Unknown #130: Proves which entry-block callee-saved stack slots `[entry_rsp + off]`
@@ -1146,8 +1191,7 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
     let mut call_in_gprs: HashMap<ValueId, &'a [(Gpr, ValueId)]> = HashMap::new();
     let mut call_in_xmms: HashMap<ValueId, &'a [(Xmm, ValueId)]> = HashMap::new();
     let mut direct_callees: BTreeSet<u64> = BTreeSet::new();
-    let mut all_entry_gprs: BTreeSet<Gpr> = BTreeSet::new();
-    let mut all_entry_xmms: BTreeSet<Xmm> = BTreeSet::new();
+    let mut tail_jump_callees: BTreeSet<u64> = BTreeSet::new();
 
     for b in &func.blocks {
         for phi in &b.phis {
@@ -1159,12 +1203,6 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
             }
             match &inst.op {
                 X86Op::EntryFlags => return Err(V2FastRejectReason::EntryFlags),
-                X86Op::EntryGpr(g) => {
-                    all_entry_gprs.insert(*g);
-                }
-                X86Op::EntryXmm(x) => {
-                    all_entry_xmms.insert(*x);
-                }
                 X86Op::CallDirect {
                     target_va,
                     in_gprs,
@@ -1210,11 +1248,16 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                 local_needs_state = true;
                 has_deopt = true;
             }
-            Terminator::TailJump { .. } => {
-                // EmitMode::V2FastInner unconditionally rejects Terminator::TailJump;
-                // mixed Ret+TailJump functions must stay GuestContext so callers never
-                // emit undefined direct references to `#..._v2`.
-                return Err(V2FastRejectReason::HasTailJump);
+            Terminator::TailJump { target_rip, .. } => {
+                // Checkpoint v50 (P1.1 Part 2B): Allow direct RIP-relative TailJumps;
+                // `build_v2_fast_callees_with_stats` verifies the target is an active
+                // same-page `_v2fast` callee and prunes with `HasTailJump` otherwise.
+                if let Some(tva) = resolve_direct_tail_jump_target_defs(*target_rip, &defs) {
+                    tail_jump_callees.insert(tva);
+                    has_ret = true;
+                } else {
+                    return Err(V2FastRejectReason::HasTailJump);
+                }
             }
             _ => {}
         }
@@ -1239,6 +1282,9 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
 
     for b in &func.blocks {
         if let Terminator::Ret {
+            out_gprs, out_xmms, ..
+        }
+        | Terminator::TailJump {
             out_gprs, out_xmms, ..
         } = &b.term
         {
@@ -1341,6 +1387,10 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
     let mut prologue_saved_xmms: BTreeSet<Xmm> = BTreeSet::new();
     let mut call_gpr_sources: Vec<(u64, Gpr, Vec<Gpr>)> = Vec::new();
     let mut call_xmm_sources: Vec<(u64, Xmm, Vec<Xmm>)> = Vec::new();
+    let mut call_gpr_non_passthrough_sources: Vec<(u64, Gpr, Vec<Gpr>)> = Vec::new();
+    let mut call_xmm_non_passthrough_sources: Vec<(u64, Xmm, Vec<Xmm>)> = Vec::new();
+    let mut tail_out_gpr_sources: Vec<(Gpr, Vec<Gpr>)> = Vec::new();
+    let mut tail_out_xmm_sources: Vec<(Xmm, Vec<Xmm>)> = Vec::new();
     let ret_gpr_dep_set: HashSet<Gpr> = ret_gpr_call_deps.iter().map(|&(g, _)| g).collect();
     let ret_xmm_dep_set: HashSet<Xmm> = ret_xmm_call_deps.iter().map(|&(x, _)| x).collect();
 
@@ -1362,12 +1412,18 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     for &(g, v) in in_gprs {
                         let srcs = trace_entry_gprs(v, &defs, &call_in_gprs);
                         if !srcs.is_empty() {
+                            if g == Gpr::Rsp || trace_direct_entry_gpr(v, &defs) != Some(g) {
+                                call_gpr_non_passthrough_sources.push((*target_va, g, srcs.clone()));
+                            }
                             call_gpr_sources.push((*target_va, g, srcs));
                         }
                     }
                     for &(x, v) in in_xmms {
                         let srcs = trace_entry_xmms(v, &defs, &call_in_xmms);
                         if !srcs.is_empty() {
+                            if trace_direct_entry_xmm(v, &defs) != Some(x) {
+                                call_xmm_non_passthrough_sources.push((*target_va, x, srcs.clone()));
+                            }
                             call_xmm_sources.push((*target_va, x, srcs));
                         }
                     }
@@ -1376,6 +1432,28 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     for x in Xmm::ALL {
                         if !in_xmms.iter().any(|&(ix, _)| ix == x) {
                             call_xmm_sources.push((*target_va, x, vec![x]));
+                        }
+                    }
+                }
+                X86Op::CallExternal { target, deopt, in_xmms, .. } => {
+                    // Checkpoint v50 (P1.1 Part 2A): Trace `target` and `live_gprs` normally,
+                    // but do NOT pull untouched `EntryXmm(x)` passthroughs into `local_need_xmms`
+                    // — those remain live in `%state` across `clobbers_state` `_v2fast` calls.
+                    for eg in trace_entry_gprs(*target, &defs, &call_in_gprs) {
+                        local_need_gprs.insert(eg);
+                    }
+                    for &(g, v) in &deopt.live_gprs {
+                        if g == Gpr::Rsp || trace_direct_entry_gpr(v, &defs) != Some(g) {
+                            for eg in trace_entry_gprs(v, &defs, &call_in_gprs) {
+                                local_need_gprs.insert(eg);
+                            }
+                        }
+                    }
+                    for &(x, v) in in_xmms {
+                        if trace_direct_entry_xmm(v, &defs) != Some(x) {
+                            for ex in trace_entry_xmms(v, &defs, &call_in_xmms) {
+                                local_need_xmms.insert(ex);
+                            }
                         }
                     }
                 }
@@ -1443,6 +1521,40 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     }
                 }
             }
+            Terminator::TailJump {
+                target_rip,
+                out_gprs,
+                out_xmms,
+            } => {
+                if let Some(tva) = resolve_direct_tail_jump_target_defs(*target_rip, &defs) {
+                    for &(g, v) in out_gprs {
+                        let srcs = trace_entry_gprs(v, &defs, &call_in_gprs);
+                        if !srcs.is_empty() {
+                            call_gpr_sources.push((tva, g, srcs.clone()));
+                            tail_out_gpr_sources.push((g, srcs.clone()));
+                            if local_mod_gprs.contains(&g) {
+                                local_need_gprs.extend(srcs);
+                            }
+                        }
+                    }
+                    for &(x, v) in out_xmms {
+                        let srcs = trace_entry_xmms(v, &defs, &call_in_xmms);
+                        if !srcs.is_empty() {
+                            call_xmm_sources.push((tva, x, srcs.clone()));
+                            tail_out_xmm_sources.push((x, srcs.clone()));
+                            if local_mod_xmms.contains(&x) {
+                                local_need_xmms.extend(srcs);
+                            }
+                        }
+                    }
+                    for x in Xmm::ALL {
+                        if !out_xmms.iter().any(|&(ix, _)| ix == x) {
+                            call_xmm_sources.push((tva, x, vec![x]));
+                            tail_out_xmm_sources.push((x, vec![x]));
+                        }
+                    }
+                }
+            }
             other => {
                 for u in other.used_values() {
                     for eg in trace_entry_gprs(u, &defs, &call_in_gprs) {
@@ -1495,10 +1607,13 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
         prologue_saved_gprs,
         prologue_saved_xmms,
         direct_callees,
+        tail_jump_callees,
         call_gpr_sources,
         call_xmm_sources,
-        all_entry_gprs,
-        all_entry_xmms,
+        call_gpr_non_passthrough_sources,
+        call_xmm_non_passthrough_sources,
+        tail_out_gpr_sources,
+        tail_out_xmm_sources,
         ret_gpr_call_deps,
         ret_xmm_call_deps,
         local_escape_gprs,
@@ -2085,6 +2200,31 @@ pub fn build_v2_fast_callees_with_stats(
     }
 
     loop {
+        // Checkpoint v50 (P1.1 Part 2B): Prune any active function with a direct TailJump
+        // whose target is not active or is cross-page (to fixpoint before register propagation).
+        loop {
+            let mut tj_prune: Vec<u64> = Vec::new();
+            for &va in &active {
+                let s = &summaries[&va];
+                if s.tail_jump_callees.iter().any(|tva| {
+                    !active.contains(tva)
+                        || !is_same_guest_page_span(
+                            (s.guest_page_start, s.guest_page_end),
+                            (summaries[tva].guest_page_start, summaries[tva].guest_page_end),
+                        )
+                }) {
+                    tj_prune.push(va);
+                }
+            }
+            if tj_prune.is_empty() {
+                break;
+            }
+            for va in tj_prune {
+                active.remove(&va);
+                stats.record_reject(V2FastRejectReason::HasTailJump);
+            }
+        }
+
         // Compute monotone fixpoint of (needs_state, mod_gprs, mod_xmms, need_gprs, need_xmms)
         // for the current `active` candidate set.
         let mut needs_state: BTreeMap<u64, bool> = BTreeMap::new();
@@ -2129,8 +2269,18 @@ pub fn build_v2_fast_callees_with_stats(
                         // Fallback to `@__c86_ext_call`: needs & clobbers `%state` and all entry regs.
                         ns = true;
                         cs = true;
-                        ng.extend(s.all_entry_gprs.iter().copied());
-                        nx.extend(s.all_entry_xmms.iter().copied());
+                        for (dep_va, _, srcs) in &s.call_gpr_non_passthrough_sources {
+                            if *dep_va == tva {
+                                ng.extend(srcs.iter().copied());
+                            }
+                        }
+                        // Checkpoint v50 (P1.1 Part 2A): Untouched EntryXmm(x) passthroughs remain
+                        // live in `%state`; only pull non-passthrough XMM args into `need_xmms`.
+                        for (dep_va, _, srcs) in &s.call_xmm_non_passthrough_sources {
+                            if *dep_va == tva {
+                                nx.extend(srcs.iter().copied());
+                            }
+                        }
                         for &(g, dep_va) in &s.ret_gpr_call_deps {
                             if dep_va == tva {
                                 mg.insert(g);
@@ -2191,6 +2341,12 @@ pub fn build_v2_fast_callees_with_stats(
                         }
                     }
                 }
+                for &tva in &s.tail_jump_callees {
+                    if active.contains(&tva) {
+                        if needs_state[&tva] { ns = true; }
+                        if clobbers_state[&tva] { cs = true; }
+                    }
+                }
                 if ns && !needs_state[&va] {
                     needs_state.insert(va, true);
                     changed = true;
@@ -2220,6 +2376,15 @@ pub fn build_v2_fast_callees_with_stats(
                         add_mg.push(g);
                     }
                 }
+                for &tva in &s.tail_jump_callees {
+                    if active.contains(&tva) {
+                        for &g in &mod_gprs[&tva] {
+                            if !mod_gprs[&va].contains(&g) {
+                                add_mg.push(g);
+                            }
+                        }
+                    }
+                }
                 if !add_mg.is_empty() {
                     mod_gprs.get_mut(&va).unwrap().extend(add_mg);
                     changed = true;
@@ -2228,6 +2393,15 @@ pub fn build_v2_fast_callees_with_stats(
                 for &(x, tva) in &s.ret_xmm_call_deps {
                     if active.contains(&tva) && mod_xmms[&tva].contains(&x) && !mod_xmms[&va].contains(&x) {
                         add_mx.push(x);
+                    }
+                }
+                for &tva in &s.tail_jump_callees {
+                    if active.contains(&tva) {
+                        for &x in &mod_xmms[&tva] {
+                            if !mod_xmms[&va].contains(&x) {
+                                add_mx.push(x);
+                            }
+                        }
                     }
                 }
                 if !add_mx.is_empty() {
@@ -2245,6 +2419,15 @@ pub fn build_v2_fast_callees_with_stats(
                         }
                     }
                 }
+                for (g, srcs) in &s.tail_out_gpr_sources {
+                    if mod_gprs[&va].contains(g) {
+                        for &eg in srcs {
+                            if !need_gprs[&va].contains(&eg) {
+                                add_ng.push(eg);
+                            }
+                        }
+                    }
+                }
                 if !add_ng.is_empty() {
                     need_gprs.get_mut(&va).unwrap().extend(add_ng);
                     changed = true;
@@ -2252,6 +2435,15 @@ pub fn build_v2_fast_callees_with_stats(
                 let mut add_nx = Vec::new();
                 for (tva, x, srcs) in &s.call_xmm_sources {
                     if active.contains(tva) && need_xmms[tva].contains(x) {
+                        for &ex in srcs {
+                            if !need_xmms[&va].contains(&ex) {
+                                add_nx.push(ex);
+                            }
+                        }
+                    }
+                }
+                for (x, srcs) in &s.tail_out_xmm_sources {
+                    if mod_xmms[&va].contains(x) {
                         for &ex in srcs {
                             if !need_xmms[&va].contains(&ex) {
                                 add_nx.push(ex);
@@ -2289,7 +2481,7 @@ pub fn build_v2_fast_callees_with_stats(
         // Prune any function that exceeds the ARM64 fastcc register budget.
         let mut to_remove: Vec<(u64, V2FastRejectReason)> = Vec::new();
         for &va in &active {
-            let max_in_gprs = 16; // Checkpoint v49 (P1.1): fastcc passes >8 integer args on host stack; outputs remain <=8 for Unknown #122
+            let max_in_gprs = if needs_state[&va] { 11 } else { 12 }; // Checkpoint v50: reverted from 16 to Phase C4 cap (11/12) after v49 ARM64 CI showed +3,136 [sp spills & -5.7%..-12.0% zstd regression
             let reason = if mod_gprs[&va].len() > 8 {
                 Some(V2FastRejectReason::OutGprsOverflow)
             } else if need_gprs[&va].len() > max_in_gprs {
@@ -2631,8 +2823,8 @@ mod tests {
             "fixture must contain both Ret and TailJump"
         );
         assert!(
-            summarize_v2_fast_callee(&func, "mixed_tail").is_none(),
-            "function with Terminator::TailJump must be excluded from V2FastInner summarization"
+            analyze_v2_fast_callee(&func, "mixed_tail").is_none(),
+            "function with external/cross-page Terminator::TailJump must be excluded from _v2fast"
         );
     }
 
@@ -2723,5 +2915,52 @@ mod tests {
         );
         assert_eq!(stats.accepted, 0);
         assert_eq!(stats.rejected.get(&V2FastRejectReason::HasDeopt).copied(), Some(1));
+    }
+
+    #[test]
+    fn v50_p11_part2a_clobbers_state_keeps_untouched_xmms_in_state() {
+        // Function calling an indirect target (`call rax`) without touching any XMM:
+        // sub rsp, 0x28; call rax; add rsp, 0x28; ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+            0xff, 0xd0,             // call rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("ext_caller", 0x140004000, code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut func, &TsoConfig::default());
+        let sig = analyze_v2_fast_callee(&func, "ext_caller")
+            .expect("P1.1 Part 2A: function with CallExternal and untouched XMMs must be _v2fast eligible!");
+        assert!(sig.clobbers_state, "CallExternal must set clobbers_state=true");
+        assert!(
+            sig.entry_xmms.is_empty(),
+            "untouched XMMs must remain in %state, not entry_xmms: {:?}",
+            sig.entry_xmms
+        );
+    }
+
+    #[test]
+    fn v50_p11_part2b_same_page_direct_tail_jump_promoted_to_v2fast() {
+        // Wrapper at 0x140005000: add rcx, 1; jmp 0x140005040 (same 4 KiB page!)
+        let wrap_code: &[u8] = &[
+            0x48, 0x83, 0xc1, 0x01,       // add rcx, 1
+            0xe9, 0x37, 0x00, 0x00, 0x00, // jmp 0x140005040
+        ];
+        // Target at 0x140005040: mov rax, rcx; ret
+        let tgt_code: &[u8] = &[
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0xc3,             // ret
+        ];
+        let mut f_wrap = lift_function("tj_wrap", 0x140005000, wrap_code, &LiftConfig::default()).unwrap();
+        let mut f_tgt = lift_function("tj_tgt", 0x140005040, tgt_code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut f_wrap, &TsoConfig::default());
+        run_default_pipeline(&mut f_tgt, &TsoConfig::default());
+        let fast = build_v2_fast_callees(&[
+            (0x140005000, "tj_wrap", &f_wrap),
+            (0x140005040, "tj_tgt", &f_tgt),
+        ]);
+        let w = fast.get(&0x140005000).expect("same-page direct TailJump wrapper must be _v2fast!");
+        assert!(w.entry_gprs.contains(&Gpr::Rcx), "wrapper must need rcx: {:?}", w.entry_gprs);
+        assert!(w.out_gprs.contains(&Gpr::Rax), "wrapper must propagate target out_gprs (rax): {:?}", w.out_gprs);
     }
 }

@@ -728,6 +728,7 @@ fn analyze_binary(pe_path: &str, cli: CliOpts) -> Result<Option<BinaryBaselineMe
             relaxed_tso: false,
             store_release_non_loop_scalars: false,
             vector_relaxed: false,
+            disable_loop_unroll: false,
             max_layer: cli.tso_layer,
         };
         let v2_emit_opts = aot_llvm_v2::EmitOptions {

@@ -358,6 +358,7 @@ fn partition_shards_lpt(
     funcs: &[aot_cfg::FunctionSpanSet],
     ir_weights: &BTreeMap<u32, usize>,
     call_edges: &BTreeMap<u32, Vec<u32>>,
+    pgo_raw_weights: Option<&BTreeMap<u32, u64>>,
     max_funcs: usize,
     max_guest_bytes: usize,
     min_shards: usize,
@@ -421,42 +422,76 @@ fn partition_shards_lpt(
         work_units.push((total_w, total_b, first_rva, idxs));
     }
 
-    work_units.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    // Checkpoint v50 (P1.4): When a PGO profile is supplied, place hot work units first
+    // so hot caller/callee clusters claim shard affinity before cold functions fill slack.
+    let unit_hot_weight = |idxs: &[usize]| -> u64 {
+        let Some(pgo) = pgo_raw_weights else { return 0; };
+        idxs.iter()
+            .map(|&idx| pgo.get(&funcs[idx].root_rva).copied().unwrap_or(0))
+            .fold(0u64, |acc, v| acc.saturating_add(v))
+    };
+    work_units.sort_by(|a, b| {
+        unit_hot_weight(&b.3)
+            .cmp(&unit_hot_weight(&a.3))
+            .then_with(|| b.0.cmp(&a.0))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
 
-    // Checkpoint v49 (P1.3): Build undirected call-graph affinity map so callers and callees
-    // co-locate in the same LLVM shard (within a 20% LPT balance slack) for intra-shard inlining.
-    let mut affinity_adj: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    // Checkpoint v49/v50 (P1.3 + P1.4): Build undirected call-graph affinity map (weighted by
+    // PGO hotness when available) so hot callers and callees co-locate in the same LLVM shard
+    // within a 20% LPT balance slack for intra-shard inlining.
+    let mut affinity_adj: BTreeMap<u32, BTreeMap<u32, u64>> = BTreeMap::new();
     for (&src_rva, dsts) in call_edges {
         for &dst_rva in dsts {
             if src_rva != dst_rva {
-                affinity_adj.entry(src_rva).or_default().insert(dst_rva);
-                affinity_adj.entry(dst_rva).or_default().insert(src_rva);
+                let edge_w: u64 = if let Some(pgo) = pgo_raw_weights {
+                    let h = pgo.get(&src_rva).copied().unwrap_or(0)
+                        .max(pgo.get(&dst_rva).copied().unwrap_or(0));
+                    if h > 0 {
+                        1u64.saturating_add((64 - h.leading_zeros()) as u64 * 4)
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                let e1 = affinity_adj.entry(src_rva).or_default().entry(dst_rva).or_insert(0);
+                *e1 = (*e1).max(edge_w);
+                let e2 = affinity_adj.entry(dst_rva).or_default().entry(src_rva).or_insert(0);
+                *e2 = (*e2).max(edge_w);
             }
         }
     }
     let total_w: usize = work_units.iter().map(|u| u.0).sum();
-    let balance_slack: usize = (total_w / num_shards.max(1)) / 5;
+    let target_bin_w: usize = total_w / num_shards.max(1);
+    let balance_slack: usize = target_bin_w / 5;
 
     let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_shards];
     let mut bin_weights: Vec<usize> = vec![0; num_shards];
     let mut bin_rvas: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); num_shards];
     for (w, _b, _rva, idxs) in work_units {
         let min_w = *bin_weights.iter().min().unwrap_or(&0);
-        let max_allowed_w = min_w.saturating_add(balance_slack);
+        let is_hot_unit = unit_hot_weight(&idxs) > 0;
+        let max_allowed_w = if is_hot_unit {
+            min_w.saturating_add(balance_slack).max(target_bin_w.saturating_add(balance_slack).saturating_sub(w))
+        } else {
+            min_w.saturating_add(balance_slack)
+        };
         let mut best = 0usize;
-        let mut best_aff = 0usize;
+        let mut best_aff = 0u64;
         let mut found_affine = false;
         if !affinity_adj.is_empty() {
             for i in 0..num_shards {
                 if bin_weights[i] > max_allowed_w {
                     continue;
                 }
-                let mut aff = 0usize;
+                let mut aff = 0u64;
                 for &idx in &idxs {
                     if let Some(nbrs) = affinity_adj.get(&funcs[idx].root_rva) {
-                        for n in nbrs {
+                        for (n, &ew) in nbrs {
                             if bin_rvas[i].contains(n) {
-                                aff += 1;
+                                aff = aff.saturating_add(ew);
                             }
                         }
                     }
@@ -1107,11 +1142,49 @@ fn run() -> Result<(), String> {
         map
     };
     let v2_inline_memop_set: BTreeSet<u64> = v2_memop_targets.keys().copied().collect();
+    let v2_rdata_fn_ptrs: BTreeMap<u64, u64> = if use_v2_ir && !pe.has_writable_code_section {
+        let valid_fn_vas: BTreeSet<u64> = funcs
+            .iter()
+            .map(|f| pe.image_base + f.root_rva as u64)
+            .collect();
+        let iat_vas: BTreeSet<u64> = pe
+            .import_iat_rvas_matching(|_| true)
+            .into_iter()
+            .map(|rva| pe.image_base + rva as u64)
+            .collect();
+        let mut map: BTreeMap<u64, u64> = BTreeMap::new();
+        for sl in &v2_rodata_slices {
+            let align_rem = (sl.va & 7) as usize;
+            let start = if align_rem == 0 { 0 } else { 8 - align_rem };
+            let mut off = start;
+            while off + 8 <= sl.bytes.len() {
+                let slot_va = sl.va + off as u64;
+                if !iat_vas.contains(&slot_va) {
+                    let val = u64::from_le_bytes(sl.bytes[off..off + 8].try_into().unwrap());
+                    if valid_fn_vas.contains(&val) {
+                        map.insert(slot_va, val);
+                    }
+                }
+                off += 8;
+            }
+        }
+        if !map.is_empty() {
+            eprintln!(
+                "[v2] P1.2 static .rdata fn-ptr scan: {} immutable slots -> known PE functions (excluded {} IAT slots)",
+                map.len(),
+                iat_vas.len(),
+            );
+        }
+        map
+    } else {
+        BTreeMap::new()
+    };
     if let Some(ref mut eopts) = v2_emit_opts_opt {
         eopts.allocators = v2_aligned_allocators.clone();
         eopts.memop_targets = v2_memop_targets;
         eopts.tso_memop_fences = !effective_relaxed_tso;
         eopts.external_cpuid_helper = true;
+        eopts.enable_pic1 = use_v2_ir && !pe.has_writable_code_section;
         if v2_c86meta && !pe.has_writable_code_section {
             eopts.cross_page_inline_max_bytes = 128;
         }
@@ -1159,6 +1232,7 @@ fn run() -> Result<(), String> {
                 edges: Vec<u32>,
                 summary: Result<aot_llvm_v2::FnSummary, aot_llvm_v2::V2FastRejectReason>,
                 dual_st_cand: Option<aot_llvm_v2::DualStCandidate>,
+                devirt_calls: usize,
             },
             Err {
                 idx: usize,
@@ -1169,6 +1243,7 @@ fn run() -> Result<(), String> {
         let pe_ref = &pe;
         let funcs_ref = &funcs;
         let rodata_ref = &v2_rodata_slices;
+        let rdata_fn_ptrs_ref = &v2_rdata_fn_ptrs;
         let _allocs_ref = &v2_allocators;
         let aligned_allocs_ref = &v2_aligned_allocators;
         let num_pre_workers = jobs.min(eligible_idxs.len().max(1)).max(1);
@@ -1207,6 +1282,11 @@ fn run() -> Result<(), String> {
                                 rodata_ref,
                             ) {
                                 Ok(mut v2_fn) => {
+                                    let devirt_calls = if !rdata_fn_ptrs_ref.is_empty() {
+                                        aot_x86_ir::passes::devirt::devirtualize_rdata_calls(&mut v2_fn, rdata_fn_ptrs_ref)
+                                    } else {
+                                        0
+                                    };
                                     aot_x86_ir::passes::run_pipeline_for_prepass(
                                         &mut v2_fn,
                                         &v2_lift_cfg.rdata_ranges,
@@ -1261,6 +1341,7 @@ fn run() -> Result<(), String> {
                                         edges,
                                         summary,
                                         dual_st_cand,
+                                        devirt_calls,
                                     });
                                 }
                                 Err(err) => {
@@ -1279,6 +1360,7 @@ fn run() -> Result<(), String> {
 
         let mut flat: Vec<PrePassOutcome> = worker_outcomes.into_iter().flatten().collect();
         let mut prepass_rejects: BTreeMap<aot_llvm_v2::V2FastRejectReason, usize> = BTreeMap::new();
+        let mut total_devirt_calls: usize = 0;
         flat.sort_by_key(|o| match o {
             PrePassOutcome::Ok { idx, .. } | PrePassOutcome::Err { idx, .. } => *idx,
         });
@@ -1298,7 +1380,9 @@ fn run() -> Result<(), String> {
                     edges,
                     summary,
                     dual_st_cand,
+                    devirt_calls,
                 } => {
+                    total_devirt_calls += devirt_calls;
                     allowed_rvas.insert(root_rva);
                     v2_ir_weights.insert(root_rva, ir_weight);
                     if let Some(ss) = sync_summary {
@@ -1398,11 +1482,12 @@ fn run() -> Result<(), String> {
         }
         v2_fast_callees.retain(|_, c| c.is_cross_shard_eligible());
         eprintln!(
-            "[v2] sharded streaming metadata pre-pass (Unknown #118/#119): {} v2-eligible, {} summaries -> {} cross-shard _v2fast callees, {} call-edge roots in {:.2}s (0 IR text retained)",
+            "[v2] sharded streaming metadata pre-pass (Unknown #118/#119): {} v2-eligible, {} summaries -> {} cross-shard _v2fast callees, {} call-edge roots, {} static .rdata devirt calls in {:.2}s (0 IR text retained)",
             allowed_rvas.len(),
             summary_cnt,
             v2_fast_callees.len(),
             v2_direct_call_edges.len(),
+            total_devirt_calls,
             pre_t0.elapsed().as_secs_f64(),
         );
         eprintln!(
@@ -1482,6 +1567,9 @@ fn run() -> Result<(), String> {
             let sym = format!("c86_aot_fn_{root_rva:08x}");
             match aot_x86_ir::lift::lift_function_with_rodata(&sym, guest_va, bytes, v2_lift_cfg, &v2_rodata_slices) {
                 Ok(mut v2_fn) => {
+                    if !v2_rdata_fn_ptrs.is_empty() {
+                        let _ = aot_x86_ir::passes::devirt::devirtualize_rdata_calls(&mut v2_fn, &v2_rdata_fn_ptrs);
+                    }
                     aot_x86_ir::passes::run_pipeline_with_full_context(
                         &mut v2_fn,
                         v2_tso_cfg,
@@ -1896,33 +1984,77 @@ fn run() -> Result<(), String> {
         .map(|(sym, spec)| (sym.clone(), spec.clone()))
         .collect();
 
+    let (pgo_raw_weights, pgo_hot_rvas): (Option<BTreeMap<u32, u64>>, Option<BTreeSet<u32>>) =
+        if let Some(ref ppath) = pgo_profile_path {
+            let raw_hits = parse_pgo_profile_file(ppath)?;
+            let mut hot: BTreeSet<u32> = raw_hits.keys().copied().collect();
+            // Expand hot set by 1-hop direct call edges (caller->callee and reverse) so hot
+            // callers' callees stay at full -O2 and receive inlinehint.
+            let seed: Vec<u32> = hot.iter().copied().collect();
+            for (&src_rva, dsts) in &v2_direct_call_edges {
+                if seed.contains(&src_rva) {
+                    hot.extend(dsts.iter().copied());
+                } else if dsts.iter().any(|c| seed.contains(c)) {
+                    hot.insert(src_rva);
+                }
+            }
+            eprintln!(
+                "[pgo] loaded --pgo-profile='{}': {} raw hot RVAs -> {} hot RVAs after 1-hop expansion (cold shards compile at -O1)",
+                ppath,
+                raw_hits.len(),
+                hot.len(),
+            );
+            (Some(raw_hits), Some(hot))
+        } else {
+            (None, None)
+        };
     let chunks: Vec<Vec<aot_cfg::FunctionSpanSet>> = if sharded && use_v2_ir {
-        partition_shards_lpt(&funcs, &v2_ir_weights, &v2_direct_call_edges, shard_size, shard_bytes, jobs, &bisect)
+        let ch = partition_shards_lpt(
+            &funcs,
+            &v2_ir_weights,
+            &v2_direct_call_edges,
+            pgo_raw_weights.as_ref(),
+            shard_size,
+            shard_bytes,
+            jobs,
+            &bisect,
+        );
+        if !v2_direct_call_edges.is_empty() && ch.len() > 1 {
+            let mut rva_shard: BTreeMap<u32, usize> = BTreeMap::new();
+            for (si, sh) in ch.iter().enumerate() {
+                for f in sh {
+                    rva_shard.insert(f.root_rva, si);
+                }
+            }
+            let mut total_edges = 0usize;
+            let mut intra_edges = 0usize;
+            for (&src, dsts) in &v2_direct_call_edges {
+                if let Some(&s_src) = rva_shard.get(&src) {
+                    for &dst in dsts {
+                        if let Some(&s_dst) = rva_shard.get(&dst) {
+                            total_edges += 1;
+                            if s_src == s_dst {
+                                intra_edges += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if total_edges > 0 {
+                eprintln!(
+                    "[v2] P1.3/P1.4 shard call-graph affinity: {intra_edges}/{total_edges} ({:.1}%) direct call edges intra-shard across {} shards (pgo={})",
+                    (intra_edges as f64) * 100.0 / (total_edges as f64),
+                    ch.len(),
+                    pgo_raw_weights.is_some(),
+                );
+            }
+        }
+        ch
     } else {
         partition_shards(&funcs, shard_size, shard_bytes, &bisect)
             .into_iter()
             .map(|sl| sl.to_vec())
             .collect()
-    };
-    let pgo_hot_rvas: Option<BTreeSet<u32>> = if let Some(ref ppath) = pgo_profile_path {
-        let raw_hits = parse_pgo_profile_file(ppath)?;
-        let mut hot: BTreeSet<u32> = raw_hits.keys().copied().collect();
-        // Expand hot set by 1-hop direct call edges so hot callers' callees stay at full -O2.
-        let seed: Vec<u32> = hot.iter().copied().collect();
-        for (&callee_rva, callers) in &v2_direct_call_edges {
-            if callers.iter().any(|c| seed.contains(c)) {
-                hot.insert(callee_rva);
-            }
-        }
-        eprintln!(
-            "[pgo] loaded --pgo-profile='{}': {} raw hot RVAs -> {} hot RVAs after 1-hop expansion (cold shards compile at -O1)",
-            ppath,
-            raw_hits.len(),
-            hot.len(),
-        );
-        Some(hot)
-    } else {
-        None
     };
     let num_shards = chunks.len();
     let ctx = ShardCompileContext {
@@ -1940,6 +2072,7 @@ fn run() -> Result<(), String> {
         v2_direct_call_edges: &v2_direct_call_edges,
         v2_lift_cfg: v2_lift_cfg_opt.as_ref(),
         v2_rodata_slices: &v2_rodata_slices,
+        v2_rdata_fn_ptrs: &v2_rdata_fn_ptrs,
         v2_tso_cfg: v2_tso_cfg_opt.as_ref(),
         v2_emit_opts: v2_emit_opts_opt.as_ref(),
         v2_fast_callees: &v2_fast_callees,
@@ -2396,6 +2529,54 @@ fn emit_meta_sections(
         writeln!(ir, "  tail call void %h(i64 %target_rip, ptr %state)").unwrap();
         writeln!(ir, "  ret void").unwrap();
         writeln!(ir, "}}\n").unwrap();
+
+        // Checkpoint v50 (P1.2 Part B): Per-callsite 1-entry write-once lock-free monomorphic
+        // inline cache miss helper. Dispatches via `@__c86_ext_call` first, then checks if
+        // `@c86_ic_cache` now holds a verified entry for `%target_rip` (so PIC-1 inherits
+        // Unknown #165's safety invariants — never caching EH-throwing or non-AOT targets),
+        // and populates `pic_slot` once via cmpxchg on `pic_slot[3]` (state: 0->1->2) +
+        // release store on `pic_slot[0] = target_rip`.
+        writeln!(ir, "define dso_local void @__c86_pic1_miss(i64 %target_rip, ptr %state, ptr %pic_slot) noinline uwtable {{").unwrap();
+        writeln!(ir, "entry:").unwrap();
+        writeln!(ir, "  call void @__c86_ext_call(i64 %target_rip, ptr %state)").unwrap();
+        writeln!(ir, "  %valid = icmp ugt i64 %target_rip, 1").unwrap();
+        writeln!(ir, "  br i1 %valid, label %chk_slot, label %done").unwrap();
+        writeln!(ir, "chk_slot:").unwrap();
+        writeln!(ir, "  %st_p = getelementptr inbounds [4 x i64], ptr %pic_slot, i64 0, i64 3").unwrap();
+        writeln!(ir, "  %st_cur = load atomic i64, ptr %st_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %is_empty = icmp eq i64 %st_cur, 0").unwrap();
+        writeln!(ir, "  br i1 %is_empty, label %probe_ic, label %done").unwrap();
+        writeln!(ir, "probe_ic:").unwrap();
+        writeln!(ir, "  %h1 = lshr i64 %target_rip, 4").unwrap();
+        writeln!(ir, "  %h2 = lshr i64 %target_rip, 12").unwrap();
+        writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
+        writeln!(ir, "  %slot = and i64 %hx, 255").unwrap();
+        writeln!(ir, "  %base_idx = shl nuw nsw i64 %slot, 2").unwrap();
+        writeln!(ir, "  %ic_rip_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %base_idx").unwrap();
+        writeln!(ir, "  %ic_rip = load atomic i64, ptr %ic_rip_p acquire, align 8").unwrap();
+        writeln!(ir, "  %ic_hit = icmp eq i64 %ic_rip, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %ic_hit, label %try_claim, label %done").unwrap();
+        writeln!(ir, "try_claim:").unwrap();
+        writeln!(ir, "  %cas = cmpxchg ptr %st_p, i64 0, i64 1 acq_rel monotonic").unwrap();
+        writeln!(ir, "  %won = extractvalue {{ i64, i1 }} %cas, 1").unwrap();
+        writeln!(ir, "  br i1 %won, label %fill, label %done").unwrap();
+        writeln!(ir, "fill:").unwrap();
+        writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
+        writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
+        writeln!(ir, "  %ic_tramp_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
+        writeln!(ir, "  %ic_body_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
+        writeln!(ir, "  %tramp_i = load i64, ptr %ic_tramp_p, align 8").unwrap();
+        writeln!(ir, "  %body_i = load i64, ptr %ic_body_p, align 8").unwrap();
+        writeln!(ir, "  %p_tramp = getelementptr inbounds [4 x i64], ptr %pic_slot, i64 0, i64 1").unwrap();
+        writeln!(ir, "  %p_body = getelementptr inbounds [4 x i64], ptr %pic_slot, i64 0, i64 2").unwrap();
+        writeln!(ir, "  store i64 %tramp_i, ptr %p_tramp, align 8").unwrap();
+        writeln!(ir, "  store i64 %body_i, ptr %p_body, align 8").unwrap();
+        writeln!(ir, "  store atomic i64 %target_rip, ptr %pic_slot release, align 8").unwrap();
+        writeln!(ir, "  store atomic i64 2, ptr %st_p release, align 8").unwrap();
+        writeln!(ir, "  br label %done").unwrap();
+        writeln!(ir, "done:").unwrap();
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "}}\n").unwrap();
     }
     if emit_ext_call_stub {
         // Checkpoint v39 (Unknown #144/#148): Cross-DLL CPUID handler pointer + freestanding helper.
@@ -2592,6 +2773,7 @@ fn emit_meta_sections(
     if emit_ext_call_stub {
         used_ptrs.push("ptr @c86_ext_call_handler_ptr");
         used_ptrs.push("ptr @__c86_ext_call");
+        used_ptrs.push("ptr @__c86_pic1_miss");
         used_ptrs.push("ptr @c86_cpuid_handler_ptr");
         used_ptrs.push("ptr @__c86_cpuid");
     }
@@ -2619,6 +2801,7 @@ struct ShardCompileContext<'a> {
     v2_direct_call_edges: &'a BTreeMap<u32, Vec<u32>>,
     v2_lift_cfg: Option<&'a aot_x86_ir::lift::LiftConfig>,
     v2_rodata_slices: &'a [aot_x86_ir::jump_table::RodataSlice<'a>],
+    v2_rdata_fn_ptrs: &'a BTreeMap<u64, u64>,
     v2_tso_cfg: Option<&'a aot_x86_ir::passes::tso_relax::TsoConfig>,
     v2_emit_opts: Option<&'a aot_llvm_v2::EmitOptions>,
     v2_fast_callees: &'a BTreeMap<u64, aot_llvm_v2::V2FastCallee>,
@@ -2845,6 +3028,12 @@ fn compile_shard(
                             lcfg,
                             ctx.v2_rodata_slices,
                         ) {
+                            if !ctx.v2_rdata_fn_ptrs.is_empty() {
+                                let _ = aot_x86_ir::passes::devirt::devirtualize_rdata_calls(
+                                    &mut v2_fn,
+                                    ctx.v2_rdata_fn_ptrs,
+                                );
+                            }
                             let mut fn_tcfg = tcfg.clone();
                             let mut fn_eopts_owned: Option<aot_llvm_v2::EmitOptions> = None;
                             if ctx.selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
@@ -2857,6 +3046,14 @@ fn compile_shard(
                                     eo.tso_memop_fences = false;
                                     fn_eopts_owned = Some(eo);
                                 }
+                            }
+                            if let Some(hot_set) = ctx.pgo_hot_rvas {
+                                let eo = fn_eopts_owned.get_or_insert_with(|| eopts.clone());
+                                eo.pgo_hint = if hot_set.contains(&root_rva) {
+                                    aot_llvm_v2::PgoFnHint::Hot
+                                } else {
+                                    aot_llvm_v2::PgoFnHint::Cold
+                                };
                             }
                             let eff_eopts = fn_eopts_owned.as_ref().unwrap_or(eopts);
                             let pmask = ctx.v2_param_private_masks.get(&guest_va).copied().unwrap_or(0);
@@ -3387,7 +3584,7 @@ mod tests {
         weights.insert(0x5000, 5_000);
         weights.insert(0x9000, 5_000);
 
-        let shards = partition_shards_lpt(&funcs, &weights, &BTreeMap::new(), 250, 12_000, 2, &empty_bisect());
+        let shards = partition_shards_lpt(&funcs, &weights, &BTreeMap::new(), None, 250, 12_000, 2, &empty_bisect());
         assert_eq!(shards.len(), 2, "2 heavy funcs + 1 leaf-page group should pack into 2 balanced shards");
         // Verify all 4 leaf helpers on page 0x1000 stayed co-located in the same shard.
         let leaf_shards: Vec<usize> = [0x1000u32, 0x1040, 0x1080, 0x10c0]
@@ -3439,11 +3636,62 @@ mod v48_pgo_tests {
         let mut edges = BTreeMap::new();
         edges.insert(0x1000, vec![0x5000]);
         edges.insert(0x2000, vec![0x6000]);
-        let shards = partition_shards_lpt(&funcs, &weights, &edges, 2, 100_000, 2, &BisectFilter { exclude_rvas: BTreeSet::new(), only_rvas: BTreeSet::new(), bisect_range: None });
+        let shards = partition_shards_lpt(&funcs, &weights, &edges, None, 2, 100_000, 2, &BisectFilter { exclude_rvas: BTreeSet::new(), only_rvas: BTreeSet::new(), bisect_range: None });
         assert_eq!(shards.len(), 2);
         let s0: BTreeSet<u32> = shards[0].iter().map(|f| f.root_rva).collect();
         let s1: BTreeSet<u32> = shards[1].iter().map(|f| f.root_rva).collect();
         assert_eq!(s0.contains(&0x1000), s0.contains(&0x5000), "caller/callee 0x1000/0x5000 must co-locate: s0={s0:?}, s1={s1:?}");
         assert_eq!(s1.contains(&0x2000), s1.contains(&0x6000), "caller/callee 0x2000/0x6000 must co-locate: s0={s0:?}, s1={s1:?}");
+    }
+
+    #[test]
+    fn v50_p14_pgo_weighted_shard_clustering_colocates_hot_pair() {
+        let mk = |rva: u32, sz: u32| aot_cfg::FunctionSpanSet {
+            root_rva: rva,
+            spans: vec![(rva, rva + sz)],
+            is_leaf_discovered: false,
+            unwind_flags: 0,
+        };
+        // 0x1000 has a cold edge to 0x2000 and a hot edge to 0x5000 (with 0x3000/0x4000 filling shards).
+        let funcs = vec![
+            mk(0x1000, 300),
+            mk(0x2000, 300),
+            mk(0x3000, 300),
+            mk(0x4000, 300),
+            mk(0x5000, 300),
+            mk(0x6000, 300),
+        ];
+        let mut weights = BTreeMap::new();
+        for f in &funcs {
+            weights.insert(f.root_rva, 100);
+        }
+        let mut edges = BTreeMap::new();
+        edges.insert(0x1000, vec![0x2000, 0x5000]);
+        edges.insert(0x2000, vec![0x3000, 0x4000]);
+        let mut pgo = BTreeMap::new();
+        pgo.insert(0x1000, 50_000u64);
+        pgo.insert(0x5000, 48_000u64);
+        let shards = partition_shards_lpt(
+            &funcs,
+            &weights,
+            &edges,
+            Some(&pgo),
+            3,
+            100_000,
+            2,
+            &BisectFilter {
+                exclude_rvas: BTreeSet::new(),
+                only_rvas: BTreeSet::new(),
+                bisect_range: None,
+            },
+        );
+        assert_eq!(shards.len(), 2);
+        let s0: BTreeSet<u32> = shards[0].iter().map(|f| f.root_rva).collect();
+        assert_eq!(
+            s0.contains(&0x1000),
+            s0.contains(&0x5000),
+            "hot PGO pair 0x1000/0x5000 must co-locate in the same shard: shards={:?}",
+            shards.iter().map(|sh| sh.iter().map(|f| f.root_rva).collect::<Vec<_>>()).collect::<Vec<_>>()
+        );
     }
 }
