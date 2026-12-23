@@ -1194,19 +1194,15 @@ impl SavedV2StateSlots {
         self.xmms.push((x, old));
     }
 
-    /// Saves any Win64 volatile slots not in `sig.out_gprs`/`sig.out_xmms` that an
-    /// external callee could clobber even when `V2FastInner` itself omitted them.
-    fn save_unreturned_volatiles(&mut self, em: &mut Emitter, sig: &V2FastCallee) {
+    /// Saves ALL Win64 volatile slots that an external callee could clobber, even
+    /// when a slot is in `sig.out_*`, so multi-call `V2FastInner` functions never let
+    /// Call #1 clobber an omitted passthrough register in `%state` before Call #2 reads it.
+    fn save_all_volatiles(&mut self, em: &mut Emitter) {
         for g in WIN64_VOLATILE_GPRS {
-            if !sig.out_gprs.contains(&g) {
-                self.save_gpr_slot(em, g);
-            }
+            self.save_gpr_slot(em, g);
         }
         for idx in 0..6u8 {
-            let x = Xmm(idx);
-            if !sig.out_xmms.contains(&x) {
-                self.save_xmm_slot(em, x);
-            }
+            self.save_xmm_slot(em, Xmm(idx));
         }
     }
 
@@ -2213,6 +2209,10 @@ fn emit_ir_impl(
                         if cross_page && !opts.allow_cross_page_v2_inlining && !callee.is_small_smc_inlineable(opts.cross_page_inline_max_bytes) {
                             uses_smc_guard = true;
                             rip_rel_count += 2;
+                        } else if callee.clobbers_state {
+                            // v52 Bug #3 (T070 fault_guard_page): CallDirect to a clobbers_state
+                            // _v2fast callee stores `next_rip + %image_slide` at `[rsp_call]`.
+                            rip_rel_count += 1;
                         }
                     } else {
                         rip_rel_count += 2;
@@ -5157,12 +5157,22 @@ fn emit_ir_impl(
                         for &g in &callee.entry_gprs {
                             if g == Gpr::Rsp {
                                 cargs.push(format!("i64 {rsp_call}"));
+                            } else if let Some(&gv) = pre_gprs.get(&g).filter(|v| !omitted_v2_entry_vals.contains(v)) {
+                                cargs.push(format!("i64 {}", val_name(gv)));
+                            } else if v2_inner_sig.map_or(false, |s| s.entry_gprs.contains(&g)) {
+                                cargs.push(format!("i64 {}", Emitter::gpr_arg_name(g)));
+                            } else if has_state_ptr {
+                                let gp = em.next_tmp();
+                                let gv = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {gp} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                let _ = writeln!(em.ir, "  {gv} = load i64, ptr {gp}, align 8");
+                                cargs.push(format!("i64 {gv}"));
                             } else {
-                                cargs.push(format!("i64 {}", val_name(pre_gprs[&g])));
+                                cargs.push("i64 0".to_string());
                             }
                         }
                         for &x in &callee.entry_xmms {
-                            if let Some(&xv) = pre_xmms.get(&x) {
+                            if let Some(&xv) = pre_xmms.get(&x).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                                 cargs.push(format!("<2 x i64> {}", val_name(xv)));
                             } else if v2_inner_sig.map_or(false, |s| s.entry_xmms.contains(&x)) {
                                 // Unknown #151: Untouched pass-through XMM forwarded from V2FastInner entry.
@@ -5196,22 +5206,27 @@ fn emit_ir_impl(
                         // (saving/restoring the outer slot if we are ourselves inside `V2FastInner`).
                         let mut saved_fast_xmms = SavedV2StateSlots::default();
                         if callee.clobbers_state && has_state_ptr {
-                            // Checkpoint v51 (Bug #2): A `clobbers_state` callee can run
-                            // `@__c86_ext_call`, clobbering `%state[Rsp]`, Win64 volatiles,
-                            // and any `callee.out_*` slot. Save outer slots not returned by
-                            // `V2FastInner` before flushing and restore them after the call.
-                            if let Some(sig) = v2_inner_sig {
+                            // Checkpoint v52 (P0-C / T070): A `clobbers_state` `_v2fast` callee can
+                            // invoke `@__c86_ext_call`, trigger a Windows exception/VEH/SEH/longjmp,
+                            // and bail out to JIT. When JIT resumes inside the callee and executes
+                            // `ret`, it pops the caller's return address from `[rsp_call]`, so we
+                            // MUST push the slid return RIP before calling `callee`.
+                            let ra_v = em.emit_rip_va(*next_rip);
+                            let ra_p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
+                            let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
+                            // Checkpoint v52 (Bug #1): Save ALL Win64 volatiles and ALL
+                            // `callee.out_*` slots (including those in `sig.out_*`) so multi-call
+                            // `V2FastInner` functions never clobber omitted passthrough registers
+                            // in `%state` between Call #1 and Call #2.
+                            if v2_inner_sig.is_some() {
                                 saved_fast_xmms.save_gpr_slot(&mut em, Gpr::Rsp);
-                                saved_fast_xmms.save_unreturned_volatiles(&mut em, sig);
+                                saved_fast_xmms.save_all_volatiles(&mut em);
                                 for &g in &callee.out_gprs {
-                                    if !sig.out_gprs.contains(&g) {
-                                        saved_fast_xmms.save_gpr_slot(&mut em, g);
-                                    }
+                                    saved_fast_xmms.save_gpr_slot(&mut em, g);
                                 }
                                 for &x in &callee.out_xmms {
-                                    if !sig.out_xmms.contains(&x) {
-                                        saved_fast_xmms.save_xmm_slot(&mut em, x);
-                                    }
+                                    saved_fast_xmms.save_xmm_slot(&mut em, x);
                                 }
                             }
                             for &(g, v) in in_gprs {
@@ -5317,9 +5332,9 @@ fn emit_ir_impl(
                             // `cold noinline` tail thunk (only ~5-10 unique thunks per shard!).
                             let _ = writeln!(em.ir, "{slow_lbl}:");
                             let mut saved_slow = SavedV2StateSlots::default();
-                            if let Some(sig) = v2_inner_sig {
+                            if v2_inner_sig.is_some() {
                                 saved_slow.save_gpr_slot(&mut em, Gpr::Rsp);
-                                saved_slow.save_unreturned_volatiles(&mut em, sig);
+                                saved_slow.save_all_volatiles(&mut em);
                             }
                             for &(g, v) in in_gprs {
                                 if g == Gpr::Rsp || omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v) {
@@ -5584,8 +5599,8 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                         let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                         let mut saved_ext = SavedV2StateSlots::default();
-                        if let Some(sig) = v2_inner_sig {
-                            saved_ext.save_unreturned_volatiles(&mut em, sig);
+                        if v2_inner_sig.is_some() {
+                            saved_ext.save_all_volatiles(&mut em);
                         }
                         for &(g, v) in in_gprs {
                             if g != Gpr::Rsp && (omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v)) {
@@ -5785,8 +5800,8 @@ fn emit_ir_impl(
                     let _ = writeln!(em.ir, "  {ra_p} = inttoptr i64 {rsp_call} to ptr");
                     let _ = writeln!(em.ir, "  store i64 {ra_v}, ptr {ra_p}, align 8");
                     let mut saved_ext = SavedV2StateSlots::default();
-                    if let Some(sig) = v2_inner_sig {
-                        saved_ext.save_unreturned_volatiles(&mut em, sig);
+                    if v2_inner_sig.is_some() {
+                        saved_ext.save_all_volatiles(&mut em);
                     }
                     for &(g, v) in &deopt.live_gprs {
                         if g != Gpr::Rsp && (omitted_v2_entry_vals.contains(&v) || cur_sync.get_gpr(g) == Some(v)) {
@@ -6178,20 +6193,32 @@ fn emit_ir_impl(
                     let xmap: BTreeMap<Xmm, ValueId> = out_xmms.iter().copied().collect();
                     let ret_ty = sig.ret_ty();
                     let total = sig.out_gprs.len() + sig.out_xmms.len();
-                    let gpr_ret_val = |g: Gpr| -> String {
-                        if let Some(&vid) = gmap.get(&g) {
+                    let gpr_ret_val = |em: &mut Emitter, g: Gpr| -> String {
+                        if let Some(&vid) = gmap.get(&g).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                             val_name(vid)
                         } else if sig.entry_gprs.contains(&g) {
                             Emitter::gpr_arg_name(g).to_string()
+                        } else if has_state_ptr {
+                            let gp = em.next_tmp();
+                            let gv = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {gp} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                            let _ = writeln!(em.ir, "  {gv} = load i64, ptr {gp}, align 8");
+                            gv
                         } else {
                             "0".to_string()
                         }
                     };
-                    let xmm_ret_val = |x: Xmm| -> String {
-                        if let Some(&vid) = xmap.get(&x) {
+                    let xmm_ret_val = |em: &mut Emitter, x: Xmm| -> String {
+                        if let Some(&vid) = xmap.get(&x).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                             val_name(vid)
                         } else if sig.entry_xmms.contains(&x) {
                             format!("%arg_xmm{}", x.0)
+                        } else if has_state_ptr {
+                            let xp = em.next_tmp();
+                            let xv = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {xp} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                            let _ = writeln!(em.ir, "  {xv} = load <2 x i64>, ptr {xp}, align 16");
+                            xv
                         } else {
                             "zeroinitializer".to_string()
                         }
@@ -6200,24 +6227,24 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  ret void");
                     } else if total == 1 {
                         if let Some(&g) = sig.out_gprs.first() {
-                            let v = gpr_ret_val(g);
+                            let v = gpr_ret_val(&mut em, g);
                             let _ = writeln!(em.ir, "  ret i64 {v}");
                         } else {
                             let x = sig.out_xmms[0];
-                            let v = xmm_ret_val(x);
+                            let v = xmm_ret_val(&mut em, x);
                             let _ = writeln!(em.ir, "  ret <2 x i64> {v}");
                         }
                     } else {
                         let mut cur = "poison".to_string();
                         for (i, &g) in sig.out_gprs.iter().enumerate() {
-                            let v = gpr_ret_val(g);
+                            let v = gpr_ret_val(&mut em, g);
                             let nxt = em.next_tmp();
                             let _ = writeln!(em.ir, "  {nxt} = insertvalue {ret_ty} {cur}, i64 {v}, {i}");
                             cur = nxt;
                         }
                         for (j, &x) in sig.out_xmms.iter().enumerate() {
                             let idx = sig.out_gprs.len() + j;
-                            let v = xmm_ret_val(x);
+                            let v = xmm_ret_val(&mut em, x);
                             let nxt = em.next_tmp();
                             let _ = writeln!(em.ir, "  {nxt} = insertvalue {ret_ty} {cur}, <2 x i64> {v}, {idx}");
                             cur = nxt;
@@ -6308,19 +6335,15 @@ fn emit_ir_impl(
                         let pre_xmms: BTreeMap<Xmm, ValueId> = out_xmms.iter().copied().collect();
                         let mut saved_fast_xmms = SavedV2StateSlots::default();
                         if callee.clobbers_state && has_state_ptr {
-                            // Checkpoint v51 (Bug #2): Preserve outer `%state` slots across a
-                            // `clobbers_state` tail-jump target (forces non-tail call + restore).
+                            // Checkpoint v52 (Bug #1): Preserve ALL outer `%state` volatile and
+                            // `callee.out_*` slots across a `clobbers_state` tail-jump target.
                             saved_fast_xmms.save_gpr_slot(&mut em, Gpr::Rsp);
-                            saved_fast_xmms.save_unreturned_volatiles(&mut em, sig);
+                            saved_fast_xmms.save_all_volatiles(&mut em);
                             for &g in &callee.out_gprs {
-                                if !sig.out_gprs.contains(&g) {
-                                    saved_fast_xmms.save_gpr_slot(&mut em, g);
-                                }
+                                saved_fast_xmms.save_gpr_slot(&mut em, g);
                             }
                             for &x in &callee.out_xmms {
-                                if !sig.out_xmms.contains(&x) {
-                                    saved_fast_xmms.save_xmm_slot(&mut em, x);
-                                }
+                                saved_fast_xmms.save_xmm_slot(&mut em, x);
                             }
                             for &(g, v) in out_gprs {
                                 if g == Gpr::Rsp
@@ -6352,16 +6375,22 @@ fn emit_ir_impl(
                             cargs.push("ptr %state".to_string());
                         }
                         for &g in &callee.entry_gprs {
-                            if let Some(&gv) = pre_gprs.get(&g) {
+                            if let Some(&gv) = pre_gprs.get(&g).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                                 cargs.push(format!("i64 {}", val_name(gv)));
                             } else if sig.entry_gprs.contains(&g) {
                                 cargs.push(format!("i64 {}", Emitter::gpr_arg_name(g)));
+                            } else if has_state_ptr {
+                                let gp = em.next_tmp();
+                                let gv = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {gp} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                let _ = writeln!(em.ir, "  {gv} = load i64, ptr {gp}, align 8");
+                                cargs.push(format!("i64 {gv}"));
                             } else {
                                 cargs.push("i64 0".to_string());
                             }
                         }
                         for &x in &callee.entry_xmms {
-                            if let Some(&xv) = pre_xmms.get(&x) {
+                            if let Some(&xv) = pre_xmms.get(&x).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                                 cargs.push(format!("<2 x i64> {}", val_name(xv)));
                             } else if sig.entry_xmms.contains(&x) {
                                 cargs.push(format!("<2 x i64> %arg_xmm{}", x.0));
@@ -6412,10 +6441,16 @@ fn emit_ir_impl(
                                         let _ = writeln!(em.ir, "  {ev} = extractvalue {callee_rty} {res_var}, {ci}");
                                         out_gpr_vals.push(ev);
                                     }
-                                } else if let Some(&gv) = pre_gprs.get(&g) {
+                                } else if let Some(&gv) = pre_gprs.get(&g).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                                     out_gpr_vals.push(val_name(gv));
                                 } else if sig.entry_gprs.contains(&g) {
                                     out_gpr_vals.push(Emitter::gpr_arg_name(g).to_string());
+                                } else if has_state_ptr {
+                                    let gp = em.next_tmp();
+                                    let gv = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {gp} = getelementptr inbounds i64, ptr %state, i64 {}", g as u8);
+                                    let _ = writeln!(em.ir, "  {gv} = load i64, ptr {gp}, align 8");
+                                    out_gpr_vals.push(gv);
                                 } else {
                                     out_gpr_vals.push("0".to_string());
                                 }
@@ -6431,10 +6466,16 @@ fn emit_ir_impl(
                                         let _ = writeln!(em.ir, "  {ev} = extractvalue {callee_rty} {res_var}, {field_idx}");
                                         out_xmm_vals.push(ev);
                                     }
-                                } else if let Some(&xv) = pre_xmms.get(&x) {
+                                } else if let Some(&xv) = pre_xmms.get(&x).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                                     out_xmm_vals.push(val_name(xv));
                                 } else if sig.entry_xmms.contains(&x) {
                                     out_xmm_vals.push(format!("%arg_xmm{}", x.0));
+                                } else if has_state_ptr {
+                                    let xp = em.next_tmp();
+                                    let xv = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {xp} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                    let _ = writeln!(em.ir, "  {xv} = load <2 x i64>, ptr {xp}, align 16");
+                                    out_xmm_vals.push(xv);
                                 } else {
                                     out_xmm_vals.push("zeroinitializer".to_string());
                                 }
@@ -8354,6 +8395,106 @@ Between calls:
         assert!(
             !ir_iat.contains("@__c86_pic1_miss"),
             "Bug #3: RIP-relative IAT CallExternal must NOT emit PIC-1:\n{ir_iat}"
+        );
+    }
+
+    #[test]
+    fn v52_bug1_and_bug3_v2fast_clobbers_state_saves_all_volatiles_and_stores_ret_rip() {
+        // Callee at 0x14000c100: clobbers_state (calls external), returns rax
+        //   sub rsp, 0x28; call rax; add rsp, 0x28; ret
+        let callee_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xff, 0xd0,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        // Caller at 0x14000c000: calls callee twice so Call #1 clobbers %state[Rax]
+        //   sub rsp, 0x28; call +0xf7 (0x14000c100); call +0xf2 (0x14000c100); add rsp, 0x28; ret
+        let caller_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xe8, 0xf7, 0x00, 0x00, 0x00, // next_rip = 0x14000c009
+            0xe8, 0xf2, 0x00, 0x00, 0x00, // next_rip = 0x14000c00e
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let mut caller_cfg = LiftConfig::default();
+        caller_cfg.known_callees.insert(0x14000c100);
+        let mut f_callee = lift_function("v52_callee", 0x14000c100, callee_code, &LiftConfig::default()).unwrap();
+        let mut f_caller = lift_function("v52_caller", 0x14000c000, caller_code, &caller_cfg).unwrap();
+        passes::run_default_pipeline(&mut f_callee, &TsoConfig::default());
+        passes::run_default_pipeline(&mut f_caller, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[
+            (f_caller.entry_rip, "v52_caller", &f_caller),
+            (f_callee.entry_rip, "v52_callee", &f_callee),
+        ]);
+        let callee_sig = fast_map.get(&0x14000c100).expect("callee must be _v2fast");
+        assert!(callee_sig.clobbers_state, "callee must clobber state");
+        let caller_sig = fast_map.get(&0x14000c000).expect("caller must be _v2fast");
+        assert!(caller_sig.out_gprs.contains(&Gpr::Rax), "caller must return Rax");
+
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(
+            &f_caller,
+            "v52_caller",
+            &opts,
+            false,
+            &fast_map,
+        )
+        .expect("emit v52_caller");
+        let inner_idx = ir.find("define internal fastcc").expect("must emit _v2fast inner");
+        let inner_ir = &ir[inner_idx..];
+
+        // Bug #1: V2FastInner must save %state[Rax] (slot 0) even though Rax is in caller's out_gprs!
+        assert!(
+            inner_ir.contains("getelementptr inbounds i64, ptr %state, i64 0"),
+            "v52 Bug #1: V2FastInner must save/restore %state[Rax] even when Rax is in sig.out_gprs:\n{inner_ir}"
+        );
+        // Bug #3 (T070 fault_guard_page): CallDirect to a clobbers_state _v2fast callee must store
+        // the slid return RIP (%rip_anchor + 9 = 0x14000c009 + slide) onto the guest stack slot [rsp_call]
+        // before invoking the fastcc callee.
+        assert!(
+            inner_ir.contains("call fastcc") && inner_ir.contains("add i64 %rip_anchor, 9"),
+            "v52 Bug #3: CallDirect to clobbers_state _v2fast callee must store slid next_rip (%rip_anchor + 9) at [rsp_call] before call fastcc:\n{inner_ir}"
+        );
+    }
+
+    #[test]
+    fn v52_bug2_v2fast_omitted_entry_gpr_loaded_from_state_on_ret() {
+        // Function at 0x14000d000: reads rcx, calls external (so clobbers_state=true),
+        // returns r10 untouched (simulated as omitted from in_gprs but present in out_gprs).
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0x48, 0x89, 0xc8, // mov rax, rcx
+            0xff, 0xd0,       // call rax
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let mut func = lift_function("v52_omitted", 0x14000d000, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let mut fast_map = fast_abi::build_v2_fast_callees(&[
+            (func.entry_rip, "v52_omitted", &func),
+        ]);
+        let sig = fast_map.get_mut(&0x14000d000).expect("must be _v2fast");
+        // Force R10 to be omitted from in_gprs while present in out_gprs.
+        sig.entry_gprs.retain(|&g| g != Gpr::R10);
+        if !sig.out_gprs.contains(&Gpr::R10) {
+            sig.out_gprs.push(Gpr::R10);
+        }
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(
+            &func,
+            "v52_omitted",
+            &opts,
+            false,
+            &fast_map,
+        )
+        .expect("emit v52_omitted");
+        let inner_idx = ir.find("define internal fastcc").expect("must emit _v2fast inner");
+        let inner_ir = &ir[inner_idx..];
+        // On Ret, omitted entry R10 must be loaded from %state[10], never returned as literal 0.
+        assert!(
+            inner_ir.contains("getelementptr inbounds i64, ptr %state, i64 10"),
+            "v52 Bug #2: omitted entry GPR R10 in out_gprs must load from %state[10]:\n{inner_ir}"
         );
     }
 }

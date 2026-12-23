@@ -191,6 +191,16 @@ pub fn compile_superblock_aot_jit(
             parts.tso_patches.len()
         ));
     }
+    let non_mem_faults = parts
+        .faults
+        .iter()
+        .filter(|f| !matches!(f.kind(), aarch64_codegen::CompiledFaultKind::Memory(_)))
+        .count();
+    if non_mem_faults > 0 {
+        return Err(format!(
+            "aot-jit unsupported trap/fault sites ({non_mem_faults})"
+        ));
+    }
 
     let spill_aligned = (parts.spill_bytes + 15) & !15;
     if spill_aligned > MAX_SPILL_BYTES {
@@ -220,6 +230,18 @@ pub fn compile_superblock_aot_jit(
     let mut ool_guest_addrs: Vec<(usize, u8, u64, usize)> = Vec::new();
 
     for (exit_idx, exit) in parts.exits.iter().enumerate() {
+        if !matches!(
+            exit.reason(),
+            aarch64_ir::ExitReason::Direct
+                | aarch64_ir::ExitReason::Indirect
+                | aarch64_ir::ExitReason::Call
+                | aarch64_ir::ExitReason::Return
+        ) {
+            return Err(format!(
+                "aot-jit unsupported trap/fault exit reason ({:?})",
+                exit.reason()
+            ));
+        }
         let off = exit.word_offset() as usize;
         if off >= body_words.len() {
             return Err(format!(
@@ -465,5 +487,18 @@ mod tests {
             .expect("aot_jit compile");
         assert!(asm.contains(".seh_proc \"#test_add_ret\""));
         assert!(asm.contains(".seh_endproc"));
+    }
+
+    #[test]
+    fn aot_jit_rejects_div_zero_trap_superblock() {
+        // xor edx, edx; div rcx; ret — emits CompiledFaultKind::Trap(DivideByZero)
+        let sb = lift_bytes(0x140003000, &[0x31, 0xd2, 0x48, 0xf7, 0xf1, 0xc3]);
+        let pool = BufferPool::default();
+        let err = compile_superblock_aot_jit("test_div_trap", &sb, &pool, true)
+            .expect_err("aot_jit must reject superblocks with Trap fault sites");
+        assert!(
+            err.contains("unsupported trap/fault"),
+            "unexpected error: {err}"
+        );
     }
 }
