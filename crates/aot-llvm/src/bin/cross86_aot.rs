@@ -639,6 +639,7 @@ fn run() -> Result<(), String> {
     let mut max_fallbacks: Option<usize> = None;
     let mut fallback_manifest_path: Option<String> = None;
     let mut pgo_profile_path: Option<String> = None;
+    let mut enable_pic1_cli = false;
     let mut llvm_mingw_override: Option<String> = None;
     let mut stress_deopt_rate: u8 = 0;
     let mut stress_deopt_rva: Option<u32> = None;
@@ -750,6 +751,8 @@ fn run() -> Result<(), String> {
             max_fallbacks = Some(v.parse().map_err(|_| format!("invalid --max-fallbacks='{v}'"))?);
         } else if let Some(v) = a.strip_prefix("--pgo-profile=") {
             pgo_profile_path = Some(v.to_string());
+        } else if a == "--enable-pic1" {
+            enable_pic1_cli = true;
         } else if let Some(v) = a.strip_prefix("--fallback-manifest=") {
             fallback_manifest_path = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--only-rva=") {
@@ -1184,7 +1187,7 @@ fn run() -> Result<(), String> {
         eopts.memop_targets = v2_memop_targets;
         eopts.tso_memop_fences = !effective_relaxed_tso;
         eopts.external_cpuid_helper = true;
-        eopts.enable_pic1 = use_v2_ir && !pe.has_writable_code_section;
+        eopts.enable_pic1 = use_v2_ir && !pe.has_writable_code_section && (pgo_profile_path.is_some() || enable_pic1_cli);
         if v2_c86meta && !pe.has_writable_code_section {
             eopts.cross_page_inline_max_bytes = 128;
         }

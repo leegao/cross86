@@ -1,0 +1,959 @@
+name: AOT PGO Profile & Validate (v2 strict/relaxed/selective)
+
+# End-to-end AOT_PROFILE_RVA -> --pgo-profile workflow for aot-llvmv2:
+#   1. Compile baseline (no PGO) for each mode and record compile time.
+#   2. Run one execution per mode with CROSS86_AOT_PROFILE=1 to collect
+#      AOT_PROFILE_RVA lines into a profile file.
+#   3. Re-compile with --pgo-profile=<profile> and record PGO compile time.
+#   4. Run one execution per mode with the PGO .aot.dll to validate that it
+#      loads and runs cleanly.
+#
+# Uses the same app presets as .github/workflows/benchmark.yml and only
+# supports:
+#   - aot-llvmv2-O2-strict
+#   - aot-llvmv2-O2-relaxed
+#   - aot-llvmv2-O2-selective
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: Benchmark preset (or "custom" to use exe_name/exe_url/exe_args below)
+        required: false
+        default: coremark
+        type: choice
+        options:
+          - coremark
+          - 7zip
+          - stockfish
+          - zstd
+          - cpu-fidelity-suite
+          - custom
+      exe_name:
+        description: "[custom] Executable filename inside the downloaded file/archive"
+        required: false
+        default: ""
+        type: string
+      exe_url:
+        description: "[custom] Direct URL to the benchmark .exe (or .zip/.7z archive)"
+        required: false
+        default: ""
+        type: string
+      exe_args:
+        description: "[custom/override] Optional CLI arguments passed to the .exe (e.g. 'b', 'bench', '-b3')"
+        required: false
+        default: ""
+        type: string
+      archive:
+        description: '[custom] Archive format: "zip", "7z", or empty for raw .exe'
+        required: false
+        default: ""
+        type: string
+      timeout_seconds:
+        description: Maximum seconds per run before killing
+        required: false
+        default: "120"
+        type: string
+      v2_deopt:
+        description: Pass --v2-deopt to cross86_aot for v2 backend runs
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LLVM_MINGW_TAG: "20261117"
+  PGO_MODES: >-
+    aot-llvmv2-O2-strict
+    aot-llvmv2-O2-relaxed
+    aot-llvmv2-O2-selective
+
+jobs:
+  build-aot-compiler:
+    name: Build cross86_aot & resolve benchmark target
+    runs-on: ubuntu-latest
+    outputs:
+      preset: ${{ steps.target.outputs.preset }}
+      exe_name: ${{ steps.target.outputs.exe_name }}
+      exe_url: ${{ steps.target.outputs.exe_url }}
+      exe_args: ${{ steps.target.outputs.exe_args }}
+      archive: ${{ steps.target.outputs.archive }}
+    steps:
+      - name: Resolve benchmark preset
+        id: target
+        env:
+          PRESET: ${{ inputs.preset || 'coremark' }}
+          CUSTOM_NAME: ${{ inputs.exe_name || '' }}
+          CUSTOM_URL: ${{ inputs.exe_url || '' }}
+          CUSTOM_ARGS: ${{ inputs.exe_args || '' }}
+          CUSTOM_ARCHIVE: ${{ inputs.archive || '' }}
+        run: |
+          set -euo pipefail
+          case "$PRESET" in
+            coremark)
+              EXE_NAME="coremark.exe"
+              EXE_URL="https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/coremark.exe"
+              EXE_ARGS=""
+              ARCHIVE=""
+              ;;
+            7zip)
+              EXE_NAME="7za.exe"
+              EXE_URL="https://github.com/ip7z/7zip/releases/download/24.09/7z2409-extra.7z"
+              EXE_ARGS="b"
+              ARCHIVE="7z"
+              ;;
+            stockfish)
+              EXE_NAME="stockfish-windows-x86-64-universal.exe"
+              EXE_URL="https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-windows-x86-64-universal.zip"
+              EXE_ARGS="bench"
+              ARCHIVE="zip"
+              ;;
+            zstd)
+              EXE_NAME="zstd.exe"
+              EXE_URL="https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip"
+              EXE_ARGS="-b3 -i2"
+              ARCHIVE="zip"
+              ;;
+            cpu-fidelity-suite)
+              EXE_NAME="cpu_fidelity_suite.exe"
+              EXE_URL="https://github.com/leegao/hangover-wine-on-qemu-on-proot-on-gvisor/releases/download/kittytoy/cpu_fidelity_suite.exe"
+              EXE_ARGS=""
+              ARCHIVE=""
+              ;;
+            custom)
+              EXE_NAME="$CUSTOM_NAME"
+              EXE_URL="$CUSTOM_URL"
+              EXE_ARGS="$CUSTOM_ARGS"
+              ARCHIVE="$CUSTOM_ARCHIVE"
+              if [[ -z "$EXE_NAME" || -z "$EXE_URL" ]]; then
+                echo "ERROR: preset=custom requires both exe_name and exe_url." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "ERROR: unknown preset '$PRESET'" >&2
+              exit 1
+              ;;
+          esac
+          if [[ -n "$CUSTOM_ARGS" ]]; then
+            EXE_ARGS="$CUSTOM_ARGS"
+          fi
+          {
+            echo "preset=$PRESET"
+            echo "exe_name=$EXE_NAME"
+            echo "exe_url=$EXE_URL"
+            echo "exe_args=$EXE_ARGS"
+            echo "archive=$ARCHIVE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved target: preset=$PRESET exe_name=$EXE_NAME exe_args='$EXE_ARGS' archive='$ARCHIVE'"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aot-compiler
+
+      - name: Install LLVM 21 development packages
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            wget gnupg ca-certificates g++ gcc zlib1g-dev libzstd-dev
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends llvm-21-dev
+          ls -d /usr/lib/llvm-21/include /usr/lib/llvm-21/lib
+
+      - name: Build cross86_aot
+        env:
+          CROSS86_LLVM21_DIR: /usr/lib/llvm-21
+        run: |
+          set -euo pipefail
+          cargo build --release -p aot-llvm --bin cross86_aot
+          ls -lh target/release/cross86_aot
+
+      - name: Upload cross86_aot binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-cross86-aot-compiler
+          path: target/release/cross86_aot
+          if-no-files-found: error
+          retention-days: 7
+
+  aot-compile-baseline:
+    name: Baseline compile ${{ needs.build-aot-compiler.outputs.exe_name }} (${{ matrix.mode }})
+    needs: [build-aot-compiler]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: aot-llvmv2-O2-strict
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
+            target_profile: generic
+          - mode: aot-llvmv2-O2-relaxed
+            backend: v2
+            opt_level: 2
+            tso_mode: relaxed
+            target_profile: generic
+          - mode: aot-llvmv2-O2-selective
+            backend: v2
+            opt_level: 2
+            tso_mode: selective
+            target_profile: generic
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            python3 curl xz-utils unzip p7zip-full libzstd1 zlib1g
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dir="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${dir}.tar.xz"
+          mkdir -p "${RUNNER_TEMP}/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/llvm-mingw"
+
+      - name: Download cross86_aot compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: pgo-cross86-aot-compiler
+          path: .
+
+      - name: Download benchmark binary
+        env:
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_URL: ${{ needs.build-aot-compiler.outputs.exe_url }}
+          ARCHIVE: ${{ needs.build-aot-compiler.outputs.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [[ "$ARCHIVE" == "zip" || "$ARCHIVE" == "7z" ]]; then
+            curl -fSL -o "game/download.$ARCHIVE" "$EXE_URL"
+            if [[ "$ARCHIVE" == "zip" ]]; then
+              unzip -o "game/download.zip" -d game
+            else
+              7z x -y "game/download.7z" -ogame
+            fi
+            rm -f "game/download.$ARCHIVE"
+            rm -rf game/__MACOSX
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game/x64 -type f -name "$(basename "$EXE_NAME")" -print -quit 2>/dev/null || true)"
+              if [[ -z "$EXE_PATH" ]]; then
+                EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              fi
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          fi
+          ls -lh game/
+
+      - name: AOT-compile baseline ${{ needs.build-aot-compiler.outputs.exe_name }} (${{ matrix.mode }})
+        env:
+          CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          MODE: ${{ matrix.mode }}
+          AOT_BACKEND: ${{ matrix.backend }}
+          OPT_LEVEL: ${{ matrix.opt_level }}
+          TARGET_PROFILE: ${{ matrix.target_profile }}
+          TSO_MODE: ${{ matrix.tso_mode }}
+          V2_DEOPT: ${{ inputs.v2_deopt || false }}
+        run: |
+          set -euo pipefail
+          chmod +x ./cross86_aot
+          EXTRA_ARGS=()
+          if [[ "$V2_DEOPT" == "true" ]]; then
+            EXTRA_ARGS+=("--v2-deopt")
+          fi
+          START_NS=$(date +%s%N)
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--target-profile=${TARGET_PROFILE}" "--tso-mode=${TSO_MODE}" "${EXTRA_ARGS[@]}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
+          END_NS=$(date +%s%N)
+          COMPILE_MS=$(( (END_NS - START_NS) / 1000000 ))
+          COMPILE_SEC=$(awk "BEGIN {printf \"%.3f\", $COMPILE_MS / 1000}")
+          DLL_BYTES=$(stat -c%s "game/${EXE_NAME}.aot.dll")
+          echo "${COMPILE_SEC}" > "game/compile_seconds_baseline_${MODE}.txt"
+          echo "${DLL_BYTES}" > "game/dll_bytes_baseline_${MODE}.txt"
+          echo "Baseline compiled (${MODE}, profile=${TARGET_PROFILE}, tso=${TSO_MODE}, extra='${EXTRA_ARGS[*]}') in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
+          python3 scripts/check_arm64ec_regs.py game/*.obj
+          rm -f game/*.obj game/*.rsp game/*.o
+
+      - name: Upload baseline ${{ matrix.mode }} AOT DLL and compile metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-baseline-${{ matrix.mode }}
+          path: |
+            game/${{ needs.build-aot-compiler.outputs.exe_name }}.aot.dll
+            game/compile_seconds_baseline_${{ matrix.mode }}.txt
+            game/dll_bytes_baseline_${{ matrix.mode }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  collect-profiles:
+    name: Collect AOT_PROFILE_RVA (${{ needs.build-aot-compiler.outputs.exe_name }})
+    needs: [build-aot-compiler, aot-compile-baseline]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    outputs:
+      ci_run_id: ${{ steps.ci.outputs.run_id }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime dependencies and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 curl tar xz-utils zstd unzip p7zip-full xvfb \
+            libpulse0 libasound2t64 libgl1 libvulkan1 \
+            libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
+            libxinerama1 libxxf86vm1 libfreetype6 fontconfig procps
+
+      - name: Download benchmark binary
+        env:
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_URL: ${{ needs.build-aot-compiler.outputs.exe_url }}
+          ARCHIVE: ${{ needs.build-aot-compiler.outputs.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [[ "$ARCHIVE" == "zip" || "$ARCHIVE" == "7z" ]]; then
+            curl -fSL -o "game/download.$ARCHIVE" "$EXE_URL"
+            if [[ "$ARCHIVE" == "zip" ]]; then
+              unzip -o "game/download.zip" -d game
+            else
+              7z x -y "game/download.7z" -ogame
+            fi
+            rm -f "game/download.$ARCHIVE"
+            rm -rf game/__MACOSX
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game/x64 -type f -name "$(basename "$EXE_NAME")" -print -quit 2>/dev/null || true)"
+              if [[ -z "$EXE_PATH" ]]; then
+                EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              fi
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          fi
+
+      - name: Download baseline AOT artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pgo-baseline-*
+          path: baseline_artifacts
+          merge-multiple: false
+
+      - name: Fetch and unpack DroidDeck-Proton 11-11.9
+        run: |
+          PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
+          mkdir -p /opt/droiddeck-proton
+          curl -fsSL "$PROTON_URL" | tar -xz -C /opt/droiddeck-proton --strip-components=1
+
+      - name: Wait for CI run for this commit to complete
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          echo "Waiting for CI (ci.yml) run for commit $HEAD_SHA ..."
+          run_id=""
+          for attempt in $(seq 1 20); do
+            run_id="$(gh run list --workflow ci.yml --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+            if [[ -n "$run_id" ]]; then break; fi
+            echo "CI run for $HEAD_SHA not visible yet (attempt $attempt/20), waiting 30s..."
+            sleep 30
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "ERROR: no CI run found for commit $HEAD_SHA; push the commit so CI runs, then re-run this workflow." >&2
+            exit 1
+          fi
+          status=""
+          for attempt in $(seq 1 120); do
+            status="$(gh run view "$run_id" --json status --jq '.status')"
+            if [[ "$status" == "completed" ]]; then break; fi
+            echo "CI run $run_id status=$status (attempt $attempt/120), waiting 30s..."
+            sleep 30
+          done
+          conclusion="$(gh run view "$run_id" --json conclusion --jq '.conclusion')"
+          if [[ "$status" != "completed" || "$conclusion" != "success" ]]; then
+            echo "ERROR: CI run $run_id did not succeed (status=$status, conclusion=$conclusion)." >&2
+            exit 1
+          fi
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download WinEmu package from CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.ci.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --name cross86-winemu --dir cross86-winemu
+          cd cross86-winemu
+          sha256sum -c cross86-*.tzst.sha256
+          mkdir -p extracted
+          tar --zstd -xf cross86-*.tzst -C extracted
+
+          WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/cross86-arm64ec.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/libarm64ecfex.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
+          cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
+
+      - name: Run baseline once per mode to collect AOT_PROFILE_RVA
+        env:
+          WINEPREFIX: ${{ github.workspace }}/wineprefix
+          PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+          HODLL64: "cross86-arm64ec.dll"
+          CROSS86_AOT_STRICT: "1"
+          CROSS86_AOT_PROFILE: "1"
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '120' }}
+        run: |
+          set -euo pipefail
+          mkdir -p profiles profile_logs
+
+          rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+          Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
+          XVFB_PID=$!
+          export DISPLAY=:99
+          for w in $(seq 1 20); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.2
+          done
+
+          CROSS86_AOT_STRICT=0 CROSS86_AOT_PROFILE=0 wine wineboot -u || true
+          wineserver -w || true
+          SYS32="$WINEPREFIX/drive_c/windows/system32"
+          wineserver -k || true
+          mkdir -p "$SYS32"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/libarm64ecfex.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
+          cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
+
+          ARGS_ARR=()
+          if [[ -n "$EXE_ARGS" ]]; then
+            read -ra ARGS_ARR <<< "$EXE_ARGS"
+          fi
+
+          for mode in $PGO_MODES; do
+            echo "=== [profile:$mode] Running baseline with CROSS86_AOT_PROFILE=1 ==="
+            art_dir="baseline_artifacts/pgo-baseline-${mode}"
+            cp -f "${art_dir}/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
+            log="profile_logs/${mode}_profile.log"
+            rm -f "profiles/skipped_${mode}.txt" "profiles/${mode}.pgo.txt"
+
+            start_ns=$(date +%s%N)
+            (
+              cd game
+              timeout "${TIMEOUT_SECONDS}" wine "$EXE_NAME" "${ARGS_ARR[@]}" 2>&1 | tee "../$log" || true
+            )
+            end_ns=$(date +%s%N)
+            wineserver -k 2>/dev/null || true
+
+            elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+            elapsed_s=$(awk "BEGIN {printf \"%.3f\", $elapsed_ms / 1000}")
+
+            if ! grep -q "cross86: ARM64EC config:" "$log"; then
+              echo "ERROR: cross86-arm64ec.dll did NOT load for $mode!" >&2
+              exit 1
+            fi
+            if ! grep -q "AOT loaded \.aot\.dll" "$log"; then
+              if grep -q "AOT DLL requires unsupported ARM64 ISA feature" "$log"; then
+                reason="$(grep -m1 "AOT DLL requires unsupported ARM64 ISA feature" "$log" | tr -d '\r')"
+                echo "SKIPPED: $mode ($reason)"
+                echo "$reason" > "profiles/skipped_${mode}.txt"
+                continue
+              fi
+              echo "ERROR: ${EXE_NAME}.aot.dll did NOT load for $mode!" >&2
+              exit 1
+            fi
+
+            echo "$elapsed_s" > "profile_logs/time_baseline_${mode}.txt"
+            if ! grep "AOT_PROFILE_RVA" "$log" > "profiles/${mode}.pgo.txt"; then
+              echo "ERROR: No AOT_PROFILE_RVA lines emitted for $mode! Check CROSS86_AOT_PROFILE=1 log: $log" >&2
+              exit 1
+            fi
+            echo "[$mode] Profile run finished in ${elapsed_s}s; extracted $(wc -l < "profiles/${mode}.pgo.txt") AOT_PROFILE_RVA line(s)"
+          done
+
+          kill "$XVFB_PID" 2>/dev/null || true
+
+      - name: Upload collected profiles and baseline logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-profiles
+          path: |
+            profiles/
+            profile_logs/
+          if-no-files-found: error
+          retention-days: 7
+
+  aot-compile-pgo:
+    name: PGO compile ${{ needs.build-aot-compiler.outputs.exe_name }} (${{ matrix.mode }})
+    needs: [build-aot-compiler, collect-profiles]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: aot-llvmv2-O2-strict
+            backend: v2
+            opt_level: 2
+            tso_mode: strict
+            target_profile: generic
+          - mode: aot-llvmv2-O2-relaxed
+            backend: v2
+            opt_level: 2
+            tso_mode: relaxed
+            target_profile: generic
+          - mode: aot-llvmv2-O2-selective
+            backend: v2
+            opt_level: 2
+            tso_mode: selective
+            target_profile: generic
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            python3 curl xz-utils unzip p7zip-full libzstd1 zlib1g
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dir="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${dir}.tar.xz"
+          mkdir -p "${RUNNER_TEMP}/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/llvm-mingw"
+
+      - name: Download cross86_aot compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: pgo-cross86-aot-compiler
+          path: .
+
+      - name: Download collected profiles
+        uses: actions/download-artifact@v4
+        with:
+          name: pgo-profiles
+          path: .
+
+      - name: Download benchmark binary
+        env:
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_URL: ${{ needs.build-aot-compiler.outputs.exe_url }}
+          ARCHIVE: ${{ needs.build-aot-compiler.outputs.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [[ "$ARCHIVE" == "zip" || "$ARCHIVE" == "7z" ]]; then
+            curl -fSL -o "game/download.$ARCHIVE" "$EXE_URL"
+            if [[ "$ARCHIVE" == "zip" ]]; then
+              unzip -o "game/download.zip" -d game
+            else
+              7z x -y "game/download.7z" -ogame
+            fi
+            rm -f "game/download.$ARCHIVE"
+            rm -rf game/__MACOSX
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game/x64 -type f -name "$(basename "$EXE_NAME")" -print -quit 2>/dev/null || true)"
+              if [[ -z "$EXE_PATH" ]]; then
+                EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              fi
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          fi
+          ls -lh game/
+
+      - name: AOT-compile with --pgo-profile ${{ needs.build-aot-compiler.outputs.exe_name }} (${{ matrix.mode }})
+        env:
+          CROSS86_LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          MODE: ${{ matrix.mode }}
+          AOT_BACKEND: ${{ matrix.backend }}
+          OPT_LEVEL: ${{ matrix.opt_level }}
+          TARGET_PROFILE: ${{ matrix.target_profile }}
+          TSO_MODE: ${{ matrix.tso_mode }}
+          V2_DEOPT: ${{ inputs.v2_deopt || false }}
+        run: |
+          set -euo pipefail
+          if [[ -f "profiles/skipped_${MODE}.txt" ]]; then
+            echo "Skipping PGO compile for $MODE (baseline was skipped)."
+            cp "profiles/skipped_${MODE}.txt" "game/skipped_pgo_${MODE}.txt"
+            exit 0
+          fi
+          profile_file="profiles/${MODE}.pgo.txt"
+          if [[ ! -s "$profile_file" ]]; then
+            echo "ERROR: missing or empty profile file '$profile_file'" >&2
+            exit 1
+          fi
+          chmod +x ./cross86_aot
+          EXTRA_ARGS=("--pgo-profile=${profile_file}")
+          if [[ "$V2_DEOPT" == "true" ]]; then
+            EXTRA_ARGS+=("--v2-deopt")
+          fi
+          compile_log="game/compile_log_pgo_${MODE}.txt"
+          START_NS=$(date +%s%N)
+          ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--target-profile=${TARGET_PROFILE}" "--tso-mode=${TSO_MODE}" "${EXTRA_ARGS[@]}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll" 2>&1 | tee "$compile_log"
+          END_NS=$(date +%s%N)
+          COMPILE_MS=$(( (END_NS - START_NS) / 1000000 ))
+          COMPILE_SEC=$(awk "BEGIN {printf \"%.3f\", $COMPILE_MS / 1000}")
+          DLL_BYTES=$(stat -c%s "game/${EXE_NAME}.aot.dll")
+          echo "${COMPILE_SEC}" > "game/compile_seconds_pgo_${MODE}.txt"
+          echo "${DLL_BYTES}" > "game/dll_bytes_pgo_${MODE}.txt"
+          if ! grep -q "\[pgo\] loaded --pgo-profile=" "$compile_log"; then
+            echo "ERROR: cross86_aot did not log '[pgo] loaded --pgo-profile='!" >&2
+            exit 1
+          fi
+          echo "PGO compiled (${MODE}, profile=${TARGET_PROFILE}, tso=${TSO_MODE}, extra='${EXTRA_ARGS[*]}') in ${COMPILE_SEC}s (${DLL_BYTES} bytes)"
+          python3 scripts/check_arm64ec_regs.py game/*.obj
+          rm -f game/*.obj game/*.rsp game/*.o
+
+      - name: Upload PGO ${{ matrix.mode }} AOT DLL and compile metrics
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-compiled-${{ matrix.mode }}
+          path: |
+            game/${{ needs.build-aot-compiler.outputs.exe_name }}.aot.dll
+            game/compile_seconds_pgo_${{ matrix.mode }}.txt
+            game/dll_bytes_pgo_${{ matrix.mode }}.txt
+            game/compile_log_pgo_${{ matrix.mode }}.txt
+            game/skipped_pgo_${{ matrix.mode }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  validate-pgo:
+    name: Validate PGO run ${{ needs.build-aot-compiler.outputs.exe_name }} (all modes)
+    needs: [build-aot-compiler, aot-compile-baseline, collect-profiles, aot-compile-pgo]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install runtime dependencies and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 curl tar xz-utils zstd unzip p7zip-full xvfb \
+            libpulse0 libasound2t64 libgl1 libvulkan1 \
+            libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
+            libxinerama1 libxxf86vm1 libfreetype6 fontconfig procps
+
+      - name: Download benchmark binary
+        env:
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_URL: ${{ needs.build-aot-compiler.outputs.exe_url }}
+          ARCHIVE: ${{ needs.build-aot-compiler.outputs.archive }}
+        run: |
+          set -euo pipefail
+          mkdir -p game
+          if [[ "$ARCHIVE" == "zip" || "$ARCHIVE" == "7z" ]]; then
+            curl -fSL -o "game/download.$ARCHIVE" "$EXE_URL"
+            if [[ "$ARCHIVE" == "zip" ]]; then
+              unzip -o "game/download.zip" -d game
+            else
+              7z x -y "game/download.7z" -ogame
+            fi
+            rm -f "game/download.$ARCHIVE"
+            rm -rf game/__MACOSX
+            if [[ ! -f "game/$EXE_NAME" ]]; then
+              EXE_PATH="$(find game/x64 -type f -name "$(basename "$EXE_NAME")" -print -quit 2>/dev/null || true)"
+              if [[ -z "$EXE_PATH" ]]; then
+                EXE_PATH="$(find game -type f -name "$(basename "$EXE_NAME")" -print -quit)"
+              fi
+              EXE_DIR="$(dirname "$EXE_PATH")"
+              if [[ -n "$EXE_PATH" && "$EXE_DIR" != "game" && "$EXE_DIR" != "." ]]; then
+                cp -a "$EXE_DIR"/. game/
+                rm -rf "$EXE_DIR"
+              fi
+            fi
+            test -f "game/$EXE_NAME"
+          else
+            curl -fSL -o "game/$EXE_NAME" "$EXE_URL"
+          fi
+
+      - name: Download baseline artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pgo-baseline-*
+          path: baseline_artifacts
+          merge-multiple: false
+
+      - name: Download collected profiles and baseline logs
+        uses: actions/download-artifact@v4
+        with:
+          name: pgo-profiles
+          path: .
+
+      - name: Download PGO compiled artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pgo-compiled-*
+          path: pgo_artifacts
+          merge-multiple: false
+
+      - name: Fetch and unpack DroidDeck-Proton 11-11.9
+        run: |
+          PROTON_URL="https://github.com/Droid-Deck/DroidDeck-Proton/releases/download/DroidDeck-Proton-11-11.9/DroidDeck-Proton-11-11.9-aarch64.tar.gz"
+          mkdir -p /opt/droiddeck-proton
+          curl -fsSL "$PROTON_URL" | tar -xz -C /opt/droiddeck-proton --strip-components=1
+
+      - name: Download WinEmu package from CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ needs.collect-profiles.outputs.ci_run_id }}
+        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --name cross86-winemu --dir cross86-winemu
+          cd cross86-winemu
+          sha256sum -c cross86-*.tzst.sha256
+          mkdir -p extracted
+          tar --zstd -xf cross86-*.tzst -C extracted
+
+          WIN_DIR="/opt/droiddeck-proton/files/lib/wine/aarch64-windows"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/cross86-arm64ec.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/libarm64ecfex.dll"
+          cp -fv extracted/cross86-arm64ec.dll "$WIN_DIR/wow64cpu.dll"
+          cp -fv extracted/cross86-cache-service.exe "$WIN_DIR/cross86-cache-service.exe"
+
+      - name: Validate PGO runs (all modes)
+        env:
+          WINEPREFIX: ${{ github.workspace }}/wineprefix
+          PATH: /opt/droiddeck-proton/files/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          LD_LIBRARY_PATH: /opt/droiddeck-proton/files/lib/aarch64-linux-gnu:/opt/droiddeck-proton/files/lib/wine/aarch64-unix
+          HODLL64: "cross86-arm64ec.dll"
+          CROSS86_AOT_STRICT: "1"
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
+          TIMEOUT_SECONDS: ${{ inputs.timeout_seconds || '120' }}
+        run: |
+          set -euo pipefail
+          mkdir -p pgo_logs
+
+          rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+          Xvfb :99 -screen 0 1280x720x24 -ac +extension GLX +render -noreset &
+          XVFB_PID=$!
+          export DISPLAY=:99
+          for w in $(seq 1 20); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.2
+          done
+
+          CROSS86_AOT_STRICT=0 wine wineboot -u || true
+          wineserver -w || true
+          SYS32="$WINEPREFIX/drive_c/windows/system32"
+          wineserver -k || true
+          mkdir -p "$SYS32"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/cross86-arm64ec.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/libarm64ecfex.dll"
+          cp -fv cross86-winemu/extracted/cross86-arm64ec.dll "$SYS32/wow64cpu.dll"
+          cp -fv cross86-winemu/extracted/cross86-cache-service.exe "$SYS32/cross86-cache-service.exe"
+
+          ARGS_ARR=()
+          if [[ -n "$EXE_ARGS" ]]; then
+            read -ra ARGS_ARR <<< "$EXE_ARGS"
+          fi
+
+          for mode in $PGO_MODES; do
+            pgo_dir="pgo_artifacts/pgo-compiled-${mode}"
+            if [[ -f "${pgo_dir}/skipped_pgo_${mode}.txt" ]]; then
+              cp "${pgo_dir}/skipped_pgo_${mode}.txt" "pgo_logs/skipped_${mode}.txt"
+              echo "SKIPPED: $mode"
+              continue
+            fi
+            echo "=== [pgo:$mode] Validating PGO .aot.dll ==="
+            cp -f "${pgo_dir}/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
+            log="pgo_logs/${mode}_pgo.log"
+
+            start_ns=$(date +%s%N)
+            (
+              cd game
+              timeout "${TIMEOUT_SECONDS}" wine "$EXE_NAME" "${ARGS_ARR[@]}" 2>&1 | tee "../$log" || true
+            )
+            end_ns=$(date +%s%N)
+            wineserver -k 2>/dev/null || true
+
+            elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+            elapsed_s=$(awk "BEGIN {printf \"%.3f\", $elapsed_ms / 1000}")
+
+            if ! grep -q "cross86: ARM64EC config:" "$log"; then
+              echo "ERROR: cross86-arm64ec.dll did NOT load for $mode PGO run!" >&2
+              exit 1
+            fi
+            if ! grep -q "AOT loaded \.aot\.dll" "$log"; then
+              if grep -q "AOT DLL requires unsupported ARM64 ISA feature" "$log"; then
+                reason="$(grep -m1 "AOT DLL requires unsupported ARM64 ISA feature" "$log" | tr -d '\r')"
+                echo "SKIPPED: $mode ($reason)"
+                echo "$reason" > "pgo_logs/skipped_${mode}.txt"
+                continue
+              fi
+              echo "ERROR: ${EXE_NAME}.aot.dll did NOT load for $mode PGO run!" >&2
+              exit 1
+            fi
+
+            echo "$elapsed_s" > "pgo_logs/time_pgo_${mode}.txt"
+            echo "[$mode] PGO validation run finished in ${elapsed_s}s"
+          done
+
+          kill "$XVFB_PID" 2>/dev/null || true
+
+      - name: Generate PGO comparison summary
+        env:
+          PRESET: ${{ needs.build-aot-compiler.outputs.preset }}
+          EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
+          EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
+          V2_DEOPT: ${{ inputs.v2_deopt || false }}
+        run: |
+          python3 - <<'PY' | tee pgo_summary.md >> "$GITHUB_STEP_SUMMARY"
+          import json, os, re
+
+          preset = os.environ["PRESET"]
+          exe_name = os.environ["EXE_NAME"]
+          exe_args = os.environ["EXE_ARGS"]
+          v2_deopt = os.environ["V2_DEOPT"]
+          modes = os.environ["PGO_MODES"].split()
+          results = {}
+
+          pgo_re = re.compile(r"(\d+)\s+raw hot RVAs\s*->\s*(\d+)\s+hot RVAs")
+
+          for mode in modes:
+              base_dir = f"baseline_artifacts/pgo-baseline-{mode}"
+              pgo_dir = f"pgo_artifacts/pgo-compiled-{mode}"
+              with open(f"{base_dir}/compile_seconds_baseline_{mode}.txt") as f:
+                  base_compile_s = float(f.read().strip())
+              with open(f"{base_dir}/dll_bytes_baseline_{mode}.txt") as f:
+                  base_dll_mb = int(f.read().strip()) / (1024 * 1024)
+
+              skipped_path = f"pgo_logs/skipped_{mode}.txt"
+              if os.path.exists(skipped_path):
+                  with open(skipped_path) as f:
+                      reason = f.read().strip()
+                  results[mode] = {
+                      "base_compile_s": base_compile_s,
+                      "base_dll_mb": base_dll_mb,
+                      "status": f"skipped: {reason}",
+                  }
+                  continue
+
+              with open(f"{pgo_dir}/compile_seconds_pgo_{mode}.txt") as f:
+                  pgo_compile_s = float(f.read().strip())
+              with open(f"{pgo_dir}/dll_bytes_pgo_{mode}.txt") as f:
+                  pgo_dll_mb = int(f.read().strip()) / (1024 * 1024)
+              with open(f"profile_logs/time_baseline_{mode}.txt") as f:
+                  base_run_s = float(f.read().strip())
+              with open(f"pgo_logs/time_pgo_{mode}.txt") as f:
+                  pgo_run_s = float(f.read().strip())
+
+              hot_summary = "-"
+              compile_log = f"{pgo_dir}/compile_log_pgo_{mode}.txt"
+              if os.path.exists(compile_log):
+                  with open(compile_log, errors="replace") as f:
+                      m = pgo_re.search(f.read())
+                      if m:
+                          hot_summary = f"{m.group(1)} -> {m.group(2)}"
+
+              results[mode] = {
+                  "base_compile_s": base_compile_s,
+                  "pgo_compile_s": pgo_compile_s,
+                  "compile_ratio": pgo_compile_s / base_compile_s if base_compile_s > 0 else None,
+                  "base_dll_mb": base_dll_mb,
+                  "pgo_dll_mb": pgo_dll_mb,
+                  "hot_rvas": hot_summary,
+                  "base_run_s": base_run_s,
+                  "pgo_run_s": pgo_run_s,
+                  "status": "pass",
+              }
+
+          with open("pgo_logs/results.json", "w") as f:
+              json.dump(results, f, indent=2)
+
+          cmd_str = f"{exe_name} {exe_args}".strip()
+          print(f"## AOT PGO Validation: `{cmd_str}` (preset: `{preset}`, v2_deopt: `{v2_deopt}`)\n")
+          print("| Mode | Baseline Compile (s) | PGO Compile (s) | Compile Ratio | Hot RVAs (raw -> 1-hop) | Baseline DLL (MiB) | PGO DLL (MiB) | Baseline Run (s) | PGO Run (s) | Status |")
+          print("|------|---------------------:|----------------:|--------------:|------------------------:|-------------------:|--------------:|-----------------:|------------:|--------|")
+          for mode in modes:
+              r = results[mode]
+              if r["status"] != "pass":
+                  print(
+                      f"| `{mode}` | {r['base_compile_s']:.3f} | - | - | - | {r['base_dll_mb']:.2f} | - | - | - | {r['status']} |"
+                  )
+              else:
+                  ratio_str = f"{r['compile_ratio']:.3f}x" if r["compile_ratio"] is not None else "-"
+                  print(
+                      f"| `{mode}` | {r['base_compile_s']:.3f} | {r['pgo_compile_s']:.3f} | {ratio_str} | "
+                      f"{r['hot_rvas']} | {r['base_dll_mb']:.2f} | {r['pgo_dll_mb']:.2f} | "
+                      f"{r['base_run_s']:.3f} | {r['pgo_run_s']:.3f} | pass |"
+                  )
+          PY
+
+      - name: Upload PGO validation logs and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-results-${{ needs.build-aot-compiler.outputs.preset }}
+          path: |
+            profiles/
+            profile_logs/
+            pgo_logs/
+            pgo_summary.md
+          if-no-files-found: ignore
+          retention-days: 30

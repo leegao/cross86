@@ -1050,6 +1050,117 @@ fn compute_call_needed_results(
 
 /// Unknown #149: Tracks `%state` slots saved prior to an `@__c86_ext_call` inside
 /// `EmitMode::V2FastInner` so they are restored immediately after capturing call results.
+/// Computes the set of `BlockId`s belonging to any natural loop (where a back-edge
+/// `u -> h` satisfies `h` dominates `u`). Used by PIC-1 site selection so GCC
+/// `-freorder-blocks` cold out-of-line blocks jumping back to an earlier merge
+/// block are not misclassified as loops (Checkpoint v51, Bug #3).
+fn compute_natural_loop_blocks(func: &X86Function) -> BTreeSet<BlockId> {
+    let n = func.blocks.len();
+    if n == 0 {
+        return BTreeSet::new();
+    }
+    let mut bb_pos: BTreeMap<BlockId, usize> = BTreeMap::new();
+    for (idx, blk) in func.blocks.iter().enumerate() {
+        bb_pos.insert(blk.id, idx);
+    }
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, blk) in func.blocks.iter().enumerate() {
+        for s in blk.term.successors() {
+            if let Some(&s_idx) = bb_pos.get(&s) {
+                succs[idx].push(s_idx);
+                preds[s_idx].push(idx);
+            }
+        }
+    }
+    // BFS reachability from entry block 0.
+    let mut reachable = vec![false; n];
+    let mut q = std::collections::VecDeque::new();
+    reachable[0] = true;
+    q.push_back(0usize);
+    while let Some(u) = q.pop_front() {
+        for &v in &succs[u] {
+            if !reachable[v] {
+                reachable[v] = true;
+                q.push_back(v);
+            }
+        }
+    }
+    // Iterative bitset dominators over reachable blocks.
+    let words = (n + 63) / 64;
+    let mut dom: Vec<Vec<u64>> = vec![vec![!0u64; words]; n];
+    // Clear trailing bits beyond n in the last word.
+    let tail_bits = n % 64;
+    let last_mask = if tail_bits == 0 { !0u64 } else { (1u64 << tail_bits) - 1 };
+    for d in &mut dom {
+        d[words - 1] &= last_mask;
+    }
+    for w in &mut dom[0] {
+        *w = 0;
+    }
+    dom[0][0] = 1u64;
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            if !reachable[b] {
+                continue;
+            }
+            let mut new_d = vec![!0u64; words];
+            new_d[words - 1] &= last_mask;
+            let mut any_pred = false;
+            for &p in &preds[b] {
+                if !reachable[p] {
+                    continue;
+                }
+                any_pred = true;
+                for w in 0..words {
+                    new_d[w] &= dom[p][w];
+                }
+            }
+            if !any_pred {
+                continue;
+            }
+            new_d[b / 64] |= 1u64 << (b % 64);
+            if new_d != dom[b] {
+                dom[b] = new_d;
+                changed = true;
+            }
+        }
+    }
+
+    let mut loop_blocks = BTreeSet::new();
+    for u in 0..n {
+        if !reachable[u] {
+            continue;
+        }
+        for &h in &succs[u] {
+            // Edge u -> h is a natural back-edge iff h dominates u.
+            if (dom[u][h / 64] & (1u64 << (h % 64))) != 0 {
+                let mut visited = vec![false; n];
+                visited[h] = true;
+                loop_blocks.insert(func.blocks[h].id);
+                if !visited[u] {
+                    visited[u] = true;
+                    loop_blocks.insert(func.blocks[u].id);
+                    let mut work = vec![u];
+                    while let Some(cur) = work.pop() {
+                        for &p in &preds[cur] {
+                            if reachable[p] && !visited[p] {
+                                visited[p] = true;
+                                loop_blocks.insert(func.blocks[p].id);
+                                work.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    loop_blocks
+}
+
 #[derive(Debug, Default)]
 struct SavedV2StateSlots {
     gprs: Vec<(Gpr, String)>,
@@ -2298,18 +2409,17 @@ fn emit_ir_impl(
     // emit a per-callsite 1-entry monomorphic inline cache (PIC-1). Selected for blocks inside
     // natural loops or `PgoFnHint::Hot` functions, capped at 4 sites per function.
     let pic1_call_toks: BTreeSet<ValueId> = if opts.enable_pic1 && has_state_ptr {
-        let mut loop_blocks = BTreeSet::new();
-        let mut bb_pos: BTreeMap<BlockId, usize> = BTreeMap::new();
-        for (idx, blk) in func.blocks.iter().enumerate() {
-            bb_pos.insert(blk.id, idx);
-        }
-        for (idx, blk) in func.blocks.iter().enumerate() {
-            for succ in blk.term.successors() {
-                if let Some(&s_idx) = bb_pos.get(&succ) {
-                    if s_idx <= idx {
-                        for k in s_idx..=idx {
-                            loop_blocks.insert(func.blocks[k].id);
-                        }
+        // Checkpoint v51 (Bug #3): Compute true dominator-based natural loop blocks
+        // (avoids false positives on GCC `-freorder-blocks` cold out-of-line assert
+        // blocks that jump back to an earlier merge block) and skip RIP-relative IAT
+        // loads (external DLL calls never hit our AOT table).
+        let loop_blocks = compute_natural_loop_blocks(func);
+        let mut rip_rel_load_vals: BTreeSet<ValueId> = BTreeSet::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                if let (Some(dst), X86Op::Load { addr, .. }) = (inst.dst, &inst.op) {
+                    if addr.rip_rel {
+                        rip_rel_load_vals.insert(dst);
                     }
                 }
             }
@@ -2320,7 +2430,10 @@ fn emit_ir_impl(
                 continue;
             }
             for inst in &blk.insts {
-                if matches!(&inst.op, X86Op::CallExternal { .. }) {
+                if let X86Op::CallExternal { target, .. } = &inst.op {
+                    if rip_rel_load_vals.contains(target) {
+                        continue;
+                    }
                     if let Some(tok) = inst.dst {
                         let is_memop = inline_memop_toks.contains(&tok);
                         let is_eh = opts.eh_spec.as_ref().and_then(|eh| eh.find_site(inst.guest_rip)).is_some();
@@ -5083,6 +5196,24 @@ fn emit_ir_impl(
                         // (saving/restoring the outer slot if we are ourselves inside `V2FastInner`).
                         let mut saved_fast_xmms = SavedV2StateSlots::default();
                         if callee.clobbers_state && has_state_ptr {
+                            // Checkpoint v51 (Bug #2): A `clobbers_state` callee can run
+                            // `@__c86_ext_call`, clobbering `%state[Rsp]`, Win64 volatiles,
+                            // and any `callee.out_*` slot. Save outer slots not returned by
+                            // `V2FastInner` before flushing and restore them after the call.
+                            if let Some(sig) = v2_inner_sig {
+                                saved_fast_xmms.save_gpr_slot(&mut em, Gpr::Rsp);
+                                saved_fast_xmms.save_unreturned_volatiles(&mut em, sig);
+                                for &g in &callee.out_gprs {
+                                    if !sig.out_gprs.contains(&g) {
+                                        saved_fast_xmms.save_gpr_slot(&mut em, g);
+                                    }
+                                }
+                                for &x in &callee.out_xmms {
+                                    if !sig.out_xmms.contains(&x) {
+                                        saved_fast_xmms.save_xmm_slot(&mut em, x);
+                                    }
+                                }
+                            }
                             for &(g, v) in in_gprs {
                                 if g == Gpr::Rsp
                                     || callee.entry_gprs.contains(&g)
@@ -6047,28 +6178,46 @@ fn emit_ir_impl(
                     let xmap: BTreeMap<Xmm, ValueId> = out_xmms.iter().copied().collect();
                     let ret_ty = sig.ret_ty();
                     let total = sig.out_gprs.len() + sig.out_xmms.len();
+                    let gpr_ret_val = |g: Gpr| -> String {
+                        if let Some(&vid) = gmap.get(&g) {
+                            val_name(vid)
+                        } else if sig.entry_gprs.contains(&g) {
+                            Emitter::gpr_arg_name(g).to_string()
+                        } else {
+                            "0".to_string()
+                        }
+                    };
+                    let xmm_ret_val = |x: Xmm| -> String {
+                        if let Some(&vid) = xmap.get(&x) {
+                            val_name(vid)
+                        } else if sig.entry_xmms.contains(&x) {
+                            format!("%arg_xmm{}", x.0)
+                        } else {
+                            "zeroinitializer".to_string()
+                        }
+                    };
                     if total == 0 {
                         let _ = writeln!(em.ir, "  ret void");
                     } else if total == 1 {
                         if let Some(&g) = sig.out_gprs.first() {
-                            let v = gmap.get(&g).copied().map(val_name).unwrap_or_else(|| "0".to_string());
+                            let v = gpr_ret_val(g);
                             let _ = writeln!(em.ir, "  ret i64 {v}");
                         } else {
                             let x = sig.out_xmms[0];
-                            let v = xmap.get(&x).copied().map(val_name).unwrap_or_else(|| "zeroinitializer".to_string());
+                            let v = xmm_ret_val(x);
                             let _ = writeln!(em.ir, "  ret <2 x i64> {v}");
                         }
                     } else {
                         let mut cur = "poison".to_string();
                         for (i, &g) in sig.out_gprs.iter().enumerate() {
-                            let v = gmap.get(&g).copied().map(val_name).unwrap_or_else(|| "0".to_string());
+                            let v = gpr_ret_val(g);
                             let nxt = em.next_tmp();
                             let _ = writeln!(em.ir, "  {nxt} = insertvalue {ret_ty} {cur}, i64 {v}, {i}");
                             cur = nxt;
                         }
                         for (j, &x) in sig.out_xmms.iter().enumerate() {
                             let idx = sig.out_gprs.len() + j;
-                            let v = xmap.get(&x).copied().map(val_name).unwrap_or_else(|| "zeroinitializer".to_string());
+                            let v = xmm_ret_val(x);
                             let nxt = em.next_tmp();
                             let _ = writeln!(em.ir, "  {nxt} = insertvalue {ret_ty} {cur}, <2 x i64> {v}, {idx}");
                             cur = nxt;
@@ -6159,6 +6308,20 @@ fn emit_ir_impl(
                         let pre_xmms: BTreeMap<Xmm, ValueId> = out_xmms.iter().copied().collect();
                         let mut saved_fast_xmms = SavedV2StateSlots::default();
                         if callee.clobbers_state && has_state_ptr {
+                            // Checkpoint v51 (Bug #2): Preserve outer `%state` slots across a
+                            // `clobbers_state` tail-jump target (forces non-tail call + restore).
+                            saved_fast_xmms.save_gpr_slot(&mut em, Gpr::Rsp);
+                            saved_fast_xmms.save_unreturned_volatiles(&mut em, sig);
+                            for &g in &callee.out_gprs {
+                                if !sig.out_gprs.contains(&g) {
+                                    saved_fast_xmms.save_gpr_slot(&mut em, g);
+                                }
+                            }
+                            for &x in &callee.out_xmms {
+                                if !sig.out_xmms.contains(&x) {
+                                    saved_fast_xmms.save_xmm_slot(&mut em, x);
+                                }
+                            }
                             for &(g, v) in out_gprs {
                                 if g == Gpr::Rsp
                                     || callee.entry_gprs.contains(&g)
@@ -8071,5 +8234,126 @@ Between calls:
         let obj = aot_llvm_sys::compile_ir(&full, &opts.triple, &opts.cpu, &opts.features, 2)
             .expect("P1.1 Part 2B TailJump _v2fast must compile cleanly to ARM64EC");
         assert!(obj.object_bytes.len() > 64);
+    }
+
+    #[test]
+    fn v51_bug2_v2fast_calling_clobbers_state_callee_saves_unreturned_volatiles() {
+        // Outer _v2fast caller (0x140009000) calls inner _v2fast clobbers_state callee (0x140009040)
+        // and then restores/preserves rdx (not in outer.out_gprs).
+        // Caller: sub rsp, 0x28; call 0x140009040; add rsp, 0x28; mov eax, 1; ret
+        let caller_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+            0xe8, 0x37, 0x00, 0x00, 0x00,       // call 0x140009040
+            0x48, 0x83, 0xc4, 0x28,             // add rsp, 0x28
+            0xb8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1
+            0xc3,                               // ret
+        ];
+        // Callee at 0x140009040: sub rsp, 0x28; call rax; add rsp, 0x28; ret
+        let callee_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0xff, 0xd0,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let mut f_caller = lift_function("v51_outer", 0x140009000, caller_code, &LiftConfig::default()).unwrap();
+        let mut f_callee = lift_function("v51_inner", 0x140009040, callee_code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut f_caller, &TsoConfig::default());
+        passes::run_default_pipeline(&mut f_callee, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[
+            (f_caller.entry_rip, "v51_outer", &f_caller),
+            (f_callee.entry_rip, "v51_inner", &f_callee),
+        ]);
+        let mut outer_sig = fast_map.get(&0x140009000).expect("outer must be _v2fast").clone();
+        // Simulate an outer caller whose out_gprs is ONLY [Rax] (omitting Rdx) so
+        // `save_unreturned_volatiles` must save & restore %state[Rsp] and %state[Rdx].
+        outer_sig.out_gprs = vec![Gpr::Rax];
+        let mut test_map = fast_map.clone();
+        test_map.insert(0x140009000, outer_sig);
+        let opts = EmitOptions::default();
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(
+            &f_caller,
+            "v51_outer",
+            &opts,
+            false,
+            &test_map,
+        )
+        .expect("emit v51_outer");
+        // Inner _v2fast function must save %state[Rsp] (slot 4) and %state[Rdx] (slot 2)
+        // around the clobbers_state callee call.
+        let inner_idx = ir.find("define internal fastcc").expect("must emit _v2fast inner");
+        let inner_ir = &ir[inner_idx..];
+        assert!(
+            inner_ir.contains("getelementptr inbounds i64, ptr %state, i64 4"),
+            "Bug #2: V2FastInner calling clobbers_state callee must save/restore %state[Rsp]:\n{inner_ir}"
+        );
+        assert!(
+            inner_ir.contains("getelementptr inbounds i64, ptr %state, i64 2"),
+            "Bug #2: V2FastInner calling clobbers_state callee must save/restore unreturned volatile %state[Rdx]:\n{inner_ir}"
+        );
+    }
+
+    #[test]
+    fn v51_bug3_cold_reordered_assert_and_iat_call_do_not_emit_pic1() {
+        // 1) Diamond with GCC -freorder-blocks style cold block placed AFTER merge block:
+        //    bb0: test ecx, ecx; jz bb_cold
+        //    bb1 (merge): mov eax, 1; ret
+        //    bb_cold: call rax; jmp bb1
+        //    Because bb1 does NOT dominate bb_cold, bb_cold -> bb1 is NOT a natural loop!
+        let cold_code: &[u8] = &[
+            0x85, 0xc9,                   // test ecx, ecx
+            0x74, 0x06,                   // jz +6 -> bb_cold
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xc3,                         // ret
+            0xff, 0xd0,                   // bb_cold: call rax
+            0xeb, 0xf6,                   // jmp -10 -> bb1
+        ];
+        let mut f_cold = lift_function("v51_cold_assert", 0x14000a000, cold_code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut f_cold, &TsoConfig::default());
+        let mut opts = EmitOptions::default();
+        opts.enable_pic1 = true;
+        opts.pgo_hint = PgoFnHint::None;
+        let (ir_cold, _, _) = emit_guest_context_function_ir_with_callees(
+            &f_cold,
+            "v51_cold_assert",
+            &opts,
+            false,
+            &BTreeMap::new(),
+        )
+        .expect("emit cold assert");
+        assert!(
+            !ir_cold.contains("@__c86_pic1_miss"),
+            "Bug #3: cold out-of-line block jumping back to non-dominating merge must NOT emit PIC-1:\n{ir_cold}"
+        );
+
+        // 2) Real loop calling a RIP-relative IAT import (`call qword ptr [rip + 0x1000]`):
+        //    push rbx; sub rsp, 0x20; mov ebx, ecx
+        //  loop:
+        //    call qword ptr [rip + 0x1000]
+        //    dec ebx; jne loop
+        //    add rsp, 0x20; pop rbx; ret
+        let iat_loop_code: &[u8] = &[
+            0x53, 0x48, 0x83, 0xec, 0x20, 0x89, 0xcb,
+            0xff, 0x15, 0x00, 0x10, 0x00, 0x00, // call [rip+0x1000] (IAT)
+            0xff, 0xcb,                         // dec ebx
+            0x75, 0xf6,                         // jne -10
+            0x48, 0x83, 0xc4, 0x20, 0x5b, 0xc3,
+        ];
+        let mut f_iat = lift_function("v51_iat_loop", 0x14000b000, iat_loop_code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut f_iat, &TsoConfig::default());
+        let mut opts_hot = EmitOptions::default();
+        opts_hot.enable_pic1 = true;
+        opts_hot.pgo_hint = PgoFnHint::Hot;
+        let (ir_iat, _, _) = emit_guest_context_function_ir_with_callees(
+            &f_iat,
+            "v51_iat_loop",
+            &opts_hot,
+            false,
+            &BTreeMap::new(),
+        )
+        .expect("emit IAT loop");
+        assert!(
+            !ir_iat.contains("@__c86_pic1_miss"),
+            "Bug #3: RIP-relative IAT CallExternal must NOT emit PIC-1:\n{ir_iat}"
+        );
     }
 }

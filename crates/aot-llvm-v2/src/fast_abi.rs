@@ -280,6 +280,8 @@ pub struct FnSummary {
     call_xmm_non_passthrough_sources: Vec<(u64, Xmm, Vec<Xmm>)>,
     /// Checkpoint v50 (P1.1 Part 2B): Entry GPR/XMM sources for `TailJump.out_*` so that if
     /// `mod_gprs`/`mod_xmms` grows in the fixpoint, `V2FastInner` has the entry reg to return.
+    ret_out_gpr_sources: Vec<(Gpr, Vec<Gpr>)>,
+    ret_out_xmm_sources: Vec<(Xmm, Vec<Xmm>)>,
     tail_out_gpr_sources: Vec<(Gpr, Vec<Gpr>)>,
     tail_out_xmm_sources: Vec<(Xmm, Vec<Xmm>)>,
     /// `CallDirect` targets whose `CallResultGpr(_, g)` can reach `Ret.out_gprs` for `g`.
@@ -1389,6 +1391,8 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
     let mut call_xmm_sources: Vec<(u64, Xmm, Vec<Xmm>)> = Vec::new();
     let mut call_gpr_non_passthrough_sources: Vec<(u64, Gpr, Vec<Gpr>)> = Vec::new();
     let mut call_xmm_non_passthrough_sources: Vec<(u64, Xmm, Vec<Xmm>)> = Vec::new();
+    let mut ret_out_gpr_sources: Vec<(Gpr, Vec<Gpr>)> = Vec::new();
+    let mut ret_out_xmm_sources: Vec<(Xmm, Vec<Xmm>)> = Vec::new();
     let mut tail_out_gpr_sources: Vec<(Gpr, Vec<Gpr>)> = Vec::new();
     let mut tail_out_xmm_sources: Vec<(Xmm, Vec<Xmm>)> = Vec::new();
     let ret_gpr_dep_set: HashSet<Gpr> = ret_gpr_call_deps.iter().map(|&(g, _)| g).collect();
@@ -1505,19 +1509,34 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
             Terminator::Ret {
                 out_gprs, out_xmms, ..
             } => {
-                // Only modified outputs pull in their entry sources.
+                // Only modified outputs pull in their entry sources. Record all
+                // return-edge entry sources so the interprocedural fixpoint also
+                // pulls them in if `mod_gprs`/`mod_xmms` later grows via callees
+                // or `@__c86_ext_call` fallbacks (Checkpoint v51, Bug #1).
                 for &(g, v) in out_gprs {
-                    if local_mod_gprs.contains(&g) {
-                        for eg in trace_entry_gprs(v, &defs, &call_in_gprs) {
-                            local_need_gprs.insert(eg);
+                    let srcs = trace_entry_gprs(v, &defs, &call_in_gprs);
+                    if !srcs.is_empty() {
+                        if local_mod_gprs.contains(&g) {
+                            local_need_gprs.extend(srcs.iter().copied());
                         }
+                        ret_out_gpr_sources.push((g, srcs));
                     }
                 }
                 for &(x, v) in out_xmms {
-                    if local_mod_xmms.contains(&x) {
-                        for ex in trace_entry_xmms(v, &defs, &call_in_xmms) {
-                            local_need_xmms.insert(ex);
+                    let srcs = trace_entry_xmms(v, &defs, &call_in_xmms);
+                    if !srcs.is_empty() {
+                        if local_mod_xmms.contains(&x) {
+                            local_need_xmms.extend(srcs.iter().copied());
                         }
+                        ret_out_xmm_sources.push((x, srcs));
+                    }
+                }
+                for x in Xmm::ALL {
+                    if !out_xmms.iter().any(|&(ix, _)| ix == x) {
+                        if local_mod_xmms.contains(&x) {
+                            local_need_xmms.insert(x);
+                        }
+                        ret_out_xmm_sources.push((x, vec![x]));
                     }
                 }
             }
@@ -1612,6 +1631,8 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
         call_xmm_sources,
         call_gpr_non_passthrough_sources,
         call_xmm_non_passthrough_sources,
+        ret_out_gpr_sources,
+        ret_out_xmm_sources,
         tail_out_gpr_sources,
         tail_out_xmm_sources,
         ret_gpr_call_deps,
@@ -2419,6 +2440,15 @@ pub fn build_v2_fast_callees_with_stats(
                         }
                     }
                 }
+                for (g, srcs) in &s.ret_out_gpr_sources {
+                    if mod_gprs[&va].contains(g) {
+                        for &eg in srcs {
+                            if !need_gprs[&va].contains(&eg) {
+                                add_ng.push(eg);
+                            }
+                        }
+                    }
+                }
                 for (g, srcs) in &s.tail_out_gpr_sources {
                     if mod_gprs[&va].contains(g) {
                         for &eg in srcs {
@@ -2435,6 +2465,15 @@ pub fn build_v2_fast_callees_with_stats(
                 let mut add_nx = Vec::new();
                 for (tva, x, srcs) in &s.call_xmm_sources {
                     if active.contains(tva) && need_xmms[tva].contains(x) {
+                        for &ex in srcs {
+                            if !need_xmms[&va].contains(&ex) {
+                                add_nx.push(ex);
+                            }
+                        }
+                    }
+                }
+                for (x, srcs) in &s.ret_out_xmm_sources {
+                    if mod_xmms[&va].contains(x) {
                         for &ex in srcs {
                             if !need_xmms[&va].contains(&ex) {
                                 add_nx.push(ex);
@@ -2962,5 +3001,48 @@ mod tests {
         let w = fast.get(&0x140005000).expect("same-page direct TailJump wrapper must be _v2fast!");
         assert!(w.entry_gprs.contains(&Gpr::Rcx), "wrapper must need rcx: {:?}", w.entry_gprs);
         assert!(w.out_gprs.contains(&Gpr::Rax), "wrapper must propagate target out_gprs (rax): {:?}", w.out_gprs);
+    }
+
+    #[test]
+    fn v51_bug1_early_ret_with_cold_ext_call_preserves_untouched_volatiles() {
+        // Early-return fast path + cold indirect call (`call rax`):
+        //   test ecx, ecx
+        //   jz fast_ret        ; rdx & xmm0 are untouched on fast_ret!
+        //   sub rsp, 0x28
+        //   call rax           ; clobbers Win64 volatiles (rcx, rdx, r8..r11, xmm0..5)
+        //   add rsp, 0x28
+        // fast_ret:
+        //   ret
+        let code: &[u8] = &[
+            0x85, 0xc9,             // test ecx, ecx
+            0x74, 0x0a,             // jz +10 -> ret
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+            0xff, 0xd0,             // call rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("early_ret_ext", 0x140006000, code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut func, &TsoConfig::default());
+        let sig = analyze_v2_fast_callee(&func, "early_ret_ext")
+            .expect("early-return + cold CallExternal should be _v2fast eligible");
+        // Because the cold CallExternal modifies Win64 volatiles (rdx, xmm0, etc.),
+        // every modified output register that passes through untouched on the early-return
+        // path MUST be in `entry_gprs`/`entry_xmms` so early-ret does not emit 0/zeroinitializer!
+        for &g in &sig.out_gprs {
+            if g != Gpr::Rsp {
+                assert!(
+                    sig.entry_gprs.contains(&g),
+                    "Bug #1: out_gpr {g:?} must be in entry_gprs for early-return passthrough! entry={:?} out={:?}",
+                    sig.entry_gprs, sig.out_gprs
+                );
+            }
+        }
+        for &x in &sig.out_xmms {
+            assert!(
+                sig.entry_xmms.contains(&x),
+                "Bug #1: out_xmm {x:?} must be in entry_xmms for early-return passthrough! entry={:?} out={:?}",
+                sig.entry_xmms, sig.out_xmms
+            );
+        }
     }
 }
