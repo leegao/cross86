@@ -1,0 +1,433 @@
+name: Publish Validation Artifacts Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to collect runs for (ignored if run_ids is set)
+        required: false
+        default: aotv2
+        type: string
+      run_ids:
+        description: Optional comma- or space-separated workflow run IDs to package instead of resolving ref
+        required: false
+        default: ''
+        type: string
+      release_tag:
+        description: Rolling GitHub release tag to publish the zip archive to
+        required: false
+        default: validation-artifacts-latest
+        type: string
+      repo:
+        description: Optional OWNER/REPO override (defaults to current repository)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+
+concurrency:
+  group: publish-validation-release-${{ inputs.release_tag || 'validation-artifacts-latest' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_RUN_IDS: ${{ inputs.run_ids }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+      INPUT_REPO: ${{ inputs.repo }}
+      DEFAULT_REPO: ${{ github.repository }}
+      WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Collect runs and publish rolling release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="${INPUT_REPO:-$DEFAULT_REPO}"
+          REF="${INPUT_REF:-aotv2}"
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-validation-artifacts-latest}"
+
+          TMP_DIR="$(mktemp -d -t github_validation.XXXXXX)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          log() {
+            echo "[publish-validation-release] $*" >&2
+          }
+
+          save_run_summaries() {
+            local run_id="$1"
+            local prefix="$2"
+            local summary_file="${TMP_DIR}/${prefix}_summary.txt"
+
+            if gh run view "$run_id" -R "$REPO" --verbose >"$summary_file" 2>/dev/null && [[ -s "$summary_file" ]]; then
+              log "  Saved CLI run summary -> ${prefix}_summary.txt"
+            else
+              rm -f "$summary_file"
+            fi
+
+            local jobs_json
+            jobs_json="$(gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" --jq '.jobs[] | {id, name}' 2>/dev/null || true)"
+            if [[ -z "$jobs_json" ]]; then
+              return 0
+            fi
+
+            local check_file="${TMP_DIR}/${prefix}_check_summaries.md"
+            : >"$check_file"
+            while IFS= read -r job_line; do
+              [[ -z "$job_line" ]] && continue
+              local job_id job_name cr_json cr_summary cr_text
+              job_id="$(jq -r '.id' <<<"$job_line")"
+              job_name="$(jq -r '.name' <<<"$job_line")"
+              cr_json="$(gh api "repos/${REPO}/check-runs/${job_id}" --jq '{summary: (.output.summary // ""), text: (.output.text // "")}' 2>/dev/null || true)"
+              [[ -z "$cr_json" ]] && continue
+              cr_summary="$(jq -r '.summary' <<<"$cr_json")"
+              cr_text="$(jq -r '.text' <<<"$cr_json")"
+              if [[ -n "$cr_summary" || -n "$cr_text" ]]; then
+                {
+                  echo "## ${job_name} (job ${job_id})"
+                  echo ""
+                  if [[ -n "$cr_summary" ]]; then
+                    echo "$cr_summary"
+                    echo ""
+                  fi
+                  if [[ -n "$cr_text" ]]; then
+                    echo "$cr_text"
+                    echo ""
+                  fi
+                } >>"$check_file"
+              fi
+            done < <(jq -c '.' <<<"$jobs_json")
+
+            if [[ -s "$check_file" ]]; then
+              log "  Saved check-run summaries -> ${prefix}_check_summaries.md"
+            else
+              rm -f "$check_file"
+            fi
+          }
+
+          download_artifact_by_name() {
+            local run_id="$1"
+            local artifact_name="$2"
+            local dest_path="$3"
+
+            local artifact_id
+            artifact_id="$(
+              gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
+                --jq ".artifacts[] | select(.name == \"${artifact_name}\" and .expired == false) | {id, created_at}" \
+                | jq -s 'sort_by(.created_at) | last | .id // empty'
+            )"
+
+            if [[ -z "$artifact_id" ]]; then
+              log "  WARNING: artifact '${artifact_name}' not found (or expired) for run ${run_id}"
+              return 1
+            fi
+
+            log "  Downloading artifact '${artifact_name}' (id=${artifact_id}) -> $(basename "$dest_path")"
+            gh api "repos/${REPO}/actions/artifacts/${artifact_id}/zip" >"$dest_path"
+          }
+
+          download_all_artifacts() {
+            local run_id="$1"
+            local prefix="$2"
+
+            local artifacts_json
+            artifacts_json="$(
+              gh api --paginate "repos/${REPO}/actions/runs/${run_id}/artifacts?per_page=100" \
+                --jq '.artifacts[] | select(.expired == false) | {id, name}' 2>/dev/null || true
+            )"
+            if [[ -z "$artifacts_json" ]]; then
+              log "  No non-expired artifacts found for run ${run_id}"
+              return 0
+            fi
+
+            while IFS= read -r art_line; do
+              [[ -z "$art_line" ]] && continue
+              local art_id art_name safe_name dest_path
+              art_id="$(jq -r '.id' <<<"$art_line")"
+              art_name="$(jq -r '.name' <<<"$art_line")"
+              safe_name="$(printf '%s' "$art_name" | tr -c 'A-Za-z0-9._-' '_')"
+              dest_path="${TMP_DIR}/${prefix}_${safe_name}.zip"
+              log "  Downloading artifact '${art_name}' (id=${art_id}) -> $(basename "$dest_path")"
+              gh api "repos/${REPO}/actions/artifacts/${art_id}/zip" >"$dest_path"
+            done < <(jq -c '.' <<<"$artifacts_json")
+          }
+
+          resolve_benchmark_exe() {
+            local run_id="$1"
+            gh api --paginate "repos/${REPO}/actions/runs/${run_id}/jobs?per_page=100" \
+              --jq '.jobs[].name' \
+              | python3 -c '
+          import re, sys
+          names = [line.strip() for line in sys.stdin if line.strip()]
+          for pat in (r"^Benchmark\s+(.+?)\s+\(all modes\)$", r"^AOT compile\s+(.+?)\s+\("):
+              for n in names:
+                  m = re.match(pat, n)
+                  if m:
+                      print(m.group(1))
+                      sys.exit(0)
+          print("unknown.exe")
+          '
+          }
+
+          extract_benchmark_summary() {
+            local bundle_zip="$1"
+            local dest_md="$2"
+            python3 - "$bundle_zip" "$dest_md" <<'PY' || true
+          import io, os, sys, zipfile
+
+          outer_path, dest_path = sys.argv[1], sys.argv[2]
+          if not os.path.isfile(outer_path):
+              sys.exit(0)
+
+          def find_summary(zf):
+              for name in zf.namelist():
+                  if os.path.basename(name) == "benchmark_summary.md":
+                      return zf.read(name)
+              return None
+
+          with zipfile.ZipFile(outer_path, "r") as outer:
+              data = find_summary(outer)
+              if data is None:
+                  for name in outer.namelist():
+                      if name.endswith(".zip"):
+                          with zipfile.ZipFile(io.BytesIO(outer.read(name)), "r") as inner:
+                              data = find_summary(inner)
+                              if data is not None:
+                                  break
+              if data and data.strip():
+                  with open(dest_path, "wb") as f:
+                      f.write(data)
+          PY
+            if [[ -s "$dest_md" ]]; then
+              log "  Extracted benchmark_summary.md -> $(basename "$dest_md")"
+            else
+              rm -f "$dest_md"
+            fi
+          }
+
+          AOT_RUNS=()
+          BENCH_RUNS=()
+          OTHER_RUNS=()
+          COMMIT_SHA=""
+          SOURCE_DESC=""
+
+          if [[ -n "${INPUT_RUN_IDS//[,[:space:]]/}" ]]; then
+            # Parse comma/space-separated run IDs and preserve order without duplicates.
+            read -r -a RAW_IDS <<<"$(printf '%s' "$INPUT_RUN_IDS" | tr ',' ' ')"
+            SEEN=" "
+            RUN_IDS=()
+            for rid in "${RAW_IDS[@]}"; do
+              [[ -z "$rid" ]] && continue
+              if ! [[ "$rid" =~ ^[0-9]+$ ]]; then
+                echo "ERROR: invalid run ID '${rid}' (expected numeric ID)." >&2
+                exit 1
+              fi
+              if [[ "$SEEN" != *" ${rid} "* ]]; then
+                SEEN="${SEEN}${rid} "
+                RUN_IDS+=("$rid")
+              fi
+            done
+
+            log "Using explicit run ID(s) on ${REPO}: ${RUN_IDS[*]}"
+            SOURCE_DESC="Explicit runs: ${RUN_IDS[*]}"
+
+            for run_id in "${RUN_IDS[@]}"; do
+              meta="$(gh api "repos/${REPO}/actions/runs/${run_id}" --jq '{path: (.path // ""), head_sha: (.head_sha // ""), name: (.name // "")}')"
+              run_path="$(jq -r '.path' <<<"$meta")"
+              run_sha="$(jq -r '.head_sha' <<<"$meta")"
+              run_name="$(jq -r '.name' <<<"$meta")"
+              if [[ -z "$COMMIT_SHA" && -n "$run_sha" ]]; then
+                COMMIT_SHA="$run_sha"
+              fi
+              case "$run_path" in
+                */aot.yml|.github/workflows/aot.yml)
+                  AOT_RUNS+=("$run_id")
+                  log "  Classified run ${run_id} (${run_name}) as aot.yml"
+                  ;;
+                */benchmark.yml|.github/workflows/benchmark.yml)
+                  BENCH_RUNS+=("$run_id")
+                  log "  Classified run ${run_id} (${run_name}) as benchmark.yml"
+                  ;;
+                *)
+                  OTHER_RUNS+=("$run_id")
+                  log "  Classified run ${run_id} (${run_name:-$run_path}) as generic workflow run"
+                  ;;
+              esac
+            done
+          else
+            log "Resolving '${REF}' on ${REPO}..."
+            COMMIT_SHA="$(gh api "repos/${REPO}/commits/${REF}" --jq '.sha')"
+            log "Resolved commit SHA: ${COMMIT_SHA}"
+            SOURCE_DESC="Ref \`${REF}\` (\`${COMMIT_SHA}\`)"
+
+            latest_aot="$(
+              gh api "repos/${REPO}/actions/workflows/aot.yml/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+                --jq '.workflow_runs | sort_by(.created_at) | last | .id // empty'
+            )"
+            if [[ -n "$latest_aot" ]]; then
+              AOT_RUNS+=("$latest_aot")
+            fi
+
+            mapfile -t BENCH_RUNS < <(
+              gh api "repos/${REPO}/actions/workflows/benchmark.yml/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+                --jq '.workflow_runs | sort_by(.created_at) | .[].id'
+            )
+
+            if [[ ${#AOT_RUNS[@]} -eq 0 && ${#BENCH_RUNS[@]} -eq 0 ]]; then
+              echo "ERROR: no aot.yml or benchmark.yml runs found for commit ${COMMIT_SHA} (ref: ${REF})." >&2
+              exit 1
+            fi
+          fi
+
+          if [[ ${#AOT_RUNS[@]} -gt 0 ]]; then
+            log "Processing ${#AOT_RUNS[@]} aot.yml run(s): ${AOT_RUNS[*]}"
+          else
+            log "WARNING: no aot.yml run(s) selected."
+          fi
+
+          if [[ ${#BENCH_RUNS[@]} -gt 0 ]]; then
+            log "Processing ${#BENCH_RUNS[@]} benchmark.yml run(s): ${BENCH_RUNS[*]}"
+          else
+            log "WARNING: no benchmark.yml run(s) selected."
+          fi
+
+          if [[ ${#OTHER_RUNS[@]} -gt 0 ]]; then
+            log "Processing ${#OTHER_RUNS[@]} other run(s): ${OTHER_RUNS[*]}"
+          fi
+
+          # aot.yml logs, DLL artifacts, and summaries
+          for run_id in "${AOT_RUNS[@]}"; do
+            log "Processing aot.yml run ${run_id}..."
+            log "  Downloading raw logs -> aot-${run_id}.zip"
+            gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"${TMP_DIR}/aot-${run_id}.zip"
+
+            for art in aot-dll-llvm-aio-graphics-test aot-dll-llvm-kittytoy; do
+              if [[ ${#AOT_RUNS[@]} -gt 1 ]]; then
+                art_dest="${TMP_DIR}/aot-${run_id}-${art}.zip"
+              else
+                art_dest="${TMP_DIR}/${art}.zip"
+              fi
+              download_artifact_by_name "$run_id" "$art" "$art_dest" || true
+            done
+
+            save_run_summaries "$run_id" "aot-${run_id}"
+          done
+
+          # benchmark.yml logs, output_bundle.zip, and summaries
+          for run_id in "${BENCH_RUNS[@]}"; do
+            log "Processing benchmark.yml run ${run_id}..."
+            app_exe="$(resolve_benchmark_exe "$run_id")"
+            log "  Detected app executable: ${app_exe}"
+
+            prefix="benchmark-${run_id}-${app_exe}"
+            log "  Downloading raw logs -> ${prefix}.zip"
+            gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"${TMP_DIR}/${prefix}.zip"
+
+            bundle_path="${TMP_DIR}/${prefix}_output_bundle.zip"
+            if download_artifact_by_name "$run_id" "output_bundle.zip" "$bundle_path"; then
+              extract_benchmark_summary "$bundle_path" "${TMP_DIR}/${prefix}_benchmark_summary.md"
+            fi
+
+            save_run_summaries "$run_id" "$prefix"
+          done
+
+          # Generic workflow runs (when explicitly specified via run_ids)
+          for run_id in "${OTHER_RUNS[@]}"; do
+            log "Processing workflow run ${run_id}..."
+            prefix="run-${run_id}"
+            log "  Downloading raw logs -> ${prefix}.zip"
+            gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"${TMP_DIR}/${prefix}.zip"
+            download_all_artifacts "$run_id" "$prefix" || true
+            save_run_summaries "$run_id" "$prefix"
+          done
+
+          DATE_STR="$(date -u +%Y%m%d)"
+          if [[ ${#AOT_RUNS[@]} -gt 0 ]]; then
+            PRIMARY_RUN="${AOT_RUNS[0]}"
+          elif [[ ${#BENCH_RUNS[@]} -gt 0 ]]; then
+            PRIMARY_RUN="${BENCH_RUNS[0]}"
+          else
+            PRIMARY_RUN="${OTHER_RUNS[0]}"
+          fi
+
+          OUT_NAME="github_validation_${DATE_STR}_${PRIMARY_RUN}.zip"
+          OUT_ZIP="${RUNNER_TEMP}/${OUT_NAME}"
+          rm -f "$OUT_ZIP"
+
+          log "Creating archive ${OUT_NAME}..."
+          (
+            cd "$TMP_DIR"
+            zip -rq "$OUT_ZIP" .
+          )
+
+          ls -lh "$OUT_ZIP"
+          zip -sf "$OUT_ZIP"
+
+          # Build rolling release notes
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          {
+            echo "Rolling validation artifacts bundle (mirrors \`pull_github_artifacts.sh\`)."
+            echo ""
+            echo "- **Source:** ${SOURCE_DESC}"
+            echo "- **Repository:** \`${REPO}\`"
+            echo "- **Archive:** \`${OUT_NAME}\`"
+            echo "- **Updated:** $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "- **Workflow run:** ${WORKFLOW_RUN_URL}"
+            if [[ ${#AOT_RUNS[@]} -gt 0 ]]; then
+              echo "- **AOT run(s):** ${AOT_RUNS[*]}"
+            fi
+            if [[ ${#BENCH_RUNS[@]} -gt 0 ]]; then
+              echo "- **Benchmark run(s):** ${BENCH_RUNS[*]}"
+            fi
+            if [[ ${#OTHER_RUNS[@]} -gt 0 ]]; then
+              echo "- **Other run(s):** ${OTHER_RUNS[*]}"
+            fi
+            echo ""
+            echo "Download:"
+            echo "\`\`\`bash"
+            echo "gh release download ${RELEASE_TAG} -R ${GITHUB_REPOSITORY} -p '${OUT_NAME}' --clobber"
+            echo "\`\`\`"
+          } >"$NOTES_FILE"
+
+          # Create the rolling release if missing, otherwise prune old bundles and update notes.
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            log "Updating existing rolling release '${RELEASE_TAG}'..."
+            mapfile -t OLD_ASSETS < <(
+              gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[] | select(.name | test("^github_validation_.*\\.zip$")) | .name'
+            )
+            for asset in "${OLD_ASSETS[@]}"; do
+              [[ -z "$asset" ]] && continue
+              if [[ "$asset" != "$OUT_NAME" ]]; then
+                log "  Removing previous asset '${asset}'..."
+                gh release delete-asset "$RELEASE_TAG" "$asset" -R "$GITHUB_REPOSITORY" --yes
+              fi
+            done
+            gh release upload "$RELEASE_TAG" "$OUT_ZIP" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --title "Validation Artifacts (Rolling)" --notes-file "$NOTES_FILE" --prerelease
+          else
+            log "Creating rolling release '${RELEASE_TAG}'..."
+            gh release create "$RELEASE_TAG" "$OUT_ZIP" \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Validation Artifacts (Rolling)" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease \
+              --latest=false
+          fi
+
+          {
+            echo "## Published Validation Artifacts Release"
+            echo ""
+            cat "$NOTES_FILE"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          log "Done!"
