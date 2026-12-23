@@ -5373,19 +5373,25 @@ fn emit_ir_impl(
                             );
                             em.needed_intrinsics.insert(thunk_ir);
                             let mut slow_phi_pred = slow_lbl.clone();
+                            let slow_lpad_lbl_opt = if !saved_slow.is_empty() {
+                                lpad_lbl_opt.as_ref().map(|_| format!("eh_lpad_slow_{}_s_{local_split_idx}", b.id.0))
+                            } else {
+                                None
+                            };
                             if let Some(lpad_lbl) = &lpad_lbl_opt {
                                 if !saved_slow.is_empty() {
                                     let slow_ret_lbl = format!("smc_slow_ret_{smc_tag}");
+                                    let slow_lpad_lbl = slow_lpad_lbl_opt.as_ref().unwrap();
                                     if rty == "void" {
                                         let _ = writeln!(
                                             em.ir,
-                                            "  invoke fastcc void {thunk_sym}({}) to label %{slow_ret_lbl} unwind label %{lpad_lbl}",
+                                            "  invoke fastcc void {thunk_sym}({}) to label %{slow_ret_lbl} unwind label %{slow_lpad_lbl}",
                                             thunk_args.join(", ")
                                         );
                                     } else {
                                         let _ = writeln!(
                                             em.ir,
-                                            "  {res_slow} = invoke fastcc {rty} {thunk_sym}({}) to label %{slow_ret_lbl} unwind label %{lpad_lbl}",
+                                            "  {res_slow} = invoke fastcc {rty} {thunk_sym}({}) to label %{slow_ret_lbl} unwind label %{slow_lpad_lbl}",
                                             thunk_args.join(", ")
                                         );
                                     }
@@ -5433,38 +5439,53 @@ fn emit_ir_impl(
                             }
 
                             if let Some((eh, site)) = eh_site {
+                                let emit_lpad = |lpad_lbl: &str, eh_tag: &str, restore_slow: bool, em: &mut Emitter| -> String {
+                                    let mut lp = String::new();
+                                    let _ = writeln!(lp, "{lpad_lbl}:");
+                                    if eh.personality.uses_win_funclet() {
+                                        let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                        if restore_slow {
+                                            saved_slow.emit_restore_into(&mut lp, em);
+                                        }
+                                        saved_fast_xmms.emit_restore_into(&mut lp, em);
+                                        let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
+                                    } else {
+                                        let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
+                                        let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
+                                        if restore_slow {
+                                            saved_slow.emit_restore_into(&mut lp, em);
+                                        }
+                                        saved_fast_xmms.emit_restore_into(&mut lp, em);
+                                        if site.landing_pad_va != 0 && has_state_ptr {
+                                            em.needs_deopt_decl = true;
+                                            let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
+                                            let _ = writeln!(lp, "  %eh_sel_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 1");
+                                            let _ = writeln!(lp, "  %eh_exc64_{eh_tag} = ptrtoint ptr %eh_exc_{eh_tag} to i64");
+                                            let _ = writeln!(lp, "  %eh_sel64_{eh_tag} = zext i32 %eh_sel_{eh_tag} to i64");
+                                            let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
+                                            let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
+                                            let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
+                                            if let Some(anchor_base) = em.rip_anchor_base {
+                                                let delta = site.landing_pad_va.wrapping_sub(anchor_base) as i64;
+                                                let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %rip_anchor, {delta}");
+                                            } else {
+                                                let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %image_slide, {}", site.landing_pad_va as i64);
+                                            }
+                                            let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 %eh_rip_{eh_tag}) [ \"deopt\"(i64 0) ]");
+                                            let _ = writeln!(lp, "  unreachable");
+                                        } else {
+                                            let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
+                                        }
+                                    }
+                                    lp
+                                };
                                 let eh_tag = format!("{}_{local_split_idx}", b.id.0);
                                 let lpad_lbl = lpad_lbl_opt.as_ref().unwrap();
-                                let mut lp = String::new();
-                                let _ = writeln!(lp, "{lpad_lbl}:");
-                                if eh.personality.uses_win_funclet() {
-                                    let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
-                                    let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
-                                } else {
-                                    let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
-                                    let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
-                                    if site.landing_pad_va != 0 && has_state_ptr {
-                                        em.needs_deopt_decl = true;
-                                        let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
-                                        let _ = writeln!(lp, "  %eh_sel_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 1");
-                                        let _ = writeln!(lp, "  %eh_exc64_{eh_tag} = ptrtoint ptr %eh_exc_{eh_tag} to i64");
-                                        let _ = writeln!(lp, "  %eh_sel64_{eh_tag} = zext i32 %eh_sel_{eh_tag} to i64");
-                                        let _ = writeln!(lp, "  store i64 %eh_exc64_{eh_tag}, ptr %state, align 8");
-                                        let _ = writeln!(lp, "  %eh_prdx_{eh_tag} = getelementptr inbounds i64, ptr %state, i64 2");
-                                        let _ = writeln!(lp, "  store i64 %eh_sel64_{eh_tag}, ptr %eh_prdx_{eh_tag}, align 8");
-                                        if let Some(anchor_base) = em.rip_anchor_base {
-                                            let delta = site.landing_pad_va.wrapping_sub(anchor_base) as i64;
-                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %rip_anchor, {delta}");
-                                        } else {
-                                            let _ = writeln!(lp, "  %eh_rip_{eh_tag} = add i64 %image_slide, {}", site.landing_pad_va as i64);
-                                        }
-                                        let _ = writeln!(lp, "  call void @__c86_deopt_exit(i64 %eh_rip_{eh_tag}) [ \"deopt\"(i64 0) ]");
-                                        let _ = writeln!(lp, "  unreachable");
-                                    } else {
-                                        let _ = writeln!(lp, "  resume {{ ptr, i32 }} %eh_v_{eh_tag}");
-                                    }
+                                cold_deopt_blocks.push(emit_lpad(lpad_lbl, &eh_tag, false, &mut em));
+                                if let Some(slow_lpad_lbl) = &slow_lpad_lbl_opt {
+                                    let slow_eh_tag = format!("slow_{}_{local_split_idx}", b.id.0);
+                                    cold_deopt_blocks.push(emit_lpad(slow_lpad_lbl, &slow_eh_tag, true, &mut em));
                                 }
-                                cold_deopt_blocks.push(lp);
                             }
                         } else if let Some((eh, site)) = eh_site {
                             local_split_idx += 1;
@@ -5489,10 +5510,12 @@ fn emit_ir_impl(
                             let _ = writeln!(lp, "{lpad_lbl}:");
                             if eh.personality.uses_win_funclet() {
                                 let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                saved_fast_xmms.emit_restore_into(&mut lp, &mut em);
                                 let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
                             } else {
                                 let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
                                 let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
+                                saved_fast_xmms.emit_restore_into(&mut lp, &mut em);
                                 if site.landing_pad_va != 0 && has_state_ptr {
                                     em.needs_deopt_decl = true;
                                     let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
@@ -5646,10 +5669,12 @@ fn emit_ir_impl(
                                 let _ = writeln!(lp, "{lpad_lbl}:");
                                 if eh.personality.uses_win_funclet() {
                                     let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                    saved_ext.emit_restore_into(&mut lp, &mut em);
                                     let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
                                 } else {
                                     let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
                                     let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
+                                    saved_ext.emit_restore_into(&mut lp, &mut em);
                                     if site.landing_pad_va != 0 {
                                         em.needs_deopt_decl = true;
                                         let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
@@ -5847,10 +5872,12 @@ fn emit_ir_impl(
                                 let _ = writeln!(lp, "{lpad_lbl}:");
                                 if eh.personality.uses_win_funclet() {
                                     let _ = writeln!(lp, "  %eh_pad_{eh_tag} = cleanuppad within none []");
+                                    saved_ext.emit_restore_into(&mut lp, &mut em);
                                     let _ = writeln!(lp, "  cleanupret from %eh_pad_{eh_tag} unwind to caller");
                                 } else {
                                     let clause = if site.is_cleanup_only { "cleanup" } else { "catch ptr null" };
                                     let _ = writeln!(lp, "  %eh_v_{eh_tag} = landingpad {{ ptr, i32 }} {clause}");
+                                    saved_ext.emit_restore_into(&mut lp, &mut em);
                                     if site.landing_pad_va != 0 {
                                         em.needs_deopt_decl = true;
                                         let _ = writeln!(lp, "  %eh_exc_{eh_tag} = extractvalue {{ ptr, i32 }} %eh_v_{eh_tag}, 0");
@@ -8496,5 +8523,63 @@ Between calls:
             inner_ir.contains("getelementptr inbounds i64, ptr %state, i64 10"),
             "v52 Bug #2: omitted entry GPR R10 in out_gprs must load from %state[10]:\n{inner_ir}"
         );
+    }
+
+    #[test]
+    fn v54_v2fast_call_external_eh_lpad_restores_saved_state() {
+        // Function at 0x14000e000: `sub rsp, 0x28; mov rax, rcx; call rax; add rsp, 0x28; ret`
+        // Promoted to _v2fast (clobbers_state=true). With an EH site on `call rax` (+7),
+        // the unwind pad (%eh_lpad) MUST restore SavedV2StateSlots before cleanupret/resume.
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28  @ +0..4
+            0x48, 0x89, 0xc8,       // mov rax, rcx   @ +4..7
+            0xff, 0xd0,             // call rax       @ +7..9
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28  @ +9..13
+            0xc3,                   // ret            @ +13
+        ];
+        let mut func = lift_function("v54_eh_ext", 0x14000e000, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[
+            (func.entry_rip, "v54_eh_ext", &func),
+        ]);
+        assert!(fast_map.contains_key(&0x14000e000), "must be _v2fast");
+
+        for (pers, term_kw) in [
+            (EhPersonality::GxxSeh0, "resume { ptr, i32 }"),
+            (EhPersonality::CxxFrameHandler3, "cleanupret from"),
+        ] {
+            let mut opts = EmitOptions::default();
+            opts.eh_spec = Some(EhSpec {
+                personality: pers,
+                call_sites: vec![EhCallSiteSpec {
+                    try_start_va: 0x14000e007,
+                    try_end_va: 0x14000e009,
+                    landing_pad_va: 0,
+                    is_cleanup_only: true,
+                }],
+            });
+            let (ir, _, _) = emit_guest_context_function_ir_with_callees(
+                &func,
+                "v54_eh_ext",
+                &opts,
+                false,
+                &fast_map,
+            )
+            .expect("emit v54_eh_ext");
+            let inner_idx = ir.find("define internal fastcc").expect("must emit _v2fast inner");
+            let inner_ir = &ir[inner_idx..];
+            let lpad_def_idx = inner_ir
+                .rfind("\neh_lpad_")
+                .expect("must emit eh_lpad block in V2FastInner");
+            let lpad_ir = &inner_ir[lpad_def_idx..];
+            let term_idx = lpad_ir.find(term_kw).unwrap_or_else(|| {
+                panic!("missing `{term_kw}` in eh_lpad:\n{lpad_ir}")
+            });
+            let before_term = &lpad_ir[..term_idx];
+            assert!(
+                before_term.contains("store i64") && before_term.contains("ptr %state"),
+                "v54 Fix #3 ({pers:?}): eh_lpad must restore saved %state slots before `{term_kw}`:\n{lpad_ir}"
+            );
+        }
     }
 }

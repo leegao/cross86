@@ -893,6 +893,7 @@ fn run() -> Result<(), String> {
     let mut lifted_sbs: BTreeMap<u64, aarch64_ir::SuperBlock> = BTreeMap::new();
     let mut lifted_metas: BTreeMap<u64, SuperBlockMetadata> = BTreeMap::new();
     let mut v2_lifted_ir: BTreeMap<u64, String> = BTreeMap::new();
+    let mut v2_lifted_has_deopt: BTreeSet<u64> = BTreeSet::new();
     let mut v2_direct_call_edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut v2_intrinsics: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // Unknown #105: Automatically exclude `returns_twice` (`setjmp*`) callers from AOT so
@@ -1797,6 +1798,9 @@ fn run() -> Result<(), String> {
                         *v2_fallback_reasons.entry("needs_deopt_decl".to_string()).or_insert(0) += 1;
                     } else {
                         v2_lifted_ir.insert(*guest_va, fn_ir);
+                        if needs_deopt {
+                            v2_lifted_has_deopt.insert(*guest_va);
+                        }
                         v2_intrinsics.extend(intrinsics);
                         v2_lifted_rvas.push(*root_rva);
                         if v2_dual_st_rvas.contains(root_rva) {
@@ -1818,6 +1822,9 @@ fn run() -> Result<(), String> {
                             {
                                 if !st_needs_deopt || v2_deopt {
                                     v2_lifted_st_ir.insert(*guest_va, st_ir);
+                                    if st_needs_deopt {
+                                        v2_lifted_has_deopt.insert(*guest_va);
+                                    }
                                     v2_intrinsics.extend(st_intrs);
                                 }
                             }
@@ -2067,6 +2074,7 @@ fn run() -> Result<(), String> {
         lifted_sbs: &lifted_sbs,
         lifted_metas: &lifted_metas,
         v2_lifted_ir: &v2_lifted_ir,
+        v2_lifted_has_deopt: &v2_lifted_has_deopt,
         v2_lifted_st_ir: &v2_lifted_st_ir,
         v2_dual_st_rvas: &v2_dual_st_rvas,
         selective_tso_mode,
@@ -2796,6 +2804,7 @@ struct ShardCompileContext<'a> {
     lifted_sbs: &'a BTreeMap<u64, aarch64_ir::SuperBlock>,
     lifted_metas: &'a BTreeMap<u64, SuperBlockMetadata>,
     v2_lifted_ir: &'a BTreeMap<u64, String>,
+    v2_lifted_has_deopt: &'a BTreeSet<u64>,
     v2_lifted_st_ir: &'a BTreeMap<u64, String>,
     v2_dual_st_rvas: &'a BTreeSet<u32>,
     selective_tso_mode: aot_x86_ir::passes::tso_classify::SelectiveTsoMode,
@@ -3003,6 +3012,9 @@ fn compile_shard(
                 emitted_st_sym = Some(st_sym);
             }
             flags |= AOT_FLAG_NATIVE_BODY;
+            if ctx.v2_lifted_has_deopt.contains(&guest_va) {
+                flags |= aot_cfg::abi_shape::C86_META_FLAG_HAS_DEOPT as u32;
+            }
             native_count += 1;
             emitted_entry_sym = Some(sym.clone());
             shard_defined_syms.insert(sym.clone());
@@ -3082,6 +3094,7 @@ fn compile_shard(
                                     ir.push('\n');
                                     shard_v2_intrinsics.extend(intrs);
                                     let mut emitted_st_sym: Option<String> = None;
+                                    let mut emitted_st_has_deopt = false;
                                     if ctx.v2_dual_st_rvas.contains(&root_rva) {
                                         let mut st_fn = v2_fn.clone();
                                         let mut st_tso_cfg = tcfg.clone();
@@ -3105,10 +3118,14 @@ fn compile_shard(
                                                 shard_v2_intrinsics.extend(st_intrs);
                                                 shard_defined_syms.insert(st_sym.clone());
                                                 emitted_st_sym = Some(st_sym);
+                                                emitted_st_has_deopt = st_needs_deopt;
                                             }
                                         }
                                     }
                                     flags |= AOT_FLAG_NATIVE_BODY;
+                                    if needs_deopt || emitted_st_has_deopt {
+                                        flags |= aot_cfg::abi_shape::C86_META_FLAG_HAS_DEOPT as u32;
+                                    }
                                     native_count += 1;
                                     emitted_entry_sym = Some(sym.clone());
                                     shard_defined_syms.insert(sym.clone());

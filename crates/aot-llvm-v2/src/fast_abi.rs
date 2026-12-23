@@ -1664,6 +1664,9 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     }
                     for x in Xmm::ALL {
                         if !out_xmms.iter().any(|&(ix, _)| ix == x) {
+                            if local_mod_xmms.contains(&x) {
+                                local_need_xmms.insert(x);
+                            }
                             call_xmm_sources.push((tva, x, vec![x]));
                             tail_out_xmm_sources.push((x, vec![x]));
                         }
@@ -1787,6 +1790,9 @@ fn compute_interproc_param_aligns(
         }
         for &tva in &s.direct_callees {
             has_direct_caller.insert(tva);
+        }
+        for &tva in &s.tail_jump_callees {
+            pinned_unknown.insert(tva);
         }
         for &edge in &s.call_arg_aligns {
             incoming_edges
@@ -2052,6 +2058,9 @@ pub fn compute_whole_program_param_private_masks(
         }
         for &tva in &s.direct_callees {
             has_direct_caller.insert(tva);
+        }
+        for &tva in &s.tail_jump_callees {
+            pinned_non_private.insert(tva);
         }
         for &edge in &s.call_arg_private {
             incoming_edges
@@ -3218,6 +3227,90 @@ mod tests {
             caller_sig.entry_xmms.contains(&Xmm(1)),
             "Unknown #173: caller must pull xmm1 into entry_xmms to flush xmm0=xmm1 to %state before calling clobbers_state callee! entry_xmms={:?}",
             caller_sig.entry_xmms
+        );
+    }
+
+    #[test]
+    fn v54_tail_jump_omitted_xmm_pulls_entry_when_modified_on_other_path() {
+        // Target at 0x140008040: `add eax, 1; ret` (does not touch xmm0)
+        let target_code: &[u8] = &[
+            0x83, 0xc0, 0x01, // add eax, 1
+            0xc3,             // ret
+        ];
+        // Caller at 0x140008000:
+        //   test ecx, ecx; jz +6 (to jmp target); xorps xmm0, xmm0; ret; jmp 0x140008040
+        // Path 1 modifies xmm0 and returns; Path 2 leaves xmm0 untouched and tail-jumps to target.
+        // Because local_mod_xmms contains Xmm0, the TailJump path must pull Xmm0 into entry_xmms.
+        let caller_code: &[u8] = &[
+            0x85, 0xc9,                   // test ecx, ecx    @ +0..2
+            0x74, 0x04,                   // jz +4 (to +8)    @ +2..4
+            0x0f, 0x57, 0xc0,             // xorps xmm0, xmm0 @ +4..7
+            0xc3,                         // ret              @ +7..8
+            0xe9, 0x33, 0x00, 0x00, 0x00, // jmp 0x140008040  @ +8..13 (rel32 = 0x40 - 0x0d = 0x33)
+        ];
+        let mut f_tgt = lift_function("tj_tgt", 0x140008040, target_code, &LiftConfig::default()).unwrap();
+        let mut f_clr = lift_function("tj_clr", 0x140008000, caller_code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut f_tgt, &TsoConfig::default());
+        run_default_pipeline(&mut f_clr, &TsoConfig::default());
+        let fast = build_v2_fast_callees(&[
+            (0x140008000, "tj_clr", &f_clr),
+            (0x140008040, "tj_tgt", &f_tgt),
+        ]);
+        let clr_sig = fast.get(&0x140008000).expect("caller must be _v2fast");
+        assert!(clr_sig.out_xmms.contains(&Xmm(0)), "caller modifies xmm0 on ret path");
+        assert!(
+            clr_sig.entry_xmms.contains(&Xmm(0)),
+            "v54 Fix #4: TailJump with omitted Xmm0 must pull Xmm0 into entry_xmms when local_mod_xmms contains Xmm0! entry_xmms={:?}",
+            clr_sig.entry_xmms
+        );
+    }
+
+    #[test]
+    fn v54_tail_jump_pins_interproc_align_and_private_unknown() {
+        // Callee at 0x140009080: `mov eax, [rcx]; ret` (reads rcx, does not escape rcx)
+        let callee_code: &[u8] = &[
+            0x8b, 0x01, // mov eax, [rcx]
+            0xc3,       // ret
+        ];
+        // Direct caller at 0x140009000: passes local stack pointer `&[rsp]` (aligned + thread-private)
+        let direct_caller_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,       // sub rsp, 0x28
+            0x48, 0x8d, 0x0c, 0x24,       // lea rcx, [rsp]
+            0xe8, 0x73, 0x00, 0x00, 0x00, // call 0x140009080 (0x80 - 0x0d = 0x73)
+            0x48, 0x83, 0xc4, 0x28,       // add rsp, 0x28
+            0xc3,                         // ret
+        ];
+        // Tail-jump caller at 0x140009040: forwards arbitrary unaligned/shared rcx via TailJump
+        let tail_caller_code: &[u8] = &[
+            0xe9, 0x3b, 0x00, 0x00, 0x00, // jmp 0x140009080 (0x80 - 0x45 = 0x3b)
+        ];
+        let mut f_cal = lift_function("cal", 0x140009080, callee_code, &LiftConfig::default()).unwrap();
+        let mut f_dir = lift_function("dir", 0x140009000, direct_caller_code, &LiftConfig::default()).unwrap();
+        let mut f_tj = lift_function("tj", 0x140009040, tail_caller_code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut f_cal, &TsoConfig::default());
+        run_default_pipeline(&mut f_dir, &TsoConfig::default());
+        run_default_pipeline(&mut f_tj, &TsoConfig::default());
+        let mut summaries = BTreeMap::new();
+        for (va, sym, f) in [
+            (0x140009000u64, "dir", &f_dir),
+            (0x140009040u64, "tj", &f_tj),
+            (0x140009080u64, "cal", &f_cal),
+        ] {
+            summaries.insert(va, summarize_v2_fast_callee_with_reason(f, sym, &aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default(), true).unwrap());
+        }
+        let no_esc = compute_whole_program_no_escape_gprs(&summaries, &BTreeSet::new());
+        let priv_masks = compute_whole_program_param_private_masks(&summaries, &no_esc, &BTreeSet::new());
+        assert_eq!(
+            priv_masks.get(&0x140009080).copied().unwrap_or(0),
+            0,
+            "v54 Fix #4: callee reached by TailJump must be pinned non-private!"
+        );
+        let fast = build_v2_fast_callees_from_summaries_full(summaries, &BTreeSet::new(), &BTreeSet::new());
+        let cal_sig = fast.get(&0x140009080).expect("callee must be _v2fast");
+        assert!(
+            cal_sig.param_aligns.get(&Gpr::Rcx).is_none(),
+            "v54 Fix #4: callee reached by TailJump must be pinned AlignInfo::UNKNOWN! got {:?}",
+            cal_sig.param_aligns
         );
     }
 }

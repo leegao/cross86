@@ -3136,11 +3136,12 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                         st.next_rip = saved_next;
                         return 0;
                     }
-                    // Unknown #163: Clean intra-module tail-call (`rsp == orig_call_rsp`,
-                    // `callee_next_rip != 0`, `callee_next_rip != cur_rip`). Cache `cur_rip`
-                    // in `@c86_ic_cache` and chain directly to `callee_next_rip` without
-                    // dropping out to JIT!
-                    if callee_next_rip > 1
+                    // Unknown #163 + v54 Fix #2: Clean intra-module tail-call (`!did_deopt`,
+                    // `rsp == orig_call_rsp`, `callee_next_rip > 1`, `callee_next_rip != cur_rip`).
+                    // NEVER chain directly into AOT after a deopt: `deopt_unwinder` may have only
+                    // reconstructed a partial `written_mask`, so deopts must hand off to JIT.
+                    if !did_deopt
+                        && callee_next_rip > 1
                         && callee_next_rip != cur_rip
                         && st.gpr[4] == orig_call_rsp
                     {
