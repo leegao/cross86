@@ -2990,6 +2990,20 @@ fn resolve_direct_ec_target(target_rip: u64, st: &mut MiniGuestState) -> Option<
     None
 }
 
+/// Checkpoint v53 (P0-B / Unknown #171): Drain Wine synchronous deferred code/metadata
+/// invalidations queued by direct ARM64EC Win32 calls (e.g. `VirtualProtect`,
+/// `FlushInstructionCache`, `VirtualFree`) before returning to AOT or entering
+/// `run_jit_call_until`. Fast-paths to a lock-free empty check when nothing is queued.
+#[inline]
+fn drain_pending_invalidations_after_ec_call() {
+    if let Some(process) = crate::process::get() {
+        if process.has_pending_invalidations() {
+            let _callbacks = unsafe { crate::thread::CallbackGuard::enter() };
+            process.process_pending_invalidations();
+        }
+    }
+}
+
 pub(crate) fn call_arm64ec_direct_from_context(
     ec_addr: u64,
     context: &mut GuestContext,
@@ -3012,6 +3026,7 @@ pub(crate) fn call_arm64ec_direct_from_context(
     };
     sync_guest_to_mini(context, &mut tmp, 0, 0, Some(popped_rip));
     unsafe { cross86_aot_call_arm64ec(ec_addr, &mut tmp as *mut MiniGuestState) };
+    drain_pending_invalidations_after_ec_call();
     sync_mini_to_guest(&tmp, context, popped_rip);
     Ok(())
 }
@@ -3158,6 +3173,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                 }
             }
             unsafe { cross86_aot_call_arm64ec(ec_target, st_ptr) };
+            drain_pending_invalidations_after_ec_call();
             return 0;
         }
     }

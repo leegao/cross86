@@ -887,7 +887,9 @@ native_func __cross86_aot_call_arm64ec
   stp x16, x17, [sp, #80]
   mov x16, sp
   str x16, [x15, #0x08]
-  strb wzr, [x15, #0x00]
+  ldrb w16, [x15, #0x01]
+  strb w16, [sp, #224]
+  strh wzr, [x15, #0x00]
   mov x9, x0
   ldursw x10, [x9, #-4]
   and x10, x10, #-4
@@ -916,10 +918,12 @@ native_func __cross86_aot_call_arm64ec
   blr x16
 .Laot_ec_ret:
   ldr x15, [x18, #0x1788]
-  mov w16, #1
-  strb w16, [x15, #0x00]
   ldr x16, [x15, #0x08]
   mov sp, x16
+  ldrb w16, [sp, #224]
+  strb w16, [x15, #0x01]
+  mov w16, #1
+  strb w16, [x15, #0x00]
   ldr x12, [sp, #72]
   ldp x16, x17, [sp, #80]
   str x16, [x15, #0x08]

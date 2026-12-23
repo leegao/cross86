@@ -212,6 +212,11 @@ impl Process {
         self.pending_invalidations.record_all_metadata(kind);
     }
 
+    #[inline]
+    pub(crate) fn has_pending_invalidations(&self) -> bool {
+        self.pending_invalidations.needs_drain()
+    }
+
     pub(crate) fn process_pending_invalidations(&self) {
         self.pending_invalidations.drain(|action| match action {
             PendingInvalidationAction::All => {

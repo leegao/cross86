@@ -342,7 +342,7 @@ impl PendingInvalidations {
         }
     }
 
-    fn needs_drain(&self) -> bool {
+    pub(super) fn needs_drain(&self) -> bool {
         !self.ranges.is_empty()
             || !self.metadata.is_empty()
             || self.state().load(Ordering::Acquire) != 0

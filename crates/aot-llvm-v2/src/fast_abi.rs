@@ -416,6 +416,96 @@ fn trace_direct_entry_xmm(root: ValueId, defs: &HashMap<ValueId, DefKind<'_>>) -
     None
 }
 
+/// Returns `true` iff `root` only reaches `EntryGpr(target_g)` through `Copy`,
+/// same-register `CallResultGpr(_, target_g)`, and `Phi` nodes. Avoids pulling
+/// untouched passthroughs or fresh same-register call outputs into `need_gprs`
+/// across multi-call sequences in `clobbers_state` `_v2fast` functions.
+fn is_same_gpr_passthrough(
+    root: ValueId,
+    target_g: Gpr,
+    defs: &HashMap<ValueId, DefKind<'_>>,
+    call_in_gprs: &HashMap<ValueId, &[(Gpr, ValueId)]>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    let mut saw_entry = false;
+    while let Some(v) = stack.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        match defs.get(&v) {
+            Some(DefKind::Inst(X86Op::EntryGpr(g))) if *g == target_g => {
+                saw_entry = true;
+            }
+            Some(DefKind::Inst(X86Op::Copy(Width::W64, src))) => {
+                stack.push(*src);
+            }
+            Some(DefKind::Inst(X86Op::CallResultGpr { call_id, gpr: g })) if *g == target_g => {
+                if let Some(in_gprs) = call_in_gprs.get(call_id) {
+                    if let Some(&(_, pre_v)) = in_gprs.iter().find(|&&(ig, _)| ig == target_g) {
+                        stack.push(pre_v);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Some(DefKind::Phi(incoming)) if !incoming.is_empty() => {
+                for &(_, iv) in *incoming {
+                    stack.push(iv);
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_entry
+}
+
+/// Mirror of `is_same_gpr_passthrough` for 128-bit XMM registers.
+fn is_same_xmm_passthrough(
+    root: ValueId,
+    target_x: Xmm,
+    defs: &HashMap<ValueId, DefKind<'_>>,
+    call_in_xmms: &HashMap<ValueId, &[(Xmm, ValueId)]>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![root];
+    let mut saw_entry = false;
+    while let Some(v) = stack.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        match defs.get(&v) {
+            Some(DefKind::Inst(X86Op::EntryXmm(x))) if *x == target_x => {
+                saw_entry = true;
+            }
+            Some(DefKind::Inst(X86Op::Copy(Width::W128, src))) => {
+                stack.push(*src);
+            }
+            Some(DefKind::Inst(X86Op::CallResultXmm { call_id, xmm: x })) if *x == target_x => {
+                if let Some(in_xmms) = call_in_xmms.get(call_id) {
+                    if let Some(&(_, pre_v)) = in_xmms.iter().find(|&&(ix, _)| ix == target_x) {
+                        stack.push(pre_v);
+                    } else {
+                        // Omitted from in_xmms means untouched EntryXmm(target_x).
+                        saw_entry = true;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            Some(DefKind::Phi(incoming)) if !incoming.is_empty() => {
+                for &(_, iv) in *incoming {
+                    stack.push(iv);
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_entry
+}
+
 /// Checkpoint v50 (P1.1 Part 2B): Resolves `Terminator::TailJump.target_rip` through
 /// `Copy` chains to a direct RIP-relative target guest VA (`Lea { rip_rel: true, base: None, index: None }`).
 fn resolve_direct_tail_jump_target_defs(
@@ -1416,7 +1506,7 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     for &(g, v) in in_gprs {
                         let srcs = trace_entry_gprs(v, &defs, &call_in_gprs);
                         if !srcs.is_empty() {
-                            if g == Gpr::Rsp || trace_direct_entry_gpr(v, &defs) != Some(g) {
+                            if g == Gpr::Rsp || !is_same_gpr_passthrough(v, g, &defs, &call_in_gprs) {
                                 call_gpr_non_passthrough_sources.push((*target_va, g, srcs.clone()));
                             }
                             call_gpr_sources.push((*target_va, g, srcs));
@@ -1425,7 +1515,7 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     for &(x, v) in in_xmms {
                         let srcs = trace_entry_xmms(v, &defs, &call_in_xmms);
                         if !srcs.is_empty() {
-                            if trace_direct_entry_xmm(v, &defs) != Some(x) {
+                            if !is_same_xmm_passthrough(v, x, &defs, &call_in_xmms) {
                                 call_xmm_non_passthrough_sources.push((*target_va, x, srcs.clone()));
                             }
                             call_xmm_sources.push((*target_va, x, srcs));
@@ -1447,14 +1537,14 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                         local_need_gprs.insert(eg);
                     }
                     for &(g, v) in &deopt.live_gprs {
-                        if g == Gpr::Rsp || trace_direct_entry_gpr(v, &defs) != Some(g) {
+                        if g == Gpr::Rsp || !is_same_gpr_passthrough(v, g, &defs, &call_in_gprs) {
                             for eg in trace_entry_gprs(v, &defs, &call_in_gprs) {
                                 local_need_gprs.insert(eg);
                             }
                         }
                     }
                     for &(x, v) in in_xmms {
-                        if trace_direct_entry_xmm(v, &defs) != Some(x) {
+                        if !is_same_xmm_passthrough(v, x, &defs, &call_in_xmms) {
                             for ex in trace_entry_xmms(v, &defs, &call_in_xmms) {
                                 local_need_xmms.insert(ex);
                             }
@@ -1549,6 +1639,9 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     for &(g, v) in out_gprs {
                         let srcs = trace_entry_gprs(v, &defs, &call_in_gprs);
                         if !srcs.is_empty() {
+                            if g == Gpr::Rsp || !is_same_gpr_passthrough(v, g, &defs, &call_in_gprs) {
+                                call_gpr_non_passthrough_sources.push((tva, g, srcs.clone()));
+                            }
                             call_gpr_sources.push((tva, g, srcs.clone()));
                             tail_out_gpr_sources.push((g, srcs.clone()));
                             if local_mod_gprs.contains(&g) {
@@ -1559,6 +1652,9 @@ pub fn summarize_v2_fast_callee_with_reason<'a>(
                     for &(x, v) in out_xmms {
                         let srcs = trace_entry_xmms(v, &defs, &call_in_xmms);
                         if !srcs.is_empty() {
+                            if !is_same_xmm_passthrough(v, x, &defs, &call_in_xmms) {
+                                call_xmm_non_passthrough_sources.push((tva, x, srcs.clone()));
+                            }
                             call_xmm_sources.push((tva, x, srcs.clone()));
                             tail_out_xmm_sources.push((x, srcs.clone()));
                             if local_mod_xmms.contains(&x) {
@@ -2440,6 +2536,25 @@ pub fn build_v2_fast_callees_with_stats(
                         }
                     }
                 }
+                // Unknown #173 (v53): An active `clobbers_state` (or cross-page SMC-guarded)
+                // callee relies on state-resident registers in `%state` that are NOT in its
+                // `need_gprs`; the caller must flush any non-passthrough arg to `%state`, so
+                // its entry sources must be pulled into `need_gprs[&va]`.
+                for (tva, _, srcs) in &s.call_gpr_non_passthrough_sources {
+                    if active.contains(tva)
+                        && (clobbers_state[tva]
+                            || !is_same_guest_page_span(
+                                (s.guest_page_start, s.guest_page_end),
+                                (summaries[tva].guest_page_start, summaries[tva].guest_page_end),
+                            ))
+                    {
+                        for &eg in srcs {
+                            if !need_gprs[&va].contains(&eg) {
+                                add_ng.push(eg);
+                            }
+                        }
+                    }
+                }
                 for (g, srcs) in &s.ret_out_gpr_sources {
                     if mod_gprs[&va].contains(g) {
                         for &eg in srcs {
@@ -2465,6 +2580,22 @@ pub fn build_v2_fast_callees_with_stats(
                 let mut add_nx = Vec::new();
                 for (tva, x, srcs) in &s.call_xmm_sources {
                     if active.contains(tva) && need_xmms[tva].contains(x) {
+                        for &ex in srcs {
+                            if !need_xmms[&va].contains(&ex) {
+                                add_nx.push(ex);
+                            }
+                        }
+                    }
+                }
+                // Unknown #173 (v53): Same state-resident non-passthrough propagation for XMMs.
+                for (tva, _, srcs) in &s.call_xmm_non_passthrough_sources {
+                    if active.contains(tva)
+                        && (clobbers_state[tva]
+                            || !is_same_guest_page_span(
+                                (s.guest_page_start, s.guest_page_end),
+                                (summaries[tva].guest_page_start, summaries[tva].guest_page_end),
+                            ))
+                    {
                         for &ex in srcs {
                             if !need_xmms[&va].contains(&ex) {
                                 add_nx.push(ex);
@@ -3044,5 +3175,49 @@ mod tests {
                 sig.entry_xmms, sig.out_xmms
             );
         }
+    }
+
+    #[test]
+    fn v53_unknown173_active_clobbers_state_callee_pulls_non_passthrough_sources() {
+        // Callee at 0x140007040: `sub rsp, 0x28; call rax; add rsp, 0x28; ret`
+        // (clobbers_state=true, leaves rcx & xmm0 state-resident, i.e. NOT in callee.entry_gprs/entry_xmms).
+        let callee_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+            0xff, 0xd0,             // call rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+            0xc3,                   // ret
+        ];
+        // Caller at 0x140007000: `sub rsp, 0x28; mov rcx, rdx; movaps xmm0, xmm1; call 0x140007040; add rsp, 0x28; ret`
+        let caller_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,       // sub rsp, 0x28      @ +0..4
+            0x48, 0x89, 0xd1,             // mov rcx, rdx       @ +4..7
+            0x0f, 0x28, 0xc1,             // movaps xmm0, xmm1  @ +7..10
+            0xe8, 0x31, 0x00, 0x00, 0x00, // call 0x140007040   @ +10..15 (rel32 = 0x40 - 0x0f = 0x31)
+            0x48, 0x83, 0xc4, 0x28,       // add rsp, 0x28
+            0xc3,                         // ret
+        ];
+        let mut f_callee = lift_function("ext_callee", 0x140007040, callee_code, &LiftConfig::default()).unwrap();
+        let mut f_caller = lift_function("wrap_caller", 0x140007000, caller_code, &LiftConfig::default()).unwrap();
+        run_default_pipeline(&mut f_callee, &TsoConfig::default());
+        run_default_pipeline(&mut f_caller, &TsoConfig::default());
+        let fast = build_v2_fast_callees(&[
+            (0x140007000, "wrap_caller", &f_caller),
+            (0x140007040, "ext_callee", &f_callee),
+        ]);
+        let callee_sig = fast.get(&0x140007040).expect("callee must be _v2fast");
+        assert!(callee_sig.clobbers_state);
+        assert!(!callee_sig.entry_gprs.contains(&Gpr::Rcx), "callee leaves rcx state-resident");
+        assert!(!callee_sig.entry_xmms.contains(&Xmm(0)), "callee leaves xmm0 state-resident");
+        let caller_sig = fast.get(&0x140007000).expect("caller must be _v2fast");
+        assert!(
+            caller_sig.entry_gprs.contains(&Gpr::Rdx),
+            "Unknown #173: caller must pull rdx into entry_gprs to flush rcx=rdx to %state before calling clobbers_state callee! entry_gprs={:?}",
+            caller_sig.entry_gprs
+        );
+        assert!(
+            caller_sig.entry_xmms.contains(&Xmm(1)),
+            "Unknown #173: caller must pull xmm1 into entry_xmms to flush xmm0=xmm1 to %state before calling clobbers_state callee! entry_xmms={:?}",
+            caller_sig.entry_xmms
+        );
     }
 }

@@ -728,6 +728,9 @@ pub(crate) fn try_lower_vector(
                         let fop = FpToIntOp::decode(aux).ok_or_else(|| format!("bad FpToIntOp {aux:#x}"))?;
                         let inp = ctx.load_vec(ops[0]);
                         let out = ctx.next_tmp();
+                        // x86-64 CVTPS2DQ/CVTTPS2DQ/CVTPD2DQ/CVTTPD2DQ return integer indefinite
+                        // (INT32_MIN = 0x80000000) per lane on NaN or out-of-range inputs; clamp
+                        // before fptosi to avoid LLVM poison/UB and AArch64 fcvtzs saturation.
                         match fop.size() {
                             FpSize::F32 => {
                                 let ic = ctx.next_tmp();
@@ -740,8 +743,18 @@ pub(crate) fn try_lower_vector(
                                         r
                                     }
                                 };
+                                let ge_lo = ctx.next_tmp();
+                                let lt_hi = ctx.next_tmp();
+                                let in_rng = ctx.next_tmp();
+                                let f_safe = ctx.next_tmp();
+                                let raw_iv = ctx.next_tmp();
                                 let iv = ctx.next_tmp();
-                                writeln!(ctx.ir, "  {iv} = fptosi <4 x float> {fu} to <4 x i32>").unwrap();
+                                writeln!(ctx.ir, "  {ge_lo} = fcmp oge <4 x float> {fu}, <float -2.147483648e+09, float -2.147483648e+09, float -2.147483648e+09, float -2.147483648e+09>").unwrap();
+                                writeln!(ctx.ir, "  {lt_hi} = fcmp olt <4 x float> {fu}, <float 2.147483648e+09, float 2.147483648e+09, float 2.147483648e+09, float 2.147483648e+09>").unwrap();
+                                writeln!(ctx.ir, "  {in_rng} = and <4 x i1> {ge_lo}, {lt_hi}").unwrap();
+                                writeln!(ctx.ir, "  {f_safe} = select <4 x i1> {in_rng}, <4 x float> {fu}, <4 x float> zeroinitializer").unwrap();
+                                writeln!(ctx.ir, "  {raw_iv} = fptosi <4 x float> {f_safe} to <4 x i32>").unwrap();
+                                writeln!(ctx.ir, "  {iv} = select <4 x i1> {in_rng}, <4 x i32> {raw_iv}, <4 x i32> <i32 -2147483648, i32 -2147483648, i32 -2147483648, i32 -2147483648>").unwrap();
                                 writeln!(ctx.ir, "  {out} = bitcast <4 x i32> {iv} to <2 x i64>").unwrap();
                             }
                             FpSize::F64 => {
@@ -755,9 +768,19 @@ pub(crate) fn try_lower_vector(
                                         r
                                     }
                                 };
+                                let ge_lo = ctx.next_tmp();
+                                let lt_hi = ctx.next_tmp();
+                                let in_rng = ctx.next_tmp();
+                                let f_safe = ctx.next_tmp();
+                                let raw_iv = ctx.next_tmp();
                                 let iv = ctx.next_tmp();
                                 let pad = ctx.next_tmp();
-                                writeln!(ctx.ir, "  {iv} = fptosi <2 x double> {fu} to <2 x i32>").unwrap();
+                                writeln!(ctx.ir, "  {ge_lo} = fcmp oge <2 x double> {fu}, <double -2.147483648e+09, double -2.147483648e+09>").unwrap();
+                                writeln!(ctx.ir, "  {lt_hi} = fcmp olt <2 x double> {fu}, <double 2.147483648e+09, double 2.147483648e+09>").unwrap();
+                                writeln!(ctx.ir, "  {in_rng} = and <2 x i1> {ge_lo}, {lt_hi}").unwrap();
+                                writeln!(ctx.ir, "  {f_safe} = select <2 x i1> {in_rng}, <2 x double> {fu}, <2 x double> zeroinitializer").unwrap();
+                                writeln!(ctx.ir, "  {raw_iv} = fptosi <2 x double> {f_safe} to <2 x i32>").unwrap();
+                                writeln!(ctx.ir, "  {iv} = select <2 x i1> {in_rng}, <2 x i32> {raw_iv}, <2 x i32> <i32 -2147483648, i32 -2147483648>").unwrap();
                                 writeln!(ctx.ir, "  {pad} = shufflevector <2 x i32> {iv}, <2 x i32> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 2, i32 3>").unwrap();
                                 writeln!(ctx.ir, "  {out} = bitcast <4 x i32> {pad} to <2 x i64>").unwrap();
                             }

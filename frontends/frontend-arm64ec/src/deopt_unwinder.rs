@@ -898,12 +898,17 @@ where
             pending_save_next += 1;
             i += 1;
         } else if b0 == 0xe7 {
-            // save_any_reg (3B): supports 128-bit Q6..Q15 pair/single saves.
+            // save_any_reg (3B): 11100111 | 0 p h r4..r0 | c1 c0 o5..o0
+            //   p  = b1 bit 6 (pair vs single)
+            //   h  = b1 bit 5 (pre-dec in prolog / post-inc in epilog)
+            //   r  = b1 bits 4..0 (register number)
+            //   cr = b2 bits 7..6 (0=X, 1=D, 2=Q)
+            //   o  = b2 bits 5..0 (offset units: 16B if Q or post_inc, else 8B)
             let b1 = *codes.get(i + 1)?;
             let b2 = *codes.get(i + 2)?;
-            let post_inc = (b1 & 0x80) != 0;
             let is_pair = (b1 & 0x40) != 0;
-            let reg_class = (b1 >> 4) & 3; // 0=X, 1=D, 2=Q
+            let post_inc = (b1 & 0x20) != 0;
+            let reg_class = (b2 >> 6) & 3; // 0=X, 1=D, 2=Q
             let reg = (b1 & 0x1f) as usize;
             let off_units = (b2 & 0x3f) as u64;
             let scale = if reg_class == 2 || post_inc { 16u64 } else { 8u64 };
@@ -1236,5 +1241,69 @@ mod tests {
         assert_eq!(frame.gpr[25], 0x2525);
         assert_eq!(frame.gpr[26], 0x2626);
         assert_eq!(frame.gpr[27], 0x2727);
+    }
+
+    #[test]
+    fn unwind_arm64_pe_frame_decodes_save_any_reg_0xe7_q_pairs() {
+        // Unknown #172: Real .xdata pattern from AIO.aot.dll:
+        //   stp q6, q7, [sp, #-0xc0]!  -> 0xe7 0x66 0x8b (p=1, h=1, r=6, cr=2(Q), o=11 => 192B)
+        //   stp q8, q9, [sp, #0x20]    -> 0xe7 0x48 0x82 (p=1, h=0, r=8, cr=2(Q), o=2  => +32B)
+        // Reverse-prolog unwind order: 0xe7 0x48 0x82, then 0xe7 0x66 0x8b, then end (0xe4).
+        static PE: [u8; 48] = [
+            // .pdata at RVA 0 (8 bytes): begin=0x1000, xdata_rva=0x10
+            0x00, 0x10, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            // .xdata at RVA 0x10: word0 = func_len/4 (16 = 0x10) | code_words=2 (2 << 27)
+            0x10, 0x00, 0x00, 0x10,
+            // 8 bytes of unwind codes:
+            0xe7, 0x48, 0x82,
+            0xe7, 0x66, 0x8b,
+            0xe4, 0xe3,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0,
+        ];
+        let mut stack = [0u8; 256];
+        // q6 at [sp + 0], q7 at [sp + 16]
+        stack[0..8].copy_from_slice(&0x6001u64.to_le_bytes());
+        stack[8..16].copy_from_slice(&0x6002u64.to_le_bytes());
+        stack[16..24].copy_from_slice(&0x7001u64.to_le_bytes());
+        stack[24..32].copy_from_slice(&0x7002u64.to_le_bytes());
+        // q8 at [sp + 0x20], q9 at [sp + 0x30]
+        stack[0x20..0x28].copy_from_slice(&0x8001u64.to_le_bytes());
+        stack[0x28..0x30].copy_from_slice(&0x8002u64.to_le_bytes());
+        stack[0x30..0x38].copy_from_slice(&0x9001u64.to_le_bytes());
+        stack[0x38..0x40].copy_from_slice(&0x9002u64.to_le_bytes());
+
+        let mut frame = HostFrameSnapshot {
+            gpr: [0xDEAD; 32],
+            xmm: [[0; 2]; 16],
+            stack_limit: 0x1000,
+            stack_base: 0x2000,
+        };
+        frame.gpr[30] = 0xCAFE_BABE;
+        frame.gpr[31] = 0x1000;
+        let new_pc = unwind_arm64_pe_frame(
+            |rva, len| PE.get(rva as usize..rva as usize + len),
+            0,
+            8,
+            0x1020,
+            &mut frame,
+            |addr, dst| {
+                let off = (addr - 0x1000) as usize;
+                dst.copy_from_slice(&stack[off..off + dst.len()]);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(new_pc, 0xCAFE_BABE);
+        assert_eq!(frame.gpr[31], 0x1000 + 0xc0);
+        assert_eq!(frame.xmm[6], [0x6001, 0x6002]);
+        assert_eq!(frame.xmm[7], [0x7001, 0x7002]);
+        assert_eq!(frame.xmm[8], [0x8001, 0x8002]);
+        assert_eq!(frame.xmm[9], [0x9001, 0x9002]);
+        // Must NOT corrupt x8/x9!
+        assert_eq!(frame.gpr[8], 0xDEAD);
+        assert_eq!(frame.gpr[9], 0xDEAD);
     }
 }
