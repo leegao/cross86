@@ -21,7 +21,7 @@ pub use dual_st::{
     C86_TSO_MT_FLAG, DualStCandidate, score_function_for_dual_st, select_dual_st_rvas,
 };
 
-pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, build_v2_fast_callees_with_stats, compute_whole_program_no_escape_gprs, compute_whole_program_param_private_masks, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, summarize_v2_fast_callee_with_reason, FnSummary, V2FastCallee, V2FastRejectReason, V2FastStats};
+pub use fast_abi::{analyze_v2_fast_callee, build_v2_fast_callees, build_v2_fast_callees_from_summaries, build_v2_fast_callees_from_summaries_full, build_v2_fast_callees_with_config, build_v2_fast_callees_with_stats, V2FastAbiConfig, compute_whole_program_no_escape_gprs, compute_whole_program_param_private_masks, build_v2_fast_callees_from_summaries_with_roots, summarize_v2_fast_callee, summarize_v2_fast_callee_with_allocs, summarize_v2_fast_callee_with_reason, FnSummary, V2FastCallee, V2FastRejectReason, V2FastStats};
 use flags::{emit_eval_cond_i1, emit_pack_rflags_bits, FlagOrigin};
 use string_helpers::{REP_MOVSB_HELPER_IR, REP_MOVSD_HELPER_IR, REP_MOVSQ_HELPER_IR, REP_MOVSW_HELPER_IR, REP_SCASB_HELPER_IR, REP_STOSB_HELPER_IR, REP_STOSD_HELPER_IR, REP_STOSQ_HELPER_IR, SDIV128_CHK_HELPER_IR, SDIV128_HELPER_IR, UDIV128_HELPER_IR};
 
@@ -489,6 +489,9 @@ pub struct EmitOptions {
     pub enable_pic1: bool,
     /// Checkpoint v50 (P1.4): PGO hot/cold function hint (`inlinehint` vs `cold optsize`).
     pub pgo_hint: PgoFnHint,
+    /// Checkpoint v55: Run the compile-time SSA invariant verifier on every emitted function
+    /// and fail fast on omitted-entry leaks or silent register zeroing.
+    pub verify_invariants: bool,
 }
 
 impl Default for EmitOptions {
@@ -512,6 +515,7 @@ impl Default for EmitOptions {
             inline_state_deopt: false,
             enable_pic1: false,
             pgo_hint: PgoFnHint::None,
+            verify_invariants: false,
         }
     }
 }
@@ -992,12 +996,12 @@ fn compute_omitted_v2_entry_vals(
                                     && in_xmms
                                         .iter()
                                         .find(|(x, _)| x == xmm)
-                                        .map_or(false, |(_, v)| omitted.contains(v))
+                                        .map_or(!sig.entry_xmms.contains(xmm), |(_, v)| omitted.contains(v))
                             } else if inline_memop_toks.contains(call_id) {
                                 in_xmms
                                     .iter()
                                     .find(|(x, _)| x == xmm)
-                                    .map_or(false, |(_, v)| omitted.contains(v))
+                                    .map_or(!sig.entry_xmms.contains(xmm), |(_, v)| omitted.contains(v))
                             } else {
                                 false
                             }
@@ -1005,7 +1009,7 @@ fn compute_omitted_v2_entry_vals(
                             in_xmms
                                 .iter()
                                 .find(|(x, _)| x == xmm)
-                                .map_or(false, |(_, v)| omitted.contains(v))
+                                .map_or(!sig.entry_xmms.contains(xmm), |(_, v)| omitted.contains(v))
                         } else {
                             false
                         }
@@ -1020,6 +1024,322 @@ fn compute_omitted_v2_entry_vals(
         }
     }
     omitted
+}
+
+
+/// Checkpoint v55: Compile-time SSA invariant verifier for `V2FastInner` and `GuestContext`
+/// `_v2fast` callsites. Checks for silent register-zeroing and stale-`%state` miscompilations
+/// that produce syntactically valid LLVM IR (invisible to `llvm::verifyModule`).
+pub fn verify_v2_fast_invariants(
+    func: &X86Function,
+    v2_inner_sig: Option<&V2FastCallee>,
+    has_state_ptr: bool,
+    v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
+    inline_memop_toks: &BTreeSet<ValueId>,
+    omitted: &BTreeSet<ValueId>,
+    caller_page_span: (u64, u64),
+    allow_cross_page_v2_inlining: bool,
+    cross_page_inline_max_bytes: u32,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut used_vals: BTreeSet<ValueId> = BTreeSet::new();
+    let mut call_direct_info: BTreeMap<ValueId, (u64, &[(Gpr, ValueId)], &[(Xmm, ValueId)])> = BTreeMap::new();
+    for b in &func.blocks {
+        for phi in &b.phis {
+            for &(_, v) in &phi.incoming {
+                used_vals.insert(v);
+            }
+        }
+        for inst in &b.insts {
+            for u in inst.used_values() {
+                used_vals.insert(u);
+            }
+            if let (Some(dst), X86Op::CallDirect { target_va, in_gprs, in_xmms, .. }) = (inst.dst, &inst.op) {
+                call_direct_info.insert(dst, (*target_va, in_gprs.as_slice(), in_xmms.as_slice()));
+            }
+            match &inst.op {
+                X86Op::CallDirect { in_gprs, in_xmms, .. } => {
+                    for &(_, v) in in_gprs { used_vals.insert(v); }
+                    for &(_, v) in in_xmms { used_vals.insert(v); }
+                }
+                X86Op::CallExternal { target, deopt, in_xmms, .. } => {
+                    used_vals.insert(*target);
+                    for &(_, v) in &deopt.live_gprs { used_vals.insert(v); }
+                    for &(_, v) in in_xmms { used_vals.insert(v); }
+                }
+                _ => {}
+            }
+        }
+        for u in b.term.used_values() {
+            used_vals.insert(u);
+        }
+        match &b.term {
+            Terminator::Ret { out_gprs, out_xmms, .. }
+            | Terminator::TailJump { out_gprs, out_xmms, .. } => {
+                for &(_, v) in out_gprs { used_vals.insert(v); }
+                for &(_, v) in out_xmms { used_vals.insert(v); }
+            }
+            _ => {}
+        }
+    }
+
+    // Compute values actually consumed by live operations (excluding dead Ret.out_* not in sig.out_*)
+    let mut live_used: BTreeSet<ValueId> = BTreeSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if inst.dst.map_or(false, |d| omitted.contains(&d)) {
+                continue;
+            }
+            match &inst.op {
+                X86Op::EntryGpr(_) | X86Op::EntryXmm(_) | X86Op::Copy(..)
+                | X86Op::CallResultGpr { .. } | X86Op::CallResultXmm { .. } => {}
+                X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
+                    if let Some(callee) = v2_fast_callees.get(target_va) {
+                        let cross_page = !fast_abi::is_same_guest_page_span(
+                            caller_page_span,
+                            callee.guest_page_span(),
+                        );
+                        let guard_smc = cross_page
+                            && !allow_cross_page_v2_inlining
+                            && !callee.is_small_smc_inlineable(cross_page_inline_max_bytes);
+                        for &(g, v) in in_gprs {
+                            if callee.entry_gprs.contains(&g) || callee.clobbers_state || guard_smc {
+                                live_used.insert(v);
+                            }
+                        }
+                        for &(x, v) in in_xmms {
+                            if callee.entry_xmms.contains(&x) || callee.clobbers_state || guard_smc {
+                                live_used.insert(v);
+                            }
+                        }
+                    } else if inst.dst.map_or(false, |t| inline_memop_toks.contains(&t)) {
+                        for &(g, v) in in_gprs {
+                            if matches!(g, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
+                                live_used.insert(v);
+                            }
+                        }
+                    } else {
+                        for &(_, v) in in_gprs { live_used.insert(v); }
+                        for &(_, v) in in_xmms { live_used.insert(v); }
+                    }
+                }
+                X86Op::CallExternal { target, deopt, in_xmms, .. } => {
+                    if inst.dst.map_or(false, |t| inline_memop_toks.contains(&t)) {
+                        for &(g, v) in &deopt.live_gprs {
+                            if matches!(g, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
+                                live_used.insert(v);
+                            }
+                        }
+                    } else {
+                        live_used.insert(*target);
+                        for &(_, v) in &deopt.live_gprs { live_used.insert(v); }
+                        for &(_, v) in in_xmms { live_used.insert(v); }
+                    }
+                }
+                _ => {
+                    for u in inst.used_values() { live_used.insert(u); }
+                }
+            }
+        }
+        match &b.term {
+            Terminator::Ret { out_gprs, out_xmms, .. } => {
+                if let Some(sig) = v2_inner_sig {
+                    for &(g, v) in out_gprs {
+                        if sig.out_gprs.contains(&g) { live_used.insert(v); }
+                    }
+                    for &(x, v) in out_xmms {
+                        if sig.out_xmms.contains(&x) { live_used.insert(v); }
+                    }
+                }
+            }
+            Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
+                live_used.insert(*target_rip);
+                if let (Some(sig), Some(tva)) = (v2_inner_sig, fast_abi::resolve_direct_tail_jump_target(func, *target_rip)) {
+                    if let Some(callee) = v2_fast_callees.get(&tva) {
+                        for &(g, v) in out_gprs {
+                            if callee.entry_gprs.contains(&g)
+                                || callee.clobbers_state
+                                || (sig.out_gprs.contains(&g) && !callee.out_gprs.contains(&g))
+                            {
+                                live_used.insert(v);
+                            }
+                        }
+                        for &(x, v) in out_xmms {
+                            if callee.entry_xmms.contains(&x)
+                                || callee.clobbers_state
+                                || (sig.out_xmms.contains(&x) && !callee.out_xmms.contains(&x))
+                            {
+                                live_used.insert(v);
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                for u in other.used_values() { live_used.insert(u); }
+            }
+        }
+    }
+    // Propagate live_used backwards through Phi, Copy, CallResult
+    let mut ch = true;
+    while ch {
+        ch = false;
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if live_used.contains(&phi.dst) {
+                    for &(_, v) in &phi.incoming {
+                        if live_used.insert(v) { ch = true; }
+                    }
+                }
+            }
+            for inst in &b.insts {
+                if let Some(d) = inst.dst {
+                    if live_used.contains(&d) {
+                        if let X86Op::Copy(_, src) = &inst.op {
+                            if live_used.insert(*src) { ch = true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. CheckA (omitted_phi_mix) & CheckB (omitted_inst_use)
+    if let Some(sig) = v2_inner_sig {
+        for b in &func.blocks {
+            for phi in &b.phis {
+                if !omitted.contains(&phi.dst) && live_used.contains(&phi.dst) {
+                    for &(_, v) in &phi.incoming {
+                        if v != phi.dst && omitted.contains(&v) {
+                            violations.push(format!(
+                                "omitted_phi_mix: fn={:#x} bb{} phi=v{} has omitted incoming v{} (clobbers_state={})",
+                                func.entry_rip, b.id.0, phi.dst.0, v.0, sig.clobbers_state
+                            ));
+                        }
+                    }
+                }
+            }
+            for inst in &b.insts {
+                if inst.dst.map_or(false, |d| omitted.contains(&d)) {
+                    continue;
+                }
+                match &inst.op {
+                    X86Op::EntryGpr(_)
+                    | X86Op::EntryXmm(_)
+                    | X86Op::Copy(..)
+                    | X86Op::CallResultGpr { .. }
+                    | X86Op::CallResultXmm { .. }
+                    | X86Op::CallDirect { .. }
+                    | X86Op::CallExternal { .. } => {}
+                    X86Op::Store { addr, val, prov, .. } => {
+                        if let Some(base) = addr.base {
+                            if omitted.contains(&base) {
+                                violations.push(format!(
+                                    "omitted_inst_use(store_base): fn={:#x} bb{} v{}",
+                                    func.entry_rip, b.id.0, base.0
+                                ));
+                            }
+                        }
+                        if let Some((idx, _)) = addr.index {
+                            if omitted.contains(&idx) {
+                                violations.push(format!(
+                                    "omitted_inst_use(store_idx): fn={:#x} bb{} v{}",
+                                    func.entry_rip, b.id.0, idx.0
+                                ));
+                            }
+                        }
+                        // Prologue callee-save store in entry block to GuestStackFrame is allowed
+                        // when !sig.clobbers_state (Unknown #130); flag any other omitted store val.
+                        let is_prologue_stack_save = !sig.clobbers_state
+                            && matches!(prov, MemProvenance::GuestStackFrame { offset: Some(_), .. });
+                        if omitted.contains(val) && !is_prologue_stack_save {
+                            violations.push(format!(
+                                "omitted_inst_use(store_val): fn={:#x} bb{} v{}",
+                                func.entry_rip, b.id.0, val.0
+                            ));
+                        }
+                    }
+                    _ => {
+                        for u in inst.used_values() {
+                            if omitted.contains(&u) {
+                                violations.push(format!(
+                                    "omitted_inst_use({:?}): fn={:#x} bb{} v{}",
+                                    std::mem::discriminant(&inst.op), func.entry_rip, b.id.0, u.0
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // CheckC (omitted_call_arg) and CheckD (unflushed_entry_xmm)
+            for inst in &b.insts {
+                match &inst.op {
+                    X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
+                        if let Some(callee) = v2_fast_callees.get(target_va) {
+                            for &g in &callee.entry_gprs {
+                                if let Some(&(_, gv)) = in_gprs.iter().find(|&&(ig, _)| ig == g) {
+                                    if omitted.contains(&gv) && !sig.entry_gprs.contains(&g) && !has_state_ptr {
+                                        violations.push(format!(
+                                            "omitted_call_arg_gpr: fn={:#x} -> {:#x} gpr={:?}",
+                                            func.entry_rip, target_va, g
+                                        ));
+                                    }
+                                }
+                            }
+                            for &x in &callee.entry_xmms {
+                                let opt_v = in_xmms.iter().find(|&&(ix, _)| ix == x).map(|&(_, v)| v);
+                                if opt_v.map_or(true, |v| omitted.contains(&v))
+                                    && !sig.entry_xmms.contains(&x)
+                                    && !has_state_ptr
+                                {
+                                    violations.push(format!(
+                                        "omitted_call_arg_xmm: fn={:#x} -> {:#x} xmm={:?}",
+                                        func.entry_rip, target_va, x
+                                    ));
+                                }
+                            }
+                            let cross_page = !fast_abi::is_same_guest_page_span(
+                                caller_page_span,
+                                callee.guest_page_span(),
+                            );
+                            let guard_smc = cross_page
+                                && !allow_cross_page_v2_inlining
+                                && !callee.is_small_smc_inlineable(cross_page_inline_max_bytes);
+                            let _ = (guard_smc, inline_memop_toks);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+        }
+    }
+
+    // CheckE (call_result_xmm_zero_synth) — applies to BOTH V2FastInner and GuestContext!
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let (Some(dst), X86Op::CallResultXmm { call_id, xmm }) = (inst.dst, &inst.op) {
+                if !used_vals.contains(&dst) || omitted.contains(&dst) {
+                    continue;
+                }
+                if let Some(&(target_va, _, in_xmms)) = call_direct_info.get(call_id) {
+                    if let Some(callee) = v2_fast_callees.get(&target_va) {
+                        if !callee.out_xmms.contains(xmm) && !in_xmms.iter().any(|&(ix, _)| ix == *xmm) {
+                            violations.push(format!(
+                                "call_result_xmm_zero_synth: fn={:#x} bb{} call={:#x} xmm={:?} mode={}",
+                                func.entry_rip,
+                                b.id.0,
+                                target_va,
+                                xmm,
+                                if v2_inner_sig.is_some() { "V2FastInner" } else { "GuestContext" }
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    violations
 }
 
 /// Pre-scans `func` for which `CallResultGpr`/`CallResultXmm` registers are read
@@ -2396,6 +2716,31 @@ fn emit_ir_impl(
         Some(sig) => compute_omitted_v2_entry_vals(func, sig, v2_fast_callees, &inline_memop_toks),
         None => BTreeSet::new(),
     };
+    if opts.verify_invariants || std::env::var_os("CROSS86_V2_VERIFY_INVARIANTS").is_some() {
+        let viols = verify_v2_fast_invariants(
+            func,
+            v2_inner_sig,
+            has_state_ptr,
+            v2_fast_callees,
+            &inline_memop_toks,
+            &omitted_v2_entry_vals,
+            caller_page_span,
+            opts.allow_cross_page_v2_inlining,
+            opts.cross_page_inline_max_bytes,
+        );
+        if !viols.is_empty() {
+            for v in &viols {
+                eprintln!("[V2_INVARIANT_VIOLATION] {v}");
+            }
+            if opts.verify_invariants {
+                return Err(EmitError::UnsupportedOp(format!(
+                    "v2 invariant verifier failed ({} violation(s)): {}",
+                    viols.len(),
+                    viols[0]
+                )));
+            }
+        }
+    }
     let (call_needed_gprs, call_needed_xmms) = if v2_inner_sig.is_some() {
         compute_call_needed_results(func)
     } else {
@@ -5258,6 +5603,19 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
                                 let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
                             }
+                            if let Some(sig) = v2_inner_sig {
+                                // Checkpoint v55 (Bug #1): Flush untouched `sig.entry_xmms` omitted
+                                // from `in_xmms` so `callee` never reads stale `%state[x]`.
+                                for &x in &sig.entry_xmms {
+                                    if callee.entry_xmms.contains(&x) || in_xmms.iter().any(|&(ix, _)| ix == x) {
+                                        continue;
+                                    }
+                                    saved_fast_xmms.save_xmm_slot(&mut em, x);
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                    let _ = writeln!(em.ir, "  store <2 x i64> %arg_xmm{}, ptr {p}, align 16", x.0);
+                                }
+                            }
                         }
                         let eh_site = opts.eh_spec.as_ref().and_then(|eh| eh.find_site(inst.guest_rip).map(|s| (eh, s)));
                         if guard_smc && has_state_ptr {
@@ -5357,6 +5715,17 @@ fn emit_ir_impl(
                                 let p = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
                                 let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                            }
+                            if let Some(sig) = v2_inner_sig {
+                                for &x in &sig.entry_xmms {
+                                    if in_xmms.iter().any(|&(ix, _)| ix == x) {
+                                        continue;
+                                    }
+                                    saved_slow.save_xmm_slot(&mut em, x);
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                    let _ = writeln!(em.ir, "  store <2 x i64> %arg_xmm{}, ptr {p}, align 16", x.0);
+                                }
                             }
                             let ra_v = em.emit_rip_va(*next_rip);
                             let tgt = em.emit_rip_va(*target_va);
@@ -5653,6 +6022,18 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
                             let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
                         }
+                        if let Some(sig) = v2_inner_sig {
+                            for &x in &sig.entry_xmms {
+                                if in_xmms.iter().any(|&(ix, _)| ix == x) {
+                                    continue;
+                                }
+                                saved_ext.save_xmm_slot(&mut em, x);
+                                let slot = 12 + (x.0 as usize);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                let _ = writeln!(em.ir, "  store <2 x i64> %arg_xmm{}, ptr {p}, align 16", x.0);
+                            }
+                        }
                         let tgt = em.emit_rip_va(*target_va);
                         if let Some(eh) = &opts.eh_spec {
                             if let Some(site) = eh.find_site(inst.guest_rip) {
@@ -5855,6 +6236,18 @@ fn emit_ir_impl(
                         let p = em.next_tmp();
                         let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
                         let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                    }
+                    if let Some(sig) = v2_inner_sig {
+                        for &x in &sig.entry_xmms {
+                            if in_xmms.iter().any(|&(ix, _)| ix == x) {
+                                continue;
+                            }
+                            saved_ext.save_xmm_slot(&mut em, x);
+                            let slot = 12 + (x.0 as usize);
+                            let p = em.next_tmp();
+                            let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                            let _ = writeln!(em.ir, "  store <2 x i64> %arg_xmm{}, ptr {p}, align 16", x.0);
+                        }
                     }
                     let tgt_ext = val_name(*target);
                         if let Some(eh) = &opts.eh_spec {
@@ -6072,8 +6465,17 @@ fn emit_ir_impl(
                                             val_name(dst)
                                         );
                                     }
-                                } else if let Some(&pv) = pre_xmms.get(xmm) {
+                                } else if let Some(&pv) = pre_xmms.get(xmm).filter(|v| !omitted_v2_entry_vals.contains(v)) {
                                     let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> {} to <2 x i64>", val_name(dst), val_name(pv));
+                                } else if v2_inner_sig.map_or(false, |s| s.entry_xmms.contains(xmm)) {
+                                    // Checkpoint v55 (Bug #3): Untouched pass-through XMM from V2FastInner entry.
+                                    let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> %arg_xmm{} to <2 x i64>", val_name(dst), xmm.0);
+                                } else if has_state_ptr && !omitted_v2_entry_vals.contains(&dst) {
+                                    // Checkpoint v55 (Bug #3): Untouched pass-through XMM still live in `%state`.
+                                    let slot = 12 + (xmm.0 as usize);
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                    let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
                                 } else {
                                     let _ = writeln!(em.ir, "  {} = bitcast <2 x i64> zeroinitializer to <2 x i64>", val_name(dst));
                                 }
@@ -6394,6 +6796,15 @@ fn emit_ir_impl(
                                 let p = em.next_tmp();
                                 let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
                                 let _ = writeln!(em.ir, "  store <2 x i64> {}, ptr {p}, align 16", val_name(v));
+                            }
+                            for &x in &sig.entry_xmms {
+                                if callee.entry_xmms.contains(&x) || out_xmms.iter().any(|&(ox, _)| ox == x) {
+                                    continue;
+                                }
+                                saved_fast_xmms.save_xmm_slot(&mut em, x);
+                                let p = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {}", 12 + x.0 as usize);
+                                let _ = writeln!(em.ir, "  store <2 x i64> %arg_xmm{}, ptr {p}, align 16", x.0);
                             }
                         }
                         let callee_ir_sym = callee.ir_sym(opts.external_v2_fast_abi);
@@ -8581,5 +8992,173 @@ Between calls:
                 "v54 Fix #3 ({pers:?}): eh_lpad must restore saved %state slots before `{term_kw}`:\n{lpad_ir}"
             );
         }
+    }
+
+    #[test]
+    fn v55_bug1_v2fast_flushes_untouched_entry_xmm_before_ext_call() {
+        // Branch 1 reads XMM0 (`addss xmm0, xmm0; ret`), pulling Xmm0 into `sig.entry_xmms`.
+        // Branch 2 calls `[rax]` (`CallExternal`) without touching XMM0 before the call.
+        // V2FastInner MUST flush `%arg_xmm0` to `%state` before `@__c86_ext_call`.
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+            0x48, 0x85, 0xc9,       // test rcx, rcx
+            0x74, 0x09,             // je ext_path (+9 -> 0x12)
+            0xf3, 0x0f, 0x58, 0xc0, // addss xmm0, xmm0
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+            0xc3,                   // ret
+            // ext_path (+0x12):
+            0xff, 0xd0,             // call rax
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("v55_b1", 0x140055000, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[(func.entry_rip, "v55_b1", &func)]);
+        let sig = fast_map.get(&0x140055000).expect("must be _v2fast");
+        assert!(sig.entry_xmms.contains(&Xmm(0)), "Xmm0 must be in entry_xmms");
+        let mut opts = EmitOptions::default();
+        opts.verify_invariants = true;
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(&func, "v55_b1", &opts, false, &fast_map)
+            .expect("v55_b1 must pass verify_invariants");
+        assert!(
+            ir.contains("store <2 x i64> %arg_xmm0, ptr") || ir.contains("bitcast <2 x i64> %arg_xmm0"),
+            "Bug #1: untouched %arg_xmm0 must be flushed to %state before CallExternal:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn v55_bug2_phi_merging_entry_and_call_result_passes_verifier() {
+        // `if (rcx != 0) { call rdx; } call r8; ret;`
+        // Previously, `is_same_gpr_passthrough` walked through `Phi(EntryGpr(g), CallResultGpr(call1, g))`
+        // and omitted `g` from `entry_gprs`, causing literal `0` to overwrite `%state[g]` on the
+        // non-call path before `call r8`.
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+            0x48, 0x85, 0xc9,       // test rcx, rcx
+            0x74, 0x02,             // je skip
+            0xff, 0xd2,             // call rdx
+            // skip:
+            0x41, 0xff, 0xd0,       // call r8
+            0x48, 0x83, 0xc4, 0x28, // add rsp, 0x28
+            0xc3,                   // ret
+        ];
+        let mut func = lift_function("v55_b2", 0x140055100, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[(func.entry_rip, "v55_b2", &func)]);
+        let mut opts = EmitOptions::default();
+        opts.verify_invariants = true;
+        emit_guest_context_function_ir_with_callees(&func, "v55_b2", &opts, false, &fast_map)
+            .expect("v55_b2 must pass verify_invariants with 0 omitted_phi_mix violations");
+    }
+
+    #[test]
+    fn v55_bug3_and_bug4_untouched_xmm_across_v2fast_call_preserved() {
+        // Helper `C` at 0x140055200: `lea eax, [rcx + 1]; ret` (pure GPR leaf, out_xmms=[]).
+        let callee_code: &[u8] = &[
+            0x8d, 0x41, 0x01, // lea eax, [rcx + 1]
+            0xc3,             // ret
+        ];
+        // Caller `F` at 0x140055210: calls `C` without touching XMM0, then computes `addss xmm0, xmm0; ret`.
+        let caller_code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,       // sub rsp, 0x28
+            0xe8, 0xe7, 0xff, 0xff, 0xff, // call 0x140055200 (rel32 = -25 = 0xffffffe7)
+            0xf3, 0x0f, 0x58, 0xc0,       // addss xmm0, xmm0
+            0x48, 0x83, 0xc4, 0x28,       // add rsp, 0x28
+            0xc3,                         // ret
+        ];
+        let mut cfg = LiftConfig::default();
+        cfg.known_callees.insert(0x140055200);
+        let mut fc = lift_function("v55_c", 0x140055200, callee_code, &cfg).unwrap();
+        let mut ff = lift_function("v55_f", 0x140055210, caller_code, &cfg).unwrap();
+        passes::run_default_pipeline(&mut fc, &TsoConfig::default());
+        passes::run_default_pipeline(&mut ff, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[
+            (fc.entry_rip, "v55_c", &fc),
+            (ff.entry_rip, "v55_f", &ff),
+        ]);
+        let sig_f = fast_map.get(&0x140055210).expect("caller must be _v2fast");
+        assert!(
+            sig_f.entry_xmms.contains(&Xmm(0)),
+            "Bug #4: trace_entry_xmms must pull untouched Xmm0 into caller.entry_xmms"
+        );
+        let mut opts = EmitOptions::default();
+        opts.verify_invariants = true;
+        let (ir, _, _) = emit_guest_context_function_ir_with_callees(&ff, "v55_f", &opts, false, &fast_map)
+            .expect("v55_f must pass verify_invariants");
+        let inner_idx = ir.find("define internal fastcc").expect("must emit _v2fast inner");
+        let inner_ir = &ir[inner_idx..];
+        assert!(
+            inner_ir.contains("%arg_xmm0"),
+            "Bug #3: CallResultXmm must preserve %arg_xmm0 instead of zeroinitializer:\n{inner_ir}"
+        );
+    }
+
+    #[test]
+    fn v55_bug5_higher_addr_block_jumping_back_to_ret_preserves_out_gprs() {
+        // Models GCC shared epilogue (`ImGui::NavMoveRequestTryWrapping` 0x140048ab0):
+        //   0x00: test rcx, rcx
+        //   0x03: jnz  0x06
+        //   0x05: ret              <-- lower-address Ret block lifted BEFORE 0x06!
+        //   0x06: mov eax, 42
+        //   0x0b: jmp  0x05        <-- jumps back to Ret after modifying RAX!
+        let code: &[u8] = &[
+            0x48, 0x85, 0xc9,             // test rcx, rcx
+            0x75, 0x01,                   // jnz +1 (-> 0x06)
+            0xc3,                         // ret (0x05)
+            0xb8, 0x2a, 0x00, 0x00, 0x00, // mov eax, 42 (0x06)
+            0xeb, 0xf8,                   // jmp -8 (-> 0x05)
+        ];
+        let mut func = lift_function("v55_b5", 0x140055300, code, &LiftConfig::default()).unwrap();
+        // Verify Ret.out_gprs includes Gpr::Rax right out of lift_function!
+        let ret_has_rax = func.blocks.iter().any(|b| match &b.term {
+            aot_x86_ir::Terminator::Ret { out_gprs, .. } => out_gprs.iter().any(|&(g, _)| g == Gpr::Rax),
+            _ => false,
+        });
+        assert!(ret_has_rax, "Bug #5: lift_function must include Rax in lower-address Ret.out_gprs");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[(func.entry_rip, "v55_b5", &func)]);
+        let sig = fast_map.get(&0x140055300).expect("must be _v2fast");
+        assert!(sig.out_gprs.contains(&Gpr::Rax), "Bug #5: Rax must be in sig.out_gprs");
+        assert!(sig.entry_gprs.contains(&Gpr::Rax), "Bug #5: Rax must be in sig.entry_gprs for non-writing path");
+        let mut opts = EmitOptions::default();
+        opts.verify_invariants = true;
+        emit_guest_context_function_ir_with_callees(&func, "v55_b5", &opts, false, &fast_map)
+            .expect("v55_b5 must pass verify_invariants");
+    }
+
+    #[test]
+    fn v55_fast_abi_config_ablation_and_bisect_limit() {
+        let leaf_code: &[u8] = &[0x8d, 0x41, 0x01, 0xc3]; // lea eax, [rcx+1]; ret
+        let ext_code: &[u8] = &[0x48, 0x83, 0xec, 0x28, 0xff, 0xd0, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        let mut f1 = lift_function("f1", 0x140055400, leaf_code, &LiftConfig::default()).unwrap();
+        let mut f2 = lift_function("f2", 0x140055420, ext_code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut f1, &TsoConfig::default());
+        passes::run_default_pipeline(&mut f2, &TsoConfig::default());
+        let allocs = aot_x86_ir::passes::fresh_alloc_provenance::AllocatorSet::default();
+        let mut summaries = BTreeMap::new();
+        summaries.insert(f1.entry_rip, fast_abi::summarize_v2_fast_callee_with_allocs(&f1, "f1", &allocs).unwrap());
+        summaries.insert(f2.entry_rip, fast_abi::summarize_v2_fast_callee_with_allocs(&f2, "f2", &allocs).unwrap());
+        let empty = BTreeSet::new();
+
+        // Default: both active
+        let (m_all, _) = fast_abi::build_v2_fast_callees_with_config(
+            summaries.clone(), &empty, &empty, false, fast_abi::V2FastAbiConfig::default(),
+        );
+        assert_eq!(m_all.len(), 2);
+
+        // --v2-no-clobbers-state-fast: only leaf f1 active
+        let (m_no_cs, _) = fast_abi::build_v2_fast_callees_with_config(
+            summaries.clone(), &empty, &empty, false,
+            fast_abi::V2FastAbiConfig { allow_clobbers_state: false, ..Default::default() },
+        );
+        assert_eq!(m_no_cs.len(), 1);
+        assert!(m_no_cs.contains_key(&0x140055400));
+
+        // --v2-fast-limit=1: capped at 1
+        let (m_lim, _) = fast_abi::build_v2_fast_callees_with_config(
+            summaries, &empty, &empty, false,
+            fast_abi::V2FastAbiConfig { max_active_callees: Some(1), ..Default::default() },
+        );
+        assert_eq!(m_lim.len(), 1);
     }
 }

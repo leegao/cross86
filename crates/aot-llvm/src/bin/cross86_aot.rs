@@ -624,6 +624,8 @@ fn run() -> Result<(), String> {
     let mut use_v2_ir = false;
     let mut use_v2_native_eh = false;
     let mut v2_max_funcs: Option<usize> = None;
+    let mut v2_verify_invariants = false;
+    let mut v2_fast_abi_cfg = aot_llvm_v2::V2FastAbiConfig::default();
     let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
     let mut tso_relaxed = false;
@@ -739,6 +741,14 @@ fn run() -> Result<(), String> {
             use_v2_ir = true;
         } else if a == "--v2-native-eh" {
             use_v2_native_eh = true;
+        } else if a == "--v2-verify-invariants" {
+            v2_verify_invariants = true;
+        } else if a == "--v2-no-clobbers-state-fast" {
+            v2_fast_abi_cfg.allow_clobbers_state = false;
+        } else if a == "--v2-no-tailjump-fast" {
+            v2_fast_abi_cfg.allow_tail_jump = false;
+        } else if let Some(v) = a.strip_prefix("--v2-fast-limit=") {
+            v2_fast_abi_cfg.max_active_callees = Some(v.parse().map_err(|_| format!("invalid --v2-fast-limit='{v}'"))?);
         } else if let Some(v) = a.strip_prefix("--v2-max-funcs=") {
             v2_max_funcs = Some(v.parse().map_err(|_| format!("invalid --v2-max-funcs='{v}'"))?);
         } else if let Some(v) = a.strip_prefix("--v2-exclude-rva=") {
@@ -1189,6 +1199,7 @@ fn run() -> Result<(), String> {
         eopts.tso_memop_fences = !effective_relaxed_tso;
         eopts.external_cpuid_helper = true;
         eopts.enable_pic1 = use_v2_ir && !pe.has_writable_code_section && (pgo_profile_path.is_some() || enable_pic1_cli);
+        eopts.verify_invariants = v2_verify_invariants;
         if v2_c86meta && !pe.has_writable_code_section {
             eopts.cross_page_inline_max_bytes = 128;
         }
@@ -1445,11 +1456,12 @@ fn run() -> Result<(), String> {
                 summary_cnt,
             );
         }
-        let (built_fast, mut v2_fast_stats) = aot_llvm_v2::build_v2_fast_callees_with_stats(
+        let (built_fast, mut v2_fast_stats) = aot_llvm_v2::build_v2_fast_callees_with_config(
             summaries,
             &v2_external_align_roots,
             &v2_inline_memop_set,
             tso_aggressive_interproc,
+            v2_fast_abi_cfg,
         );
         v2_fast_stats.merge_rejects(&prepass_rejects);
         v2_fast_callees = built_fast;
@@ -1637,11 +1649,12 @@ fn run() -> Result<(), String> {
                     ns_summary_cnt,
                 );
             }
-            let (ns_fast, ns_stats) = aot_llvm_v2::build_v2_fast_callees_with_stats(
+            let (ns_fast, ns_stats) = aot_llvm_v2::build_v2_fast_callees_with_config(
                 ns_summaries,
                 &v2_external_align_roots,
                 &v2_inline_memop_set,
                 tso_aggressive_interproc,
+                v2_fast_abi_cfg,
             );
             eprintln!(
                 "[v2] _v2fast eligibility (non-sharded): {}",

@@ -372,6 +372,10 @@ fn trace_entry_xmms(
                 if let Some(in_xmms) = call_in_xmms.get(call_id) {
                     if let Some(&(_, pre_v)) = in_xmms.iter().find(|&&(x, _)| x == *xmm) {
                         stack.push(pre_v);
+                    } else {
+                        // Checkpoint v55 (Bug #4): Omitted from CallDirect `in_xmms` means
+                        // untouched `EntryXmm(*xmm)` at the callsite.
+                        out.insert(*xmm);
                     }
                 }
             }
@@ -429,6 +433,8 @@ fn is_same_gpr_passthrough(
     let mut visited = HashSet::new();
     let mut stack = vec![root];
     let mut saw_entry = false;
+    let mut saw_call_result = false;
+    let mut saw_multi_phi = false;
     while let Some(v) = stack.pop() {
         if !visited.insert(v) {
             continue;
@@ -441,6 +447,7 @@ fn is_same_gpr_passthrough(
                 stack.push(*src);
             }
             Some(DefKind::Inst(X86Op::CallResultGpr { call_id, gpr: g })) if *g == target_g => {
+                saw_call_result = true;
                 if let Some(in_gprs) = call_in_gprs.get(call_id) {
                     if let Some(&(_, pre_v)) = in_gprs.iter().find(|&&(ig, _)| ig == target_g) {
                         stack.push(pre_v);
@@ -452,14 +459,32 @@ fn is_same_gpr_passthrough(
                 }
             }
             Some(DefKind::Phi(incoming)) if !incoming.is_empty() => {
+                let mut distinct_non_self = 0usize;
+                let mut first_iv: Option<ValueId> = None;
                 for &(_, iv) in *incoming {
+                    if iv == v {
+                        continue;
+                    }
+                    if first_iv.map_or(true, |f| f != iv) {
+                        distinct_non_self += 1;
+                        if first_iv.is_none() {
+                            first_iv = Some(iv);
+                        }
+                    }
                     stack.push(iv);
+                }
+                if distinct_non_self >= 2 {
+                    saw_multi_phi = true;
                 }
             }
             _ => return false,
         }
     }
-    saw_entry
+    // Checkpoint v55 (Bug #2): A multi-arm Phi merging a CallResult with EntryGpr (or
+    // another CallResult) becomes non-omitted if the call modifies `target_g` (or falls
+    // back to `@__c86_ext_call`), which would lower the EntryGpr arm to literal `0` and
+    // corrupt `%state[target_g]` on the non-call path.
+    saw_entry && !(saw_multi_phi && saw_call_result)
 }
 
 /// Mirror of `is_same_gpr_passthrough` for 128-bit XMM registers.
@@ -472,6 +497,8 @@ fn is_same_xmm_passthrough(
     let mut visited = HashSet::new();
     let mut stack = vec![root];
     let mut saw_entry = false;
+    let mut saw_call_result = false;
+    let mut saw_multi_phi = false;
     while let Some(v) = stack.pop() {
         if !visited.insert(v) {
             continue;
@@ -484,6 +511,7 @@ fn is_same_xmm_passthrough(
                 stack.push(*src);
             }
             Some(DefKind::Inst(X86Op::CallResultXmm { call_id, xmm: x })) if *x == target_x => {
+                saw_call_result = true;
                 if let Some(in_xmms) = call_in_xmms.get(call_id) {
                     if let Some(&(_, pre_v)) = in_xmms.iter().find(|&&(ix, _)| ix == target_x) {
                         stack.push(pre_v);
@@ -496,14 +524,29 @@ fn is_same_xmm_passthrough(
                 }
             }
             Some(DefKind::Phi(incoming)) if !incoming.is_empty() => {
+                let mut distinct_non_self = 0usize;
+                let mut first_iv: Option<ValueId> = None;
                 for &(_, iv) in *incoming {
+                    if iv == v {
+                        continue;
+                    }
+                    if first_iv.map_or(true, |f| f != iv) {
+                        distinct_non_self += 1;
+                        if first_iv.is_none() {
+                            first_iv = Some(iv);
+                        }
+                    }
                     stack.push(iv);
+                }
+                if distinct_non_self >= 2 {
+                    saw_multi_phi = true;
                 }
             }
             _ => return false,
         }
     }
-    saw_entry
+    // Checkpoint v55 (Bug #2): Same multi-arm Phi + CallResult soundness guard for XMMs.
+    saw_entry && !(saw_multi_phi && saw_call_result)
 }
 
 /// Checkpoint v50 (P1.1 Part 2B): Resolves `Terminator::TailJump.target_rip` through
@@ -2302,6 +2345,25 @@ pub fn build_v2_fast_callees_from_summaries_full(
     build_v2_fast_callees_with_stats(summaries, external_roots, inline_memop_targets, true).0
 }
 
+/// Checkpoint v55: Feature-ablation and binary-search bisect configuration for `_v2fast`
+/// callee selection (`--v2-no-clobbers-state-fast`, `--v2-no-tailjump-fast`, `--v2-fast-limit=N`).
+#[derive(Debug, Clone, Copy)]
+pub struct V2FastAbiConfig {
+    pub allow_clobbers_state: bool,
+    pub allow_tail_jump: bool,
+    pub max_active_callees: Option<usize>,
+}
+
+impl Default for V2FastAbiConfig {
+    fn default() -> Self {
+        Self {
+            allow_clobbers_state: true,
+            allow_tail_jump: true,
+            max_active_callees: None,
+        }
+    }
+}
+
 /// Checkpoint v49 (Unknown #164 + P0.2 + P2.3): Builds the `_v2fast` callee map while
 /// recording exact rejection reasons and unconditionally excluding `has_deopt` callees.
 pub fn build_v2_fast_callees_with_stats(
@@ -2309,6 +2371,23 @@ pub fn build_v2_fast_callees_with_stats(
     external_roots: &BTreeSet<u64>,
     inline_memop_targets: &BTreeSet<u64>,
     compute_param_aligns: bool,
+) -> (BTreeMap<u64, V2FastCallee>, V2FastStats) {
+    build_v2_fast_callees_with_config(
+        summaries,
+        external_roots,
+        inline_memop_targets,
+        compute_param_aligns,
+        V2FastAbiConfig::default(),
+    )
+}
+
+/// Checkpoint v55: Configurable `_v2fast` callee selection supporting ablation and VA-prefix bisection.
+pub fn build_v2_fast_callees_with_config(
+    summaries: BTreeMap<u64, FnSummary>,
+    external_roots: &BTreeSet<u64>,
+    inline_memop_targets: &BTreeSet<u64>,
+    compute_param_aligns: bool,
+    abi_cfg: V2FastAbiConfig,
 ) -> (BTreeMap<u64, V2FastCallee>, V2FastStats) {
     let mut stats = V2FastStats::default();
     let mut active: BTreeSet<u64> = BTreeSet::new();
@@ -2320,6 +2399,8 @@ pub fn build_v2_fast_callees_with_stats(
         // garbage when the JIT executes `retq`.
         if s.has_deopt {
             stats.record_reject(V2FastRejectReason::HasDeopt);
+        } else if !abi_cfg.allow_tail_jump && !s.tail_jump_callees.is_empty() {
+            stats.record_reject(V2FastRejectReason::HasTailJump);
         } else {
             active.insert(va);
         }
@@ -2661,7 +2742,9 @@ pub fn build_v2_fast_callees_with_stats(
         let mut to_remove: Vec<(u64, V2FastRejectReason)> = Vec::new();
         for &va in &active {
             let max_in_gprs = if needs_state[&va] { 11 } else { 12 }; // Checkpoint v50: reverted from 16 to Phase C4 cap (11/12) after v49 ARM64 CI showed +3,136 [sp spills & -5.7%..-12.0% zstd regression
-            let reason = if mod_gprs[&va].len() > 8 {
+            let reason = if !abi_cfg.allow_clobbers_state && clobbers_state[&va] {
+                Some(V2FastRejectReason::InXmmsOverflow)
+            } else if mod_gprs[&va].len() > 8 {
                 Some(V2FastRejectReason::OutGprsOverflow)
             } else if need_gprs[&va].len() > max_in_gprs {
                 Some(V2FastRejectReason::InGprsOverflow)
@@ -2677,6 +2760,15 @@ pub fn build_v2_fast_callees_with_stats(
             }
         }
         if to_remove.is_empty() {
+            if let Some(limit) = abi_cfg.max_active_callees {
+                if active.len() > limit {
+                    let excess: Vec<u64> = active.iter().skip(limit).copied().collect();
+                    for va in excess {
+                        active.remove(&va);
+                    }
+                    continue;
+                }
+            }
             let mut param_align_map = if compute_param_aligns {
                 compute_interproc_param_aligns(&summaries, &active, &need_gprs, external_roots)
             } else {

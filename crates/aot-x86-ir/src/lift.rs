@@ -4130,6 +4130,41 @@ pub fn lift_function_with_rodata(
         });
     }
 
+    // Checkpoint v55 (Bug #5): Re-populate `Ret.out_gprs`/`Ret.out_xmms` and
+    // `TailJump.out_xmms` using the complete `written_gprs`/`written_xmms` sets now
+    // that ALL blocks (including higher-address blocks jumping back to a lower-address
+    // shared epilogue) have been lifted.
+    for b in &mut builder.func.blocks {
+        match &mut b.term {
+            Terminator::Ret { out_gprs, out_xmms, .. } => {
+                if let Some(bg) = builder.block_out_gpr.get(&b.id) {
+                    *out_gprs = Gpr::ALL
+                        .iter()
+                        .filter(|g| builder.written_gprs.contains(g))
+                        .map(|&g| (g, bg[&g]))
+                        .collect();
+                }
+                if let Some(bx) = builder.block_out_xmm.get(&b.id) {
+                    *out_xmms = Xmm::ALL
+                        .iter()
+                        .filter(|x| builder.written_xmms.contains(x))
+                        .map(|&x| (x, bx[&x]))
+                        .collect();
+                }
+            }
+            Terminator::TailJump { out_xmms, .. } => {
+                if let Some(bx) = builder.block_out_xmm.get(&b.id) {
+                    *out_xmms = Xmm::ALL
+                        .iter()
+                        .filter(|x| builder.written_xmms.contains(x))
+                        .map(|&x| (x, bx[&x]))
+                        .collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
     builder.func.blocks.extend(synthetic_blocks);
 
     // 5. Wire SSA phis for all reachable non-entry blocks (using predecessor out-states).

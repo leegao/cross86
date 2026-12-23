@@ -69,7 +69,7 @@ on:
       v2_deopt:
         description: Pass --v2-deopt to cross86_aot for v2 backend runs
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -403,7 +403,7 @@ jobs:
           TARGET_PROFILE: ${{ matrix.target_profile }}
           EXTRA_FLAGS: ${{ matrix.extra_flags }}
           TSO_MODE: ${{ matrix.tso_mode }}
-          V2_DEOPT: ${{ inputs.v2_deopt || false }}
+          V2_DEOPT: ${{ inputs.v2_deopt }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot
@@ -411,8 +411,11 @@ jobs:
           if [[ -n "$EXTRA_FLAGS" ]]; then
             read -ra EXTRA_ARGS <<< "$EXTRA_FLAGS"
           fi
-          if [[ "$AOT_BACKEND" == "v2" && "$V2_DEOPT" == "true" ]]; then
-            EXTRA_ARGS+=("--v2-deopt")
+          if [[ "$AOT_BACKEND" == "v2" ]]; then
+            EXTRA_ARGS+=("--v2-verify-invariants")
+            if [[ "$V2_DEOPT" != "false" ]]; then
+              EXTRA_ARGS+=("--v2-deopt")
+            fi
           fi
           START_NS=$(date +%s%N)
           ./cross86_aot --keep-objs "--backend=${AOT_BACKEND}" "--opt=${OPT_LEVEL}" "--target-profile=${TARGET_PROFILE}" "--tso-mode=${TSO_MODE}" "${EXTRA_ARGS[@]}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
@@ -642,7 +645,7 @@ jobs:
           EXE_NAME: ${{ needs.build-aot-compiler.outputs.exe_name }}
           EXE_ARGS: ${{ needs.build-aot-compiler.outputs.exe_args }}
           ITERATIONS: ${{ inputs.iterations || '3' }}
-          V2_DEOPT: ${{ inputs.v2_deopt || false }}
+          V2_DEOPT: ${{ inputs.v2_deopt }}
         run: |
           python3 - <<'PY' | tee benchmark_summary.md >> "$GITHUB_STEP_SUMMARY"
           import os, re, glob, statistics, json
@@ -651,7 +654,7 @@ jobs:
           exe_name = os.environ["EXE_NAME"]
           exe_args = os.environ["EXE_ARGS"]
           iterations = os.environ["ITERATIONS"]
-          v2_deopt = os.environ["V2_DEOPT"]
+          v2_deopt = "false" if os.environ["V2_DEOPT"] == "false" else "true"
           modes = os.environ["BENCHMARK_MODES"].split()
           results = {}
 

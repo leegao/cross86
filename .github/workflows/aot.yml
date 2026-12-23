@@ -217,7 +217,7 @@ jobs:
           EXTRA_ARGS=()
           if [[ "$AOT_BACKEND" == "llvm" ]]; then
             CLI_BACKEND="v2"
-            EXTRA_ARGS+=("--v2-deopt" "--tso-mode=selective")
+            EXTRA_ARGS+=("--v2-deopt" "--v2-verify-invariants" "--tso-mode=selective")
           fi
           ./cross86_aot --keep-objs "--backend=${CLI_BACKEND}" "--opt=${OPT_LEVEL}" "${EXTRA_ARGS[@]}" "game/$EXE_NAME" "game/${EXE_NAME}.aot.dll"
           ls -lh "game/${EXE_NAME}.aot.dll"
