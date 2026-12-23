@@ -20,6 +20,7 @@ mod exception;
 mod exception_resume;
 mod exports;
 mod failure;
+mod hang_watchdog;
 mod image_identity;
 mod memory;
 mod memory_events;

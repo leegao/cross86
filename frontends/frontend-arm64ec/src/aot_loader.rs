@@ -1081,6 +1081,8 @@ impl DeoptAnchorGuard {
             entry_rip,
         };
         ts.aot_deopt_depth = idx + 1;
+        ts.diag_aot_entry_va.store(entry_rip, Ordering::Relaxed);
+        ts.diag_aot_calls.fetch_add(1, Ordering::Relaxed);
         let thunk_sp_ptr = unsafe { &mut (*thread_state).aot_deopt_anchors[idx].thunk_sp as *mut u64 };
         Some((
             Self {
@@ -1100,6 +1102,12 @@ impl Drop for DeoptAnchorGuard {
             && ts.aot_deopt_anchors[self.prev_depth].frame_sp == self.frame_sp
         {
             ts.aot_deopt_depth = self.prev_depth;
+            let parent_entry = if self.prev_depth > 0 {
+                ts.aot_deopt_anchors[self.prev_depth - 1].entry_rip
+            } else {
+                0
+            };
+            ts.diag_aot_entry_va.store(parent_entry, Ordering::Relaxed);
         }
     }
 }
@@ -2150,6 +2158,9 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     // Unknown #81: Count entry before invoking AOT so process-terminating functions
     // (e.g. `main()` calling `ExitProcess` via `@__c86_ext_call`) still record their hit.
     let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if hits == 1 {
+        crate::hang_watchdog::maybe_start();
+    }
     if is_aot_profile() {
         prof_inc(&PROF_HIT_RIP, &PROF_HIT_CNT, entry_rip);
         if hits % 25_000 == 0 {
@@ -2220,6 +2231,14 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
         ntdll::debug_print(&msg);
     }
     true
+}
+
+pub(crate) fn global_diag_counters() -> (u64, u64, u64) {
+    (
+        AOT_EXEC_HITS.load(Ordering::Relaxed),
+        AOT_DEOPT_HITS.load(Ordering::Relaxed),
+        AOT_EXT_CALLS.load(Ordering::Relaxed),
+    )
 }
 
 pub fn log_termination_stats() {
@@ -2306,7 +2325,7 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     regs: *const DeoptHostRegs,
 ) -> u64 {
     let hit_no = AOT_DEOPT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
-    let Some((state_ptr, thunk_sp, _thread_state, entry_rip)) = find_active_deopt_anchor() else {
+    let Some((state_ptr, thunk_sp, thread_state, entry_rip)) = find_active_deopt_anchor() else {
         strict_abort("Phase 3.4 deopt trampoline entered without active AotDeoptAnchor");
     };
     if state_ptr.is_null() || thunk_sp == 0 || regs.is_null() {
@@ -2315,6 +2334,9 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
 
     let r = unsafe { &*regs };
     let st = unsafe { &mut *state_ptr };
+    if !thread_state.is_null() {
+        unsafe { (*thread_state).diag_last_deopt_rva.store(target_rip, Ordering::Relaxed); }
+    }
 
     // Unknown #69 & #72: Unwind directly using our pure #![no_std] Windows ARM64 .pdata/.xdata
     // unwinder on HostFrameSnapshot, avoiding Wine Hangover 11.16 ARM64EC RtlVirtualUnwind's

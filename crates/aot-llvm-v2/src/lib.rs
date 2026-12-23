@@ -44,6 +44,10 @@ pub enum EmitError {
     VerificationFailed(Vec<VerifyError>),
     UnsupportedOp(String),
     LlvmCompileFailed(String),
+    /// Checkpoint v56: Dedicated error variant for `--v2-verify-invariants` failures
+    /// so `cross86_aot` fails fast instead of silently falling back to v1 and causing
+    /// downstream `lld-link` undefined `_v2` symbol errors.
+    InvariantViolation(String),
 }
 
 /// Returns `true` iff the current host CPU supports ARMv8.4-A `FEAT_LRCPC2` (`ldapur`/`stlur`).
@@ -903,122 +907,159 @@ fn compute_omitted_v2_entry_vals(
     v2_fast_callees: &BTreeMap<u64, V2FastCallee>,
     inline_memop_toks: &BTreeSet<ValueId>,
 ) -> BTreeSet<ValueId> {
-    let mut omitted: BTreeSet<ValueId> = BTreeSet::new();
+    // Checkpoint v56: Greatest-fixpoint O(V+E) computation of omitted values.
+    // A value is omitted iff it is reachable from an omitted EntryGpr/EntryXmm
+    // (or untouched omitted CallResultXmm) through Copy/Phi/passthrough-CallResult
+    // edges AND is NOT reachable from any non-omitted definition. Using a greatest
+    // fixpoint (via complement BFS of `non_omitted`) handles irreducible loops and
+    // mutually recursive Phi cycles (e.g. KittyToy `0x1404d3b80` bb3<->bb4) where a
+    // least-fixpoint loop deadlocks and leaves pure-omitted cycle Phis non-omitted.
     let mut call_direct_info: BTreeMap<ValueId, (u64, &[(Gpr, ValueId)], &[(Xmm, ValueId)])> = BTreeMap::new();
     let mut call_ext_info: BTreeMap<ValueId, (&[(Gpr, ValueId)], &[(Xmm, ValueId)])> = BTreeMap::new();
+    let mut omitted_seeds: BTreeSet<ValueId> = BTreeSet::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            if let Some(dst) = inst.dst {
-                match &inst.op {
-                    X86Op::EntryGpr(g) if !sig.entry_gprs.contains(g) => {
-                        omitted.insert(dst);
+            let Some(dst) = inst.dst else { continue };
+            match &inst.op {
+                X86Op::EntryGpr(g) if !sig.entry_gprs.contains(g) => {
+                    omitted_seeds.insert(dst);
+                }
+                X86Op::EntryXmm(x) if !sig.entry_xmms.contains(x) => {
+                    omitted_seeds.insert(dst);
+                }
+                X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
+                    call_direct_info.insert(dst, (*target_va, in_gprs.as_slice(), in_xmms.as_slice()));
+                }
+                X86Op::CallExternal { deopt, in_xmms, .. } if inline_memop_toks.contains(&dst) => {
+                    call_ext_info.insert(dst, (deopt.live_gprs.as_slice(), in_xmms.as_slice()));
+                }
+                _ => {}
+            }
+        }
+    }
+    if omitted_seeds.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut dependents: std::collections::HashMap<ValueId, Vec<ValueId>> = std::collections::HashMap::new();
+    let mut non_omitted: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+
+    for b in &func.blocks {
+        for phi in &b.phis {
+            let mut any_non_self = false;
+            for &(_, iv) in &phi.incoming {
+                if iv == phi.dst {
+                    continue;
+                }
+                any_non_self = true;
+                dependents.entry(iv).or_default().push(phi.dst);
+            }
+            if !any_non_self {
+                non_omitted.insert(phi.dst);
+            }
+        }
+        for inst in &b.insts {
+            let Some(dst) = inst.dst else { continue };
+            if omitted_seeds.contains(&dst) {
+                continue;
+            }
+            match &inst.op {
+                X86Op::Copy(_, src) => {
+                    dependents.entry(*src).or_default().push(dst);
+                }
+                X86Op::CallResultGpr { call_id, gpr } => {
+                    let passthrough_src = if let Some(&(target_va, in_gprs, _)) = call_direct_info.get(call_id) {
+                        if let Some(callee) = v2_fast_callees.get(&target_va) {
+                            if !callee.out_gprs.contains(gpr) {
+                                in_gprs.iter().find(|(g, _)| g == gpr).map(|(_, v)| *v)
+                            } else {
+                                None
+                            }
+                        } else if inline_memop_toks.contains(call_id) && *gpr != Gpr::Rax {
+                            in_gprs.iter().find(|(g, _)| g == gpr).map(|(_, v)| *v)
+                        } else {
+                            None
+                        }
+                    } else if let Some(&(in_gprs, _)) = call_ext_info.get(call_id) {
+                        if *gpr != Gpr::Rax {
+                            in_gprs.iter().find(|(g, _)| g == gpr).map(|(_, v)| *v)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(pre_v) = passthrough_src {
+                        dependents.entry(pre_v).or_default().push(dst);
+                    } else {
+                        non_omitted.insert(dst);
                     }
-                    X86Op::EntryXmm(x) if !sig.entry_xmms.contains(x) => {
-                        omitted.insert(dst);
+                }
+                X86Op::CallResultXmm { call_id, xmm } => {
+                    // None => call may modify xmm (non_omitted);
+                    // Some(Some(pre_v)) => passthrough from pre_v;
+                    // Some(None) => untouched EntryXmm(xmm) absent from in_xmms.
+                    let passthrough = if let Some(&(target_va, _, in_xmms)) = call_direct_info.get(call_id) {
+                        if let Some(callee) = v2_fast_callees.get(&target_va) {
+                            if !callee.out_xmms.contains(xmm) {
+                                Some(in_xmms.iter().find(|(x, _)| x == xmm).map(|(_, v)| *v))
+                            } else {
+                                None
+                            }
+                        } else if inline_memop_toks.contains(call_id) {
+                            Some(in_xmms.iter().find(|(x, _)| x == xmm).map(|(_, v)| *v))
+                        } else {
+                            None
+                        }
+                    } else if let Some(&(_, in_xmms)) = call_ext_info.get(call_id) {
+                        Some(in_xmms.iter().find(|(x, _)| x == xmm).map(|(_, v)| *v))
+                    } else {
+                        None
+                    };
+                    match passthrough {
+                        Some(Some(pre_v)) => {
+                            dependents.entry(pre_v).or_default().push(dst);
+                        }
+                        Some(None) if !sig.entry_xmms.contains(xmm) => {
+                            omitted_seeds.insert(dst);
+                        }
+                        _ => {
+                            non_omitted.insert(dst);
+                        }
                     }
-                    X86Op::CallDirect { target_va, in_gprs, in_xmms, .. } => {
-                        call_direct_info.insert(dst, (*target_va, in_gprs.as_slice(), in_xmms.as_slice()));
-                    }
-                    X86Op::CallExternal { deopt, in_xmms, .. } if inline_memop_toks.contains(&dst) => {
-                        call_ext_info.insert(dst, (deopt.live_gprs.as_slice(), in_xmms.as_slice()));
-                    }
-                    _ => {}
+                }
+                _ => {
+                    non_omitted.insert(dst);
                 }
             }
         }
     }
-    if omitted.is_empty() {
-        return omitted;
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in &func.blocks {
-            for phi in &b.phis {
-                if omitted.contains(&phi.dst) {
-                    continue;
-                }
-                let mut any_non_self = false;
-                let mut all_omitted = true;
-                for &(_, v) in &phi.incoming {
-                    if v == phi.dst {
-                        continue;
-                    }
-                    any_non_self = true;
-                    if !omitted.contains(&v) {
-                        all_omitted = false;
-                        break;
-                    }
-                }
-                if any_non_self && all_omitted {
-                    omitted.insert(phi.dst);
-                    changed = true;
+
+    // Propagate `non_omitted` forward to least fixpoint.
+    let mut worklist: Vec<ValueId> = non_omitted.iter().copied().collect();
+    while let Some(u) = worklist.pop() {
+        if let Some(deps) = dependents.get(&u) {
+            for &v in deps {
+                if non_omitted.insert(v) {
+                    worklist.push(v);
                 }
             }
-            for inst in &b.insts {
-                let Some(dst) = inst.dst else { continue };
-                if omitted.contains(&dst) {
-                    continue;
-                }
-                let is_omitted = match &inst.op {
-                    X86Op::Copy(_, src) => omitted.contains(src),
-                    X86Op::CallResultGpr { call_id, gpr } => {
-                        if let Some(&(target_va, in_gprs, _)) = call_direct_info.get(call_id) {
-                            if let Some(callee) = v2_fast_callees.get(&target_va) {
-                                !callee.out_gprs.contains(gpr)
-                                    && in_gprs
-                                        .iter()
-                                        .find(|(g, _)| g == gpr)
-                                        .map_or(false, |(_, v)| omitted.contains(v))
-                            } else if inline_memop_toks.contains(call_id) {
-                                *gpr != Gpr::Rax
-                                    && in_gprs
-                                        .iter()
-                                        .find(|(g, _)| g == gpr)
-                                        .map_or(false, |(_, v)| omitted.contains(v))
-                            } else {
-                                false
-                            }
-                        } else if let Some(&(in_gprs, _)) = call_ext_info.get(call_id) {
-                            *gpr != Gpr::Rax
-                                && in_gprs
-                                    .iter()
-                                    .find(|(g, _)| g == gpr)
-                                    .map_or(false, |(_, v)| omitted.contains(v))
-                        } else {
-                            false
-                        }
-                    }
-                    X86Op::CallResultXmm { call_id, xmm } => {
-                        if let Some(&(target_va, _, in_xmms)) = call_direct_info.get(call_id) {
-                            if let Some(callee) = v2_fast_callees.get(&target_va) {
-                                !callee.out_xmms.contains(xmm)
-                                    && in_xmms
-                                        .iter()
-                                        .find(|(x, _)| x == xmm)
-                                        .map_or(!sig.entry_xmms.contains(xmm), |(_, v)| omitted.contains(v))
-                            } else if inline_memop_toks.contains(call_id) {
-                                in_xmms
-                                    .iter()
-                                    .find(|(x, _)| x == xmm)
-                                    .map_or(!sig.entry_xmms.contains(xmm), |(_, v)| omitted.contains(v))
-                            } else {
-                                false
-                            }
-                        } else if let Some(&(_, in_xmms)) = call_ext_info.get(call_id) {
-                            in_xmms
-                                .iter()
-                                .find(|(x, _)| x == xmm)
-                                .map_or(!sig.entry_xmms.contains(xmm), |(_, v)| omitted.contains(v))
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                };
-                if is_omitted {
-                    omitted.insert(dst);
-                    changed = true;
+        }
+    }
+
+    // Propagate `omitted` forward from `omitted_seeds`, excluding `non_omitted`.
+    let mut omitted: BTreeSet<ValueId> = BTreeSet::new();
+    let mut om_work: Vec<ValueId> = Vec::new();
+    for &seed in &omitted_seeds {
+        if !non_omitted.contains(&seed) && omitted.insert(seed) {
+            om_work.push(seed);
+        }
+    }
+    while let Some(u) = om_work.pop() {
+        if let Some(deps) = dependents.get(&u) {
+            for &v in deps {
+                if !non_omitted.contains(&v) && omitted.insert(v) {
+                    om_work.push(v);
                 }
             }
         }
@@ -1211,9 +1252,13 @@ pub fn verify_v2_fast_invariants(
                 if !omitted.contains(&phi.dst) && live_used.contains(&phi.dst) {
                     for &(_, v) in &phi.incoming {
                         if v != phi.dst && omitted.contains(&v) {
+                            let arms: Vec<String> = phi.incoming.iter().map(|&(pb, iv)| {
+                                let is_om = omitted.contains(&iv);
+                                format!("bb{}:v{}{}", pb.0, iv.0, if is_om { "(om)" } else { "" })
+                            }).collect();
                             violations.push(format!(
-                                "omitted_phi_mix: fn={:#x} bb{} phi=v{} has omitted incoming v{} (clobbers_state={})",
-                                func.entry_rip, b.id.0, phi.dst.0, v.0, sig.clobbers_state
+                                "omitted_phi_mix: fn={:#x} bb{} phi=v{} has omitted incoming v{} (clobbers_state={}, arms=[{}])",
+                                func.entry_rip, b.id.0, phi.dst.0, v.0, sig.clobbers_state, arms.join(",")
                             ));
                         }
                     }
@@ -2733,7 +2778,7 @@ fn emit_ir_impl(
                 eprintln!("[V2_INVARIANT_VIOLATION] {v}");
             }
             if opts.verify_invariants {
-                return Err(EmitError::UnsupportedOp(format!(
+                return Err(EmitError::InvariantViolation(format!(
                     "v2 invariant verifier failed ({} violation(s)): {}",
                     viols.len(),
                     viols[0]
@@ -9160,5 +9205,55 @@ Between calls:
             fast_abi::V2FastAbiConfig { max_active_callees: Some(1), ..Default::default() },
         );
         assert_eq!(m_lim.len(), 1);
+    }
+
+    #[test]
+    fn v56_greatest_fixpoint_omitted_phi_cycle_in_irreducible_loop() {
+        // Reproduces KittyToy `0x1404d3b80` (bb3 <-> bb4 whitespace-skipping irreducible loop):
+        // Two mutually recursive Phis carry untouched omitted callee-saved registers (R12..R15,
+        // XMM6..XMM15) around a 2-block cycle before a `call rdx` (`clobbers_state=true`).
+        // Previously, least-fixpoint `compute_omitted_v2_entry_vals` deadlocked on the cycle,
+        // leaving both Phis non-omitted and triggering `omitted_phi_mix`.
+        //
+        // x86_64 machine code:
+        //   00: sub rsp, 0x28
+        //   04: test rcx, rcx
+        //   07: je L_bb4 (+11 -> 0x14)
+        // L_bb3 (0x09):
+        //   09: movzx eax, byte ptr [rcx]
+        //   0c: add rcx, 1
+        //   10: cmp al, 0x09
+        //   12: je L_bb3 (-9 -> 0x09)
+        // L_bb4 (0x14):
+        //   14: cmp al, 0x20
+        //   16: je L_bb3 (-15 -> 0x09)
+        //   18: call rdx
+        //   1a: add rsp, 0x28
+        //   1e: ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xec, 0x28,
+            0x48, 0x85, 0xc9,
+            0x74, 0x0b,
+            0x0f, 0xb6, 0x01,
+            0x48, 0x83, 0xc1, 0x01,
+            0x3c, 0x09,
+            0x74, 0xf5,
+            0x3c, 0x20,
+            0x74, 0xf1,
+            0xff, 0xd2,
+            0x48, 0x83, 0xc4, 0x28,
+            0xc3,
+        ];
+        let mut func = lift_function("v56_irred", 0x140056000, code, &LiftConfig::default()).unwrap();
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let fast_map = fast_abi::build_v2_fast_callees(&[(func.entry_rip, "v56_irred", &func)]);
+        assert!(
+            fast_map.contains_key(&func.entry_rip),
+            "v56_irred must be promoted to _v2fast"
+        );
+        let mut opts = EmitOptions::default();
+        opts.verify_invariants = true;
+        emit_guest_context_function_ir_with_callees(&func, "v56_irred", &opts, false, &fast_map)
+            .expect("irreducible mutually-recursive omitted Phi cycle must pass verify_invariants");
     }
 }

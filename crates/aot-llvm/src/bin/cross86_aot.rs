@@ -624,7 +624,7 @@ fn run() -> Result<(), String> {
     let mut use_v2_ir = false;
     let mut use_v2_native_eh = false;
     let mut v2_max_funcs: Option<usize> = None;
-    let mut v2_verify_invariants = false;
+    let mut v2_verify_invariants = std::env::var("CROSS86_V2_VERIFY_INVARIANTS").map_or(false, |v| !v.is_empty() && v != "0");
     let mut v2_fast_abi_cfg = aot_llvm_v2::V2FastAbiConfig::default();
     let mut v2_exclude_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut tso_max_layer: u8 = 4;
@@ -1843,6 +1843,9 @@ fn run() -> Result<(), String> {
                             }
                         }
                     }
+                }
+                Err(aot_llvm_v2::EmitError::InvariantViolation(msg)) => {
+                    return Err(format!("v2 invariant violation in {sym}: {msg}"));
                 }
                 Err(e) => {
                     let key = format!("v2_emit:{e:?}").chars().take(64).collect::<String>();
@@ -3093,15 +3096,17 @@ fn compile_shard(
                                 &lcfg.rdata_ranges,
                                 ctx.v2_allocators,
                             );
-                            if let Ok((fn_ir, intrs, needs_deopt)) =
-                                aot_llvm_v2::emit_guest_context_function_ir_with_callees(
-                                    &v2_fn,
-                                    &sym,
-                                    eff_eopts,
-                                    true,
-                                    ctx.v2_fast_callees,
-                                )
-                            {
+                            let v2_emit_res = aot_llvm_v2::emit_guest_context_function_ir_with_callees(
+                                &v2_fn,
+                                &sym,
+                                eff_eopts,
+                                true,
+                                ctx.v2_fast_callees,
+                            );
+                            if let Err(aot_llvm_v2::EmitError::InvariantViolation(msg)) = &v2_emit_res {
+                                return Err(format!("v2 invariant violation in {sym}: {msg}"));
+                            }
+                            if let Ok((fn_ir, intrs, needs_deopt)) = v2_emit_res {
                                 if !needs_deopt || ctx.v2_deopt {
                                     ir.push_str(&fn_ir);
                                     ir.push('\n');

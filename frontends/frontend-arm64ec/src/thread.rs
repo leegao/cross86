@@ -1,7 +1,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ops::ControlFlow;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use backend_aarch64::NativeExclusiveState;
 use backend_aarch64::cpuid::{CpuidTable, cross86_cpuid_helper};
@@ -185,6 +185,10 @@ pub struct ThreadState {
     /// out of an AOT deopt frame so `run_until_native` dispatches it immediately
     /// instead of re-executing the faulting guest instruction.
     pub(crate) pending_dispatch_target: Option<DispatchTarget>,
+    /// Checkpoint v56: Lock-free diagnostic fields sampled by `hang_watchdog` (`CROSS86_HANG_DUMP_SECS`).
+    pub(crate) diag_aot_entry_va: AtomicU64,
+    pub(crate) diag_last_deopt_rva: AtomicU64,
+    pub(crate) diag_aot_calls: AtomicU64,
 }
 
 impl ThreadState {
@@ -211,6 +215,9 @@ impl ThreadState {
             aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor::EMPTY; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
             aot_deopt_depth: 0,
             pending_dispatch_target: None,
+            diag_aot_entry_va: AtomicU64::new(0),
+            diag_last_deopt_rva: AtomicU64::new(0),
+            diag_aot_calls: AtomicU64::new(0),
         }
     }
 

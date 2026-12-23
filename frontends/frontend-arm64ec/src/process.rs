@@ -303,6 +303,42 @@ impl Process {
         ThreadRemoval::Removed
     }
 
+    pub(crate) fn is_terminating(&self) -> bool {
+        self.terminating.load(Ordering::Acquire)
+    }
+
+    /// Checkpoint v56: Captures a lock-bounded diagnostic snapshot of all registered
+    /// guest threads for `hang_watchdog`. Holding `self.threads` guarantees every
+    /// `ThreadState` pointer remains valid for the duration of the copy.
+    pub(crate) fn snapshot_threads(&self) -> Vec<ThreadDiagnosticSnapshot> {
+        let threads = self.threads.lock();
+        let mut out = Vec::with_capacity(threads.len());
+        for t in threads.iter() {
+            if t.state == 0 {
+                continue;
+            }
+            let ts = t.state as *const crate::thread::ThreadState;
+            let (guest_rip, aot_entry_va, last_deopt_rva, aot_calls, deopt_depth) = unsafe {
+                (
+                    core::ptr::read_volatile(core::ptr::addr_of!((&*core::ptr::addr_of!((*ts).context)).rip)),
+                    (*core::ptr::addr_of!((*ts).diag_aot_entry_va)).load(Ordering::Relaxed),
+                    (*core::ptr::addr_of!((*ts).diag_last_deopt_rva)).load(Ordering::Relaxed),
+                    (*core::ptr::addr_of!((*ts).diag_aot_calls)).load(Ordering::Relaxed),
+                    core::ptr::read_volatile(core::ptr::addr_of!((*ts).aot_deopt_depth)),
+                )
+            };
+            out.push(ThreadDiagnosticSnapshot {
+                tid: t.id,
+                guest_rip,
+                aot_entry_va,
+                last_deopt_rva,
+                aot_calls,
+                deopt_depth,
+            });
+        }
+        out
+    }
+
     pub fn begin_termination(&self) {
         let _threads = self.threads.lock();
         self.terminating.store(true, Ordering::Release);
@@ -467,4 +503,13 @@ mod tests {
         );
         assert_eq!(block_budget_for_platform(false), BlockBudget::DEFAULT);
     }
+}
+
+pub(crate) struct ThreadDiagnosticSnapshot {
+    pub(crate) tid: usize,
+    pub(crate) guest_rip: u64,
+    pub(crate) aot_entry_va: u64,
+    pub(crate) last_deopt_rva: u64,
+    pub(crate) aot_calls: u64,
+    pub(crate) deopt_depth: usize,
 }
