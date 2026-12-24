@@ -2199,29 +2199,125 @@ pub fn compute_whole_program_param_private_masks(
 /// Decoupling escape analysis from `fastcc` register-budget pruning prevents large
 /// non-escaping callees from poisoning their callers' private stack frames with strict
 /// `dmb ish` barriers on every local stack slot.
+#[inline]
+fn gpr_bit(g: Gpr) -> u16 {
+    1u16 << (g as u8)
+}
+
+#[inline]
+fn xmm_bit(x: Xmm) -> u16 {
+    1u16 << x.0
+}
+
+#[inline]
+fn gpr_set_mask(set: &BTreeSet<Gpr>) -> u16 {
+    let mut m = 0u16;
+    for &g in set {
+        m |= gpr_bit(g);
+    }
+    m
+}
+
+#[inline]
+fn xmm_set_mask(set: &BTreeSet<Xmm>) -> u16 {
+    let mut m = 0u16;
+    for &x in set {
+        m |= xmm_bit(x);
+    }
+    m
+}
+
+#[inline]
+fn gpr_slice_mask(slice: &[Gpr]) -> u16 {
+    let mut m = 0u16;
+    for &g in slice {
+        m |= gpr_bit(g);
+    }
+    m
+}
+
+#[inline]
+fn xmm_slice_mask(slice: &[Xmm]) -> u16 {
+    let mut m = 0u16;
+    for &x in slice {
+        m |= xmm_bit(x);
+    }
+    m
+}
+
+fn mask_to_gpr_vec(mask: u16) -> Vec<Gpr> {
+    let mut out = Vec::with_capacity(mask.count_ones() as usize);
+    for g in Gpr::ALL {
+        if (mask & gpr_bit(g)) != 0 {
+            out.push(g);
+        }
+    }
+    out
+}
+
+fn mask_to_xmm_vec(mask: u16) -> Vec<Xmm> {
+    let mut out = Vec::with_capacity(mask.count_ones() as usize);
+    for x in Xmm::ALL {
+        if (mask & xmm_bit(x)) != 0 {
+            out.push(x);
+        }
+    }
+    out
+}
+
+fn mask_to_gpr_set(mask: u16) -> BTreeSet<Gpr> {
+    let mut out = BTreeSet::new();
+    for g in Gpr::ALL {
+        if (mask & gpr_bit(g)) != 0 {
+            out.insert(g);
+        }
+    }
+    out
+}
+
 pub fn compute_whole_program_no_escape_gprs(
     summaries: &BTreeMap<u64, FnSummary>,
     inline_memop_targets: &BTreeSet<u64>,
 ) -> BTreeMap<u64, u16> {
-    let mut mod_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
-    let mut need_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
-    let mut escape_gprs: BTreeMap<u64, u16> = BTreeMap::new();
-
+    // Checkpoint v60 (Unknown #189): Dense-index u16-bitmask fixpoint replaces
+    // BTreeMap<u64, BTreeSet<Gpr>> heap churn across 50k+ function binaries (KittyToy).
+    let n = summaries.len();
+    let mut vas: Vec<u64> = Vec::with_capacity(n);
+    let mut va_to_idx: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(n);
+    let mut sum_refs: Vec<&FnSummary> = Vec::with_capacity(n);
     for (&va, s) in summaries {
-        let mut mg = s.local_mod_gprs.clone();
-        let mut ng = s.local_need_gprs.clone();
+        let idx = vas.len();
+        vas.push(va);
+        va_to_idx.insert(va, idx);
+        sum_refs.push(s);
+    }
+
+    let mut mod_gprs: Vec<u16> = vec![0; n];
+    let mut need_gprs: Vec<u16> = vec![0; n];
+    let mut escape_gprs: Vec<u16> = vec![0; n];
+
+    let mut ret_gpr_deps: Vec<Vec<(usize, u16)>> = Vec::with_capacity(n);
+    let mut call_gpr_deps: Vec<Vec<(usize, u16, u16)>> = Vec::with_capacity(n);
+    let mut call_esc_deps: Vec<Vec<(usize, u16, u16)>> = Vec::with_capacity(n);
+    let mut ret_esc_deps: Vec<Vec<(usize, u16, u16, u16)>> = Vec::with_capacity(n);
+
+    for (i, s) in sum_refs.iter().enumerate() {
+        let mut mg = gpr_set_mask(&s.local_mod_gprs);
+        let mut ng = gpr_set_mask(&s.local_need_gprs);
         let mut eg = s.local_escape_gprs;
+
         for &tva in &s.direct_callees {
-            if !summaries.contains_key(&tva) {
+            if !va_to_idx.contains_key(&tva) {
                 if inline_memop_targets.contains(&tva) {
                     for &(g, dep_va) in &s.ret_gpr_call_deps {
                         if dep_va == tva && g == Gpr::Rax {
-                            mg.insert(g);
+                            mg |= gpr_bit(g);
                         }
                     }
                     for &(dep_va, cg, ref src_gprs) in &s.call_gpr_sources {
                         if dep_va == tva && matches!(cg, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
-                            ng.extend(src_gprs.iter().copied());
+                            ng |= gpr_slice_mask(src_gprs);
                         }
                     }
                     for &(dep_va, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
@@ -2235,12 +2331,12 @@ pub fn compute_whole_program_no_escape_gprs(
                 } else {
                     for &(g, dep_va) in &s.ret_gpr_call_deps {
                         if dep_va == tva {
-                            mg.insert(g);
+                            mg |= gpr_bit(g);
                         }
                     }
                     for &(dep_va, _, ref src_gprs) in &s.call_gpr_sources {
                         if dep_va == tva {
-                            ng.extend(src_gprs.iter().copied());
+                            ng |= gpr_slice_mask(src_gprs);
                         }
                     }
                     for &(dep_va, _, caller_mask) in &s.call_escape_deps {
@@ -2256,71 +2352,102 @@ pub fn compute_whole_program_no_escape_gprs(
                 }
             }
         }
-        mod_gprs.insert(va, mg);
-        need_gprs.insert(va, ng);
-        escape_gprs.insert(va, eg);
+        mod_gprs[i] = mg;
+        need_gprs[i] = ng;
+        escape_gprs[i] = eg;
+
+        let mut rg = Vec::new();
+        for &(g, tva) in &s.ret_gpr_call_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                rg.push((ti, gpr_bit(g)));
+            }
+        }
+        ret_gpr_deps.push(rg);
+
+        let mut cg_v = Vec::new();
+        for (tva, cg, src_gprs) in &s.call_gpr_sources {
+            if let Some(&ti) = va_to_idx.get(tva) {
+                let sm = gpr_slice_mask(src_gprs);
+                if sm != 0 {
+                    cg_v.push((ti, gpr_bit(*cg), sm));
+                }
+            }
+        }
+        call_gpr_deps.push(cg_v);
+
+        let mut ce_v = Vec::new();
+        for &(tva, cg, caller_mask) in &s.call_escape_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                if caller_mask != 0 {
+                    ce_v.push((ti, gpr_bit(cg), caller_mask));
+                }
+            }
+        }
+        call_esc_deps.push(ce_v);
+
+        let mut re_v = Vec::new();
+        for &(tva, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                if caller_mask != 0 {
+                    let arg_bit = opt_arg_g.map_or(0u16, gpr_bit);
+                    re_v.push((ti, gpr_bit(out_g), arg_bit, caller_mask));
+                }
+            }
+        }
+        ret_esc_deps.push(re_v);
     }
 
     let mut changed = true;
     while changed {
         changed = false;
-        for (&va, s) in summaries {
-            let mut add_mg = Vec::new();
-            for &(g, tva) in &s.ret_gpr_call_deps {
-                if summaries.contains_key(&tva)
-                    && mod_gprs[&tva].contains(&g)
-                    && !mod_gprs[&va].contains(&g)
-                {
-                    add_mg.push(g);
+        for i in 0..n {
+            let mut mg = mod_gprs[i];
+            for &(ti, gbit) in &ret_gpr_deps[i] {
+                if (mod_gprs[ti] & gbit) != 0 {
+                    mg |= gbit;
                 }
             }
-            if !add_mg.is_empty() {
-                mod_gprs.get_mut(&va).unwrap().extend(add_mg);
+            if mg != mod_gprs[i] {
+                mod_gprs[i] = mg;
                 changed = true;
             }
-            let mut add_ng = Vec::new();
-            for &(tva, cg, ref src_gprs) in &s.call_gpr_sources {
-                if summaries.contains_key(&tva) && need_gprs[&tva].contains(&cg) {
-                    for &g in src_gprs {
-                        if !need_gprs[&va].contains(&g) {
-                            add_ng.push(g);
-                        }
-                    }
+
+            let mut ng = need_gprs[i];
+            for &(ti, cg_bit, src_mask) in &call_gpr_deps[i] {
+                if (need_gprs[ti] & cg_bit) != 0 {
+                    ng |= src_mask;
                 }
             }
-            if !add_ng.is_empty() {
-                need_gprs.get_mut(&va).unwrap().extend(add_ng);
+            if ng != need_gprs[i] {
+                need_gprs[i] = ng;
                 changed = true;
             }
-            let mut add_eg = 0u16;
-            for &(tva, cg, caller_mask) in &s.call_escape_deps {
-                if summaries.contains_key(&tva)
-                    && (escape_gprs[&tva] & (1u16 << (cg as u8))) != 0
-                {
-                    add_eg |= caller_mask;
+
+            let mut eg = escape_gprs[i];
+            for &(ti, cg_bit, caller_mask) in &call_esc_deps[i] {
+                if (escape_gprs[ti] & cg_bit) != 0 {
+                    eg |= caller_mask;
                 }
             }
-            for &(tva, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
-                if summaries.contains_key(&tva)
-                    && mod_gprs[&tva].contains(&out_g)
-                    && opt_arg_g.map_or(true, |ag| need_gprs[&tva].contains(&ag))
+            for &(ti, out_bit, arg_bit, caller_mask) in &ret_esc_deps[i] {
+                if (mod_gprs[ti] & out_bit) != 0
+                    && (arg_bit == 0 || (need_gprs[ti] & arg_bit) != 0)
                 {
-                    add_eg |= caller_mask;
+                    eg |= caller_mask;
                 }
             }
-            let cur_eg = escape_gprs[&va];
-            if (cur_eg | add_eg) != cur_eg {
-                escape_gprs.insert(va, cur_eg | add_eg);
+            if eg != escape_gprs[i] {
+                escape_gprs[i] = eg;
                 changed = true;
             }
         }
     }
 
     let mut result: BTreeMap<u64, u16> = BTreeMap::new();
-    for (&va, &eg) in &escape_gprs {
-        let no_esc = !eg;
+    for i in 0..n {
+        let no_esc = !escape_gprs[i];
         if no_esc != 0 {
-            result.insert(va, no_esc);
+            result.insert(vas[i], no_esc);
         }
     }
     for &va in inline_memop_targets {
@@ -2389,394 +2516,569 @@ pub fn build_v2_fast_callees_with_config(
     compute_param_aligns: bool,
     abi_cfg: V2FastAbiConfig,
 ) -> (BTreeMap<u64, V2FastCallee>, V2FastStats) {
+    // Checkpoint v60 (Unknown #189): Dense-index u16-bitmask fixpoint replaces nested
+    // BTreeMap<u64, BTreeSet<Gpr/Xmm>> rebuilds across 50k+ function binaries (KittyToy).
     let mut stats = V2FastStats::default();
-    let mut active: BTreeSet<u64> = BTreeSet::new();
+    let n = summaries.len();
+    let mut vas: Vec<u64> = Vec::with_capacity(n);
+    let mut va_to_idx: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(n);
+    let mut sum_refs: Vec<&FnSummary> = Vec::with_capacity(n);
+    let mut is_active: Vec<bool> = vec![false; n];
     for (&va, s) in &summaries {
-        // Unknown #164: A `_v2fast` callee CANNOT emit `@__c86_deopt_exit`. `_v2fast`
-        // callsites elide the guest return-address push (`[rsp]`) and omit LLVM
-        // `"deopt"` operand bundles; if a `_v2fast` callee deopts, outer `_v2fast`
-        // frames are unwound without register reconstruction and `[rsp]` holds stale
-        // garbage when the JIT executes `retq`.
+        let idx = vas.len();
+        vas.push(va);
+        va_to_idx.insert(va, idx);
+        sum_refs.push(s);
         if s.has_deopt {
             stats.record_reject(V2FastRejectReason::HasDeopt);
         } else if !abi_cfg.allow_tail_jump && !s.tail_jump_callees.is_empty() {
             stats.record_reject(V2FastRejectReason::HasTailJump);
         } else {
-            active.insert(va);
+            is_active[idx] = true;
         }
     }
 
-    loop {
-        // Checkpoint v50 (P1.1 Part 2B): Prune any active function with a direct TailJump
-        // whose target is not active or is cross-page (to fixpoint before register propagation).
-        loop {
-            let mut tj_prune: Vec<u64> = Vec::new();
-            for &va in &active {
-                let s = &summaries[&va];
-                if s.tail_jump_callees.iter().any(|tva| {
-                    !active.contains(tva)
-                        || !is_same_guest_page_span(
-                            (s.guest_page_start, s.guest_page_end),
-                            (summaries[tva].guest_page_start, summaries[tva].guest_page_end),
-                        )
-                }) {
-                    tj_prune.push(va);
+    struct DenseFnData {
+        local_ns: bool,
+        local_cs: bool,
+        local_mg: u16,
+        local_mx: u16,
+        local_ng: u16,
+        local_nx: u16,
+        local_eg: u16,
+        prologue_g: u16,
+        prologue_x: u16,
+        ext_ns: bool,
+        ext_cs: bool,
+        ext_mg: u16,
+        ext_mx: u16,
+        ext_ng: u16,
+        ext_nx: u16,
+        ext_eg: u16,
+        direct_callees: Vec<(usize, bool, bool, u16, u16, u16, u16, u16)>,
+        tail_callees: Vec<(Option<usize>, bool)>,
+        ret_gpr_deps: Vec<(usize, u16)>,
+        ret_xmm_deps: Vec<(usize, u16)>,
+        call_gpr_deps: Vec<(usize, u16, u16)>,
+        call_gpr_non_pt: Vec<(usize, bool, u16)>,
+        call_xmm_deps: Vec<(usize, u16, u16)>,
+        call_xmm_non_pt: Vec<(usize, bool, u16)>,
+        ret_out_gpr: Vec<(u16, u16)>,
+        tail_out_gpr: Vec<(u16, u16)>,
+        ret_out_xmm: Vec<(u16, u16)>,
+        tail_out_xmm: Vec<(u16, u16)>,
+        call_esc_deps: Vec<(usize, u16, u16)>,
+        ret_esc_deps: Vec<(usize, u16, u16, u16)>,
+    }
+
+    let mut dense: Vec<DenseFnData> = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = sum_refs[i];
+        let mut ext_ns = false;
+        let mut ext_cs = false;
+        let mut ext_mg = 0u16;
+        let mut ext_mx = 0u16;
+        let mut ext_ng = 0u16;
+        let mut ext_nx = 0u16;
+        let mut ext_eg = 0u16;
+        let mut direct_callees = Vec::new();
+
+        for &tva in &s.direct_callees {
+            let is_memop = inline_memop_targets.contains(&tva);
+            let mut fb_mg = 0u16;
+            let mut fb_mx = 0u16;
+            let mut fb_ng = 0u16;
+            let mut fb_nx = 0u16;
+            let mut fb_eg = 0u16;
+            if is_memop {
+                for (dep_va, g, srcs) in &s.call_gpr_sources {
+                    if *dep_va == tva && matches!(g, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
+                        fb_ng |= gpr_slice_mask(srcs);
+                    }
                 }
-            }
-            if tj_prune.is_empty() {
-                break;
-            }
-            for va in tj_prune {
-                active.remove(&va);
-                stats.record_reject(V2FastRejectReason::HasTailJump);
-            }
-        }
-
-        // Compute monotone fixpoint of (needs_state, mod_gprs, mod_xmms, need_gprs, need_xmms)
-        // for the current `active` candidate set.
-        let mut needs_state: BTreeMap<u64, bool> = BTreeMap::new();
-        let mut clobbers_state: BTreeMap<u64, bool> = BTreeMap::new();
-        let mut mod_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
-        let mut mod_xmms: BTreeMap<u64, BTreeSet<Xmm>> = BTreeMap::new();
-        let mut need_gprs: BTreeMap<u64, BTreeSet<Gpr>> = BTreeMap::new();
-        let mut need_xmms: BTreeMap<u64, BTreeSet<Xmm>> = BTreeMap::new();
-        let mut escape_gprs: BTreeMap<u64, u16> = BTreeMap::new();
-
-        for &va in &active {
-            let s = &summaries[&va];
-            let mut ns = s.local_needs_state;
-            let mut cs = s.local_clobbers_state;
-            let mut mg = s.local_mod_gprs.clone();
-            let mut mx = s.local_mod_xmms.clone();
-            let mut ng = s.local_need_gprs.clone();
-            let mut nx = s.local_need_xmms.clone();
-            let mut eg = s.local_escape_gprs;
-            for &tva in &s.direct_callees {
-                if !active.contains(&tva) {
-                    if inline_memop_targets.contains(&tva) {
-                        // Unknown #153: Freestanding `@__c86_inline_{memcpy,memset,memmove}`
-                        // does not need/clobber `%state`, reads `(Rcx, Rdx, R8)`, preserves
-                        // all GPRs except `Rax` and all XMMs, and never escapes pointer args.
-                        for (dep_va, g, srcs) in &s.call_gpr_sources {
-                            if *dep_va == tva && matches!(g, Gpr::Rcx | Gpr::Rdx | Gpr::R8) {
-                                ng.extend(srcs.iter().copied());
-                            }
-                        }
-                        for &(g, dep_va) in &s.ret_gpr_call_deps {
-                            if dep_va == tva && g == Gpr::Rax {
-                                mg.insert(g);
-                            }
-                        }
-                        for &(dep_va, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
-                            if dep_va == tva && out_g == Gpr::Rax && opt_arg_g.map_or(true, |ag| ag == Gpr::Rcx) {
-                                eg |= caller_mask;
-                            }
-                        }
-                    } else {
-                        // Fallback to `@__c86_ext_call`: needs & clobbers `%state` and all entry regs.
-                        ns = true;
-                        cs = true;
-                        for (dep_va, _, srcs) in &s.call_gpr_non_passthrough_sources {
-                            if *dep_va == tva {
-                                ng.extend(srcs.iter().copied());
-                            }
-                        }
-                        // Checkpoint v50 (P1.1 Part 2A): Untouched EntryXmm(x) passthroughs remain
-                        // live in `%state`; only pull non-passthrough XMM args into `need_xmms`.
-                        for (dep_va, _, srcs) in &s.call_xmm_non_passthrough_sources {
-                            if *dep_va == tva {
-                                nx.extend(srcs.iter().copied());
-                            }
-                        }
-                        for &(g, dep_va) in &s.ret_gpr_call_deps {
-                            if dep_va == tva {
-                                mg.insert(g);
-                            }
-                        }
-                        for &(x, dep_va) in &s.ret_xmm_call_deps {
-                            if dep_va == tva {
-                                mx.insert(x);
-                            }
-                        }
-                        for &(dep_va, _, caller_mask) in &s.call_escape_deps {
-                            if dep_va == tva {
-                                eg |= caller_mask;
-                            }
-                        }
-                        for &(dep_va, _, _, caller_mask) in &s.ret_escape_deps {
-                            if dep_va == tva {
-                                eg |= caller_mask;
-                            }
-                        }
+                for &(g, dep_va) in &s.ret_gpr_call_deps {
+                    if dep_va == tva && g == Gpr::Rax {
+                        fb_mg |= gpr_bit(g);
+                    }
+                }
+                for &(dep_va, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+                    if dep_va == tva
+                        && out_g == Gpr::Rax
+                        && opt_arg_g.map_or(true, |ag| ag == Gpr::Rcx)
+                    {
+                        fb_eg |= caller_mask;
+                    }
+                }
+            } else {
+                for (dep_va, _, srcs) in &s.call_gpr_non_passthrough_sources {
+                    if *dep_va == tva {
+                        fb_ng |= gpr_slice_mask(srcs);
+                    }
+                }
+                for (dep_va, _, srcs) in &s.call_xmm_non_passthrough_sources {
+                    if *dep_va == tva {
+                        fb_nx |= xmm_slice_mask(srcs);
+                    }
+                }
+                for &(g, dep_va) in &s.ret_gpr_call_deps {
+                    if dep_va == tva {
+                        fb_mg |= gpr_bit(g);
+                    }
+                }
+                for &(x, dep_va) in &s.ret_xmm_call_deps {
+                    if dep_va == tva {
+                        fb_mx |= xmm_bit(x);
+                    }
+                }
+                for &(dep_va, _, caller_mask) in &s.call_escape_deps {
+                    if dep_va == tva {
+                        fb_eg |= caller_mask;
+                    }
+                }
+                for &(dep_va, _, _, caller_mask) in &s.ret_escape_deps {
+                    if dep_va == tva {
+                        fb_eg |= caller_mask;
                     }
                 }
             }
-            if cs {
-                ng.extend(s.prologue_saved_gprs.iter().copied());
-                nx.extend(s.prologue_saved_xmms.iter().copied());
+
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                let ts = sum_refs[ti];
+                let cross_page = !is_same_guest_page_span(
+                    (s.guest_page_start, s.guest_page_end),
+                    (ts.guest_page_start, ts.guest_page_end),
+                );
+                direct_callees.push((ti, is_memop, cross_page, fb_mg, fb_mx, fb_ng, fb_nx, fb_eg));
+            } else {
+                if !is_memop {
+                    ext_ns = true;
+                    ext_cs = true;
+                }
+                ext_mg |= fb_mg;
+                ext_mx |= fb_mx;
+                ext_ng |= fb_ng;
+                ext_nx |= fb_nx;
+                ext_eg |= fb_eg;
             }
-            needs_state.insert(va, ns);
-            clobbers_state.insert(va, cs);
-            mod_gprs.insert(va, mg);
-            mod_xmms.insert(va, mx);
-            need_gprs.insert(va, ng);
-            need_xmms.insert(va, nx);
-            escape_gprs.insert(va, eg);
+        }
+
+        let mut tail_callees = Vec::with_capacity(s.tail_jump_callees.len());
+        for &tva in &s.tail_jump_callees {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                let ts = sum_refs[ti];
+                let same_page = is_same_guest_page_span(
+                    (s.guest_page_start, s.guest_page_end),
+                    (ts.guest_page_start, ts.guest_page_end),
+                );
+                tail_callees.push((Some(ti), same_page));
+            } else {
+                tail_callees.push((None, false));
+            }
+        }
+
+        let mut ret_gpr_deps = Vec::new();
+        for &(g, tva) in &s.ret_gpr_call_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                ret_gpr_deps.push((ti, gpr_bit(g)));
+            }
+        }
+        let mut ret_xmm_deps = Vec::new();
+        for &(x, tva) in &s.ret_xmm_call_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                ret_xmm_deps.push((ti, xmm_bit(x)));
+            }
+        }
+        let mut call_gpr_deps = Vec::new();
+        for (tva, g, srcs) in &s.call_gpr_sources {
+            if let Some(&ti) = va_to_idx.get(tva) {
+                let sm = gpr_slice_mask(srcs);
+                if sm != 0 {
+                    call_gpr_deps.push((ti, gpr_bit(*g), sm));
+                }
+            }
+        }
+        let mut call_gpr_non_pt = Vec::new();
+        for (tva, _, srcs) in &s.call_gpr_non_passthrough_sources {
+            if let Some(&ti) = va_to_idx.get(tva) {
+                let sm = gpr_slice_mask(srcs);
+                if sm != 0 {
+                    let ts = sum_refs[ti];
+                    let cross_page = !is_same_guest_page_span(
+                        (s.guest_page_start, s.guest_page_end),
+                        (ts.guest_page_start, ts.guest_page_end),
+                    );
+                    call_gpr_non_pt.push((ti, cross_page, sm));
+                }
+            }
+        }
+        let mut call_xmm_deps = Vec::new();
+        for (tva, x, srcs) in &s.call_xmm_sources {
+            if let Some(&ti) = va_to_idx.get(tva) {
+                let sm = xmm_slice_mask(srcs);
+                if sm != 0 {
+                    call_xmm_deps.push((ti, xmm_bit(*x), sm));
+                }
+            }
+        }
+        let mut call_xmm_non_pt = Vec::new();
+        for (tva, _, srcs) in &s.call_xmm_non_passthrough_sources {
+            if let Some(&ti) = va_to_idx.get(tva) {
+                let sm = xmm_slice_mask(srcs);
+                if sm != 0 {
+                    let ts = sum_refs[ti];
+                    let cross_page = !is_same_guest_page_span(
+                        (s.guest_page_start, s.guest_page_end),
+                        (ts.guest_page_start, ts.guest_page_end),
+                    );
+                    call_xmm_non_pt.push((ti, cross_page, sm));
+                }
+            }
+        }
+        let ret_out_gpr: Vec<(u16, u16)> = s
+            .ret_out_gpr_sources
+            .iter()
+            .filter_map(|(g, srcs)| {
+                let sm = gpr_slice_mask(srcs);
+                if sm != 0 { Some((gpr_bit(*g), sm)) } else { None }
+            })
+            .collect();
+        let tail_out_gpr: Vec<(u16, u16)> = s
+            .tail_out_gpr_sources
+            .iter()
+            .filter_map(|(g, srcs)| {
+                let sm = gpr_slice_mask(srcs);
+                if sm != 0 { Some((gpr_bit(*g), sm)) } else { None }
+            })
+            .collect();
+        let ret_out_xmm: Vec<(u16, u16)> = s
+            .ret_out_xmm_sources
+            .iter()
+            .filter_map(|(x, srcs)| {
+                let sm = xmm_slice_mask(srcs);
+                if sm != 0 { Some((xmm_bit(*x), sm)) } else { None }
+            })
+            .collect();
+        let tail_out_xmm: Vec<(u16, u16)> = s
+            .tail_out_xmm_sources
+            .iter()
+            .filter_map(|(x, srcs)| {
+                let sm = xmm_slice_mask(srcs);
+                if sm != 0 { Some((xmm_bit(*x), sm)) } else { None }
+            })
+            .collect();
+        let mut call_esc_deps = Vec::new();
+        for &(tva, cg, caller_mask) in &s.call_escape_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                if caller_mask != 0 {
+                    call_esc_deps.push((ti, gpr_bit(cg), caller_mask));
+                }
+            }
+        }
+        let mut ret_esc_deps = Vec::new();
+        for &(tva, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
+            if let Some(&ti) = va_to_idx.get(&tva) {
+                if caller_mask != 0 {
+                    ret_esc_deps.push((ti, gpr_bit(out_g), opt_arg_g.map_or(0u16, gpr_bit), caller_mask));
+                }
+            }
+        }
+
+        dense.push(DenseFnData {
+            local_ns: s.local_needs_state,
+            local_cs: s.local_clobbers_state,
+            local_mg: gpr_set_mask(&s.local_mod_gprs),
+            local_mx: xmm_set_mask(&s.local_mod_xmms),
+            local_ng: gpr_set_mask(&s.local_need_gprs),
+            local_nx: xmm_set_mask(&s.local_need_xmms),
+            local_eg: s.local_escape_gprs,
+            prologue_g: gpr_set_mask(&s.prologue_saved_gprs),
+            prologue_x: xmm_set_mask(&s.prologue_saved_xmms),
+            ext_ns,
+            ext_cs,
+            ext_mg,
+            ext_mx,
+            ext_ng,
+            ext_nx,
+            ext_eg,
+            direct_callees,
+            tail_callees,
+            ret_gpr_deps,
+            ret_xmm_deps,
+            call_gpr_deps,
+            call_gpr_non_pt,
+            call_xmm_deps,
+            call_xmm_non_pt,
+            ret_out_gpr,
+            tail_out_gpr,
+            ret_out_xmm,
+            tail_out_xmm,
+            call_esc_deps,
+            ret_esc_deps,
+        });
+    }
+
+    let mut needs_state: Vec<bool> = vec![false; n];
+    let mut clobbers_state: Vec<bool> = vec![false; n];
+    let mut mod_gprs: Vec<u16> = vec![0; n];
+    let mut mod_xmms: Vec<u16> = vec![0; n];
+    let mut need_gprs: Vec<u16> = vec![0; n];
+    let mut need_xmms: Vec<u16> = vec![0; n];
+    let mut escape_gprs: Vec<u16> = vec![0; n];
+    let mut active_list: Vec<usize> = Vec::with_capacity(n);
+
+    loop {
+        loop {
+            let mut pruned_any = false;
+            for i in 0..n {
+                if !is_active[i] {
+                    continue;
+                }
+                if dense[i]
+                    .tail_callees
+                    .iter()
+                    .any(|&(opt_ti, same_page)| !same_page || opt_ti.map_or(true, |ti| !is_active[ti]))
+                {
+                    is_active[i] = false;
+                    stats.record_reject(V2FastRejectReason::HasTailJump);
+                    pruned_any = true;
+                }
+            }
+            if !pruned_any {
+                break;
+            }
+        }
+
+        active_list.clear();
+        for i in 0..n {
+            if !is_active[i] {
+                continue;
+            }
+            active_list.push(i);
+            let d = &dense[i];
+            let mut ns = d.local_ns || d.ext_ns;
+            let mut cs = d.local_cs || d.ext_cs;
+            let mut mg = d.local_mg | d.ext_mg;
+            let mut mx = d.local_mx | d.ext_mx;
+            let mut ng = d.local_ng | d.ext_ng;
+            let mut nx = d.local_nx | d.ext_nx;
+            let mut eg = d.local_eg | d.ext_eg;
+            for &(ti, is_memop, _cross_page, fb_mg, fb_mx, fb_ng, fb_nx, fb_eg) in &d.direct_callees {
+                if !is_active[ti] {
+                    if !is_memop {
+                        ns = true;
+                        cs = true;
+                    }
+                    mg |= fb_mg;
+                    mx |= fb_mx;
+                    ng |= fb_ng;
+                    nx |= fb_nx;
+                    eg |= fb_eg;
+                }
+            }
+            if cs {
+                ng |= d.prologue_g;
+                nx |= d.prologue_x;
+            }
+            needs_state[i] = ns;
+            clobbers_state[i] = cs;
+            mod_gprs[i] = mg;
+            mod_xmms[i] = mx;
+            need_gprs[i] = ng;
+            need_xmms[i] = nx;
+            escape_gprs[i] = eg;
         }
 
         let mut changed = true;
         while changed {
             changed = false;
-            for &va in &active {
-                let s = &summaries[&va];
-                // Propagate needs_state and clobbers_state
-                let mut ns = needs_state[&va];
-                let mut cs = clobbers_state[&va];
-                for &tva in &s.direct_callees {
-                    if active.contains(&tva) {
-                        if needs_state[&tva] { ns = true; }
-                        if clobbers_state[&tva] { cs = true; }
-                        let ts = &summaries[&tva];
-                        if !is_same_guest_page_span(
-                            (s.guest_page_start, s.guest_page_end),
-                            (ts.guest_page_start, ts.guest_page_end),
-                        ) {
-                            // Unknown #133C: cross-page _v2fast calls emit a lightweight
-                            // runtime smc_epoch guard with a cold @__c86_ext_call fallback.
-                            ns = true;
-                            cs = true;
+            for &i in &active_list {
+                let d = &dense[i];
+                let mut ns = needs_state[i];
+                let mut cs = clobbers_state[i];
+                for &(ti, _is_memop, cross_page, ..) in &d.direct_callees {
+                    if is_active[ti] {
+                        ns |= needs_state[ti] | cross_page;
+                        cs |= clobbers_state[ti] | cross_page;
+                    }
+                }
+                for &(opt_ti, _) in &d.tail_callees {
+                    if let Some(ti) = opt_ti {
+                        if is_active[ti] {
+                            ns |= needs_state[ti];
+                            cs |= clobbers_state[ti];
                         }
                     }
                 }
-                for &tva in &s.tail_jump_callees {
-                    if active.contains(&tva) {
-                        if needs_state[&tva] { ns = true; }
-                        if clobbers_state[&tva] { cs = true; }
-                    }
-                }
-                if ns && !needs_state[&va] {
-                    needs_state.insert(va, true);
+                if ns != needs_state[i] {
+                    needs_state[i] = ns;
                     changed = true;
                 }
-                if cs && !clobbers_state[&va] {
-                    clobbers_state.insert(va, true);
+                if cs != clobbers_state[i] {
+                    clobbers_state[i] = cs;
                     changed = true;
                 }
-                if clobbers_state[&va] {
-                    let ng_set = need_gprs.get_mut(&va).unwrap();
-                    for &g in &s.prologue_saved_gprs {
-                        if ng_set.insert(g) {
-                            changed = true;
-                        }
-                    }
-                    let nx_set = need_xmms.get_mut(&va).unwrap();
-                    for &x in &s.prologue_saved_xmms {
-                        if nx_set.insert(x) {
-                            changed = true;
-                        }
+
+                let mut mg = mod_gprs[i];
+                for &(ti, gbit) in &d.ret_gpr_deps {
+                    if is_active[ti] && (mod_gprs[ti] & gbit) != 0 {
+                        mg |= gbit;
                     }
                 }
-                // Propagate mod_gprs / mod_xmms from callees
-                let mut add_mg = Vec::new();
-                for &(g, tva) in &s.ret_gpr_call_deps {
-                    if active.contains(&tva) && mod_gprs[&tva].contains(&g) && !mod_gprs[&va].contains(&g) {
-                        add_mg.push(g);
-                    }
-                }
-                for &tva in &s.tail_jump_callees {
-                    if active.contains(&tva) {
-                        for &g in &mod_gprs[&tva] {
-                            if !mod_gprs[&va].contains(&g) {
-                                add_mg.push(g);
-                            }
+                for &(opt_ti, _) in &d.tail_callees {
+                    if let Some(ti) = opt_ti {
+                        if is_active[ti] {
+                            mg |= mod_gprs[ti];
                         }
                     }
                 }
-                if !add_mg.is_empty() {
-                    mod_gprs.get_mut(&va).unwrap().extend(add_mg);
+                if mg != mod_gprs[i] {
+                    mod_gprs[i] = mg;
                     changed = true;
                 }
-                let mut add_mx = Vec::new();
-                for &(x, tva) in &s.ret_xmm_call_deps {
-                    if active.contains(&tva) && mod_xmms[&tva].contains(&x) && !mod_xmms[&va].contains(&x) {
-                        add_mx.push(x);
+
+                let mut mx = mod_xmms[i];
+                for &(ti, xbit) in &d.ret_xmm_deps {
+                    if is_active[ti] && (mod_xmms[ti] & xbit) != 0 {
+                        mx |= xbit;
                     }
                 }
-                for &tva in &s.tail_jump_callees {
-                    if active.contains(&tva) {
-                        for &x in &mod_xmms[&tva] {
-                            if !mod_xmms[&va].contains(&x) {
-                                add_mx.push(x);
-                            }
+                for &(opt_ti, _) in &d.tail_callees {
+                    if let Some(ti) = opt_ti {
+                        if is_active[ti] {
+                            mx |= mod_xmms[ti];
                         }
                     }
                 }
-                if !add_mx.is_empty() {
-                    mod_xmms.get_mut(&va).unwrap().extend(add_mx);
+                if mx != mod_xmms[i] {
+                    mod_xmms[i] = mx;
                     changed = true;
                 }
-                // Propagate need_gprs / need_xmms from callees
-                let mut add_ng = Vec::new();
-                for (tva, g, srcs) in &s.call_gpr_sources {
-                    if active.contains(tva) && need_gprs[tva].contains(g) {
-                        for &eg in srcs {
-                            if !need_gprs[&va].contains(&eg) {
-                                add_ng.push(eg);
-                            }
-                        }
+
+                let mut ng = need_gprs[i];
+                if cs {
+                    ng |= d.prologue_g;
+                }
+                for &(ti, gbit, src_mask) in &d.call_gpr_deps {
+                    if is_active[ti] && (need_gprs[ti] & gbit) != 0 {
+                        ng |= src_mask;
                     }
                 }
-                // Unknown #173 (v53): An active `clobbers_state` (or cross-page SMC-guarded)
-                // callee relies on state-resident registers in `%state` that are NOT in its
-                // `need_gprs`; the caller must flush any non-passthrough arg to `%state`, so
-                // its entry sources must be pulled into `need_gprs[&va]`.
-                for (tva, _, srcs) in &s.call_gpr_non_passthrough_sources {
-                    if active.contains(tva)
-                        && (clobbers_state[tva]
-                            || !is_same_guest_page_span(
-                                (s.guest_page_start, s.guest_page_end),
-                                (summaries[tva].guest_page_start, summaries[tva].guest_page_end),
-                            ))
+                for &(ti, cross_page, src_mask) in &d.call_gpr_non_pt {
+                    if is_active[ti] && (clobbers_state[ti] || cross_page) {
+                        ng |= src_mask;
+                    }
+                }
+                for &(gbit, src_mask) in &d.ret_out_gpr {
+                    if (mg & gbit) != 0 {
+                        ng |= src_mask;
+                    }
+                }
+                for &(gbit, src_mask) in &d.tail_out_gpr {
+                    if (mg & gbit) != 0 {
+                        ng |= src_mask;
+                    }
+                }
+                if ng != need_gprs[i] {
+                    need_gprs[i] = ng;
+                    changed = true;
+                }
+
+                let mut nx = need_xmms[i];
+                if cs {
+                    nx |= d.prologue_x;
+                }
+                for &(ti, xbit, src_mask) in &d.call_xmm_deps {
+                    if is_active[ti] && (need_xmms[ti] & xbit) != 0 {
+                        nx |= src_mask;
+                    }
+                }
+                for &(ti, cross_page, src_mask) in &d.call_xmm_non_pt {
+                    if is_active[ti] && (clobbers_state[ti] || cross_page) {
+                        nx |= src_mask;
+                    }
+                }
+                for &(xbit, src_mask) in &d.ret_out_xmm {
+                    if (mx & xbit) != 0 {
+                        nx |= src_mask;
+                    }
+                }
+                for &(xbit, src_mask) in &d.tail_out_xmm {
+                    if (mx & xbit) != 0 {
+                        nx |= src_mask;
+                    }
+                }
+                if nx != need_xmms[i] {
+                    need_xmms[i] = nx;
+                    changed = true;
+                }
+
+                let mut eg = escape_gprs[i];
+                for &(ti, cg_bit, caller_mask) in &d.call_esc_deps {
+                    if is_active[ti] && (escape_gprs[ti] & cg_bit) != 0 {
+                        eg |= caller_mask;
+                    }
+                }
+                for &(ti, out_bit, arg_bit, caller_mask) in &d.ret_esc_deps {
+                    if is_active[ti]
+                        && (mod_gprs[ti] & out_bit) != 0
+                        && (arg_bit == 0 || (need_gprs[ti] & arg_bit) != 0)
                     {
-                        for &eg in srcs {
-                            if !need_gprs[&va].contains(&eg) {
-                                add_ng.push(eg);
-                            }
-                        }
+                        eg |= caller_mask;
                     }
                 }
-                for (g, srcs) in &s.ret_out_gpr_sources {
-                    if mod_gprs[&va].contains(g) {
-                        for &eg in srcs {
-                            if !need_gprs[&va].contains(&eg) {
-                                add_ng.push(eg);
-                            }
-                        }
-                    }
-                }
-                for (g, srcs) in &s.tail_out_gpr_sources {
-                    if mod_gprs[&va].contains(g) {
-                        for &eg in srcs {
-                            if !need_gprs[&va].contains(&eg) {
-                                add_ng.push(eg);
-                            }
-                        }
-                    }
-                }
-                if !add_ng.is_empty() {
-                    need_gprs.get_mut(&va).unwrap().extend(add_ng);
-                    changed = true;
-                }
-                let mut add_nx = Vec::new();
-                for (tva, x, srcs) in &s.call_xmm_sources {
-                    if active.contains(tva) && need_xmms[tva].contains(x) {
-                        for &ex in srcs {
-                            if !need_xmms[&va].contains(&ex) {
-                                add_nx.push(ex);
-                            }
-                        }
-                    }
-                }
-                // Unknown #173 (v53): Same state-resident non-passthrough propagation for XMMs.
-                for (tva, _, srcs) in &s.call_xmm_non_passthrough_sources {
-                    if active.contains(tva)
-                        && (clobbers_state[tva]
-                            || !is_same_guest_page_span(
-                                (s.guest_page_start, s.guest_page_end),
-                                (summaries[tva].guest_page_start, summaries[tva].guest_page_end),
-                            ))
-                    {
-                        for &ex in srcs {
-                            if !need_xmms[&va].contains(&ex) {
-                                add_nx.push(ex);
-                            }
-                        }
-                    }
-                }
-                for (x, srcs) in &s.ret_out_xmm_sources {
-                    if mod_xmms[&va].contains(x) {
-                        for &ex in srcs {
-                            if !need_xmms[&va].contains(&ex) {
-                                add_nx.push(ex);
-                            }
-                        }
-                    }
-                }
-                for (x, srcs) in &s.tail_out_xmm_sources {
-                    if mod_xmms[&va].contains(x) {
-                        for &ex in srcs {
-                            if !need_xmms[&va].contains(&ex) {
-                                add_nx.push(ex);
-                            }
-                        }
-                    }
-                }
-                if !add_nx.is_empty() {
-                    need_xmms.get_mut(&va).unwrap().extend(add_nx);
-                    changed = true;
-                }
-                // Propagate escape_gprs from callees (Phase 2A Tier 2)
-                let mut add_eg = 0u16;
-                for &(tva, cg, caller_mask) in &s.call_escape_deps {
-                    if active.contains(&tva) && (escape_gprs[&tva] & (1u16 << (cg as u8))) != 0 {
-                        add_eg |= caller_mask;
-                    }
-                }
-                for &(tva, out_g, opt_arg_g, caller_mask) in &s.ret_escape_deps {
-                    if active.contains(&tva)
-                        && mod_gprs[&tva].contains(&out_g)
-                        && opt_arg_g.map_or(true, |ag| need_gprs[&tva].contains(&ag))
-                    {
-                        add_eg |= caller_mask;
-                    }
-                }
-                let cur_eg = escape_gprs[&va];
-                if (cur_eg | add_eg) != cur_eg {
-                    escape_gprs.insert(va, cur_eg | add_eg);
+                if eg != escape_gprs[i] {
+                    escape_gprs[i] = eg;
                     changed = true;
                 }
             }
         }
 
-        // Prune any function that exceeds the ARM64 fastcc register budget.
-        let mut to_remove: Vec<(u64, V2FastRejectReason)> = Vec::new();
-        for &va in &active {
-            let max_in_gprs = if needs_state[&va] { 11 } else { 12 }; // Checkpoint v50: reverted from 16 to Phase C4 cap (11/12) after v49 ARM64 CI showed +3,136 [sp spills & -5.7%..-12.0% zstd regression
-            let reason = if !abi_cfg.allow_clobbers_state && clobbers_state[&va] {
+        let mut pruned_any = false;
+        for &i in &active_list {
+            let max_in_gprs = if needs_state[i] { 11 } else { 12 };
+            let reason = if !abi_cfg.allow_clobbers_state && clobbers_state[i] {
                 Some(V2FastRejectReason::InXmmsOverflow)
-            } else if mod_gprs[&va].len() > 8 {
+            } else if mod_gprs[i].count_ones() > 8 {
                 Some(V2FastRejectReason::OutGprsOverflow)
-            } else if need_gprs[&va].len() > max_in_gprs {
+            } else if need_gprs[i].count_ones() > max_in_gprs {
                 Some(V2FastRejectReason::InGprsOverflow)
-            } else if need_xmms[&va].len() > 8 { // v49 empirical finding: >8 XMM fastcc args spill 128B+ Q-regs on host stack (+85% .text bloat on AIO)
+            } else if need_xmms[i].count_ones() > 8 {
                 Some(V2FastRejectReason::InXmmsOverflow)
-            } else if mod_xmms[&va].len() > 8 {
+            } else if mod_xmms[i].count_ones() > 8 {
                 Some(V2FastRejectReason::OutXmmsOverflow)
             } else {
                 None
             };
             if let Some(r) = reason {
-                to_remove.push((va, r));
+                is_active[i] = false;
+                stats.record_reject(r);
+                pruned_any = true;
             }
         }
-        if to_remove.is_empty() {
+        if !pruned_any {
             if let Some(limit) = abi_cfg.max_active_callees {
-                if active.len() > limit {
-                    let excess: Vec<u64> = active.iter().skip(limit).copied().collect();
-                    for va in excess {
-                        active.remove(&va);
+                if active_list.len() > limit {
+                    for &i in active_list.iter().skip(limit) {
+                        is_active[i] = false;
                     }
                     continue;
                 }
             }
             let mut param_align_map = if compute_param_aligns {
-                compute_interproc_param_aligns(&summaries, &active, &need_gprs, external_roots)
+                let active_set: BTreeSet<u64> = active_list.iter().map(|&i| vas[i]).collect();
+                let need_gprs_map: BTreeMap<u64, BTreeSet<Gpr>> = active_list
+                    .iter()
+                    .map(|&i| (vas[i], mask_to_gpr_set(need_gprs[i])))
+                    .collect();
+                compute_interproc_param_aligns(&summaries, &active_set, &need_gprs_map, external_roots)
             } else {
                 BTreeMap::new()
             };
             let mut result = BTreeMap::new();
-            for &va in &active {
-                let s = &summaries[&va];
+            for &i in &active_list {
+                let va = vas[i];
+                let s = sum_refs[i];
                 result.insert(
                     va,
                     V2FastCallee {
@@ -2784,13 +3086,13 @@ pub fn build_v2_fast_callees_with_config(
                         guest_page_start: s.guest_page_start,
                         guest_page_end: s.guest_page_end,
                         guest_bytes: s.guest_bytes,
-                        needs_state: needs_state[&va],
-                        clobbers_state: clobbers_state[&va],
-                        entry_gprs: need_gprs[&va].iter().copied().collect(),
-                        entry_xmms: need_xmms[&va].iter().copied().collect(),
-                        out_gprs: mod_gprs[&va].iter().copied().collect(),
-                        out_xmms: mod_xmms[&va].iter().copied().collect(),
-                        no_escape_gprs: !escape_gprs[&va],
+                        needs_state: needs_state[i],
+                        clobbers_state: clobbers_state[i],
+                        entry_gprs: mask_to_gpr_vec(need_gprs[i]),
+                        entry_xmms: mask_to_xmm_vec(need_xmms[i]),
+                        out_gprs: mask_to_gpr_vec(mod_gprs[i]),
+                        out_xmms: mask_to_xmm_vec(mod_xmms[i]),
+                        no_escape_gprs: !escape_gprs[i],
                         param_aligns: param_align_map.remove(&va).unwrap_or_default(),
                     },
                 );
@@ -2798,13 +3100,8 @@ pub fn build_v2_fast_callees_with_config(
             stats.accepted = result.len();
             return (result, stats);
         }
-        for (va, reason) in to_remove {
-            active.remove(&va);
-            stats.record_reject(reason);
-        }
     }
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -888,6 +888,9 @@ fn run() -> Result<(), String> {
         tb.register_name(3, "shard_clustering_lpt".to_string());
         tb.register_name(4, "meta_obj_emit".to_string());
         tb.register_name(5, "lld_link".to_string());
+        tb.register_name(6, "v2_prepass_lift".to_string());
+        tb.register_name(7, "v2_prepass_fixpoint".to_string());
+        tb.register_name(8, "v2_prepass_tso_classify".to_string());
         let load_end_ns = t0.elapsed().as_nanos() as u64;
         tb.push(aot_perfetto::TraceRecord::new(0, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 1, funcs.len() as u64, 0));
         tb.push(aot_perfetto::TraceRecord::new(load_end_ns, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 1, 0, 0));
@@ -1256,8 +1259,10 @@ fn run() -> Result<(), String> {
     let mut v2_lifted_st_ir: BTreeMap<u64, String> = BTreeMap::new();
     let mut v2_ir_weights: BTreeMap<u32, usize> = BTreeMap::new();
     let prepass_trace_start = t0.elapsed().as_nanos() as u64;
+    let enable_param_aligns = tso_aggressive_interproc || effective_rcpc2;
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
+        let pre_lift_start_ns = t0.elapsed().as_nanos() as u64;
         let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
         let _v2_tso_cfg = v2_tso_cfg_opt.as_ref().unwrap();
         let mut summaries: BTreeMap<u64, aot_llvm_v2::FnSummary> = BTreeMap::new();
@@ -1353,7 +1358,15 @@ fn run() -> Result<(), String> {
                                         &mut v2_fn,
                                         &v2_lift_cfg.rdata_ranges,
                                     );
-                                    let ir_weight: usize = v2_fn.blocks.iter().map(|b| b.insts.len() + 1).sum();
+                                    // Checkpoint v60 (Unknown #189): Super-linear CFG-aware LPT weight
+                                    // (`insts + blocks + (blocks * insts) / 16`) tracks LLVM -O2
+                                    // regalloc/GVN/LICM cost so switch-heavy monster functions land in
+                                    // dedicated light shards instead of creating 2.8x tail stragglers.
+                                    let ir_blocks = v2_fn.blocks.len();
+                                    let ir_insts: usize = v2_fn.blocks.iter().map(|b| b.insts.len()).sum();
+                                    let ir_weight: usize = ir_insts
+                                        .saturating_add(ir_blocks)
+                                        .saturating_add(ir_blocks.saturating_mul(ir_insts) / 16);
                                     let sync_summary = if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
                                         Some(aot_x86_ir::passes::tso_classify::summarize_function_sync(
                                             &v2_fn,
@@ -1382,7 +1395,7 @@ fn run() -> Result<(), String> {
                                             }
                                         }
                                     }
-                                    let summary = aot_llvm_v2::summarize_v2_fast_callee_with_reason(&v2_fn, sym, aligned_allocs_ref, tso_aggressive_interproc);
+                                    let summary = aot_llvm_v2::summarize_v2_fast_callee_with_reason(&v2_fn, sym, aligned_allocs_ref, enable_param_aligns);
                                     let dual_st_cand = if tso_dual_st && !tso_relaxed {
                                         Some(aot_llvm_v2::score_function_for_dual_st(
                                             &v2_fn,
@@ -1484,6 +1497,11 @@ fn run() -> Result<(), String> {
                 collect_fallback_callee_targets(&pe, &f.spans, &mut v2_external_align_roots);
             }
         }
+        let pre_fixpoint_start_ns = t0.elapsed().as_nanos() as u64;
+        if let Some(tb) = compile_trace.as_mut() {
+            tb.push(aot_perfetto::TraceRecord::new(pre_lift_start_ns, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 6, allowed_rvas.len() as u64, 0));
+            tb.push(aot_perfetto::TraceRecord::new(pre_fixpoint_start_ns, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 6, 0, 0));
+        }
         let summary_cnt = summaries.len();
         // Unknown #153: Compute whole-program no_escape_gprs across ALL summaries
         // (including GuestContext callees > 7 GPRs like ZSTD_execSequenceEnd).
@@ -1507,9 +1525,14 @@ fn run() -> Result<(), String> {
             summaries,
             &v2_external_align_roots,
             &v2_inline_memop_set,
-            tso_aggressive_interproc,
+            enable_param_aligns,
             v2_fast_abi_cfg,
         );
+        let pre_fixpoint_end_ns = t0.elapsed().as_nanos() as u64;
+        if let Some(tb) = compile_trace.as_mut() {
+            tb.push(aot_perfetto::TraceRecord::new(pre_fixpoint_start_ns, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 7, summary_cnt as u64, 0));
+            tb.push(aot_perfetto::TraceRecord::new(pre_fixpoint_end_ns, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 7, 0, 0));
+        }
         v2_fast_stats.merge_rejects(&prepass_rejects);
         v2_fast_callees = built_fast;
         eprintln!(
@@ -1521,7 +1544,7 @@ fn run() -> Result<(), String> {
             .filter(|c| !c.param_aligns.is_empty())
             .count();
         eprintln!(
-            "[v2] Unknown #139 interproc param_align (aggressive={tso_aggressive_interproc}): {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN); Unknown #153 whole-program no_escape: {}/{} callees",
+            "[v2] Unknown #139 interproc param_align (enabled={enable_param_aligns}, aggressive={tso_aggressive_interproc}): {v2_param_aligned_cnt}/{} _v2fast callees specialized ({} external/address-taken roots pinned UNKNOWN); Unknown #153 whole-program no_escape: {}/{} callees",
             v2_fast_callees.len(),
             v2_external_align_roots.len(),
             v2_callee_no_escape.len(),
@@ -1577,6 +1600,7 @@ fn run() -> Result<(), String> {
             );
         }
         if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
+            let pre_tso_start_ns = t0.elapsed().as_nanos() as u64;
             let (classes, st) = aot_x86_ir::passes::tso_classify::classify_whole_program_tso(
                 &sync_summaries,
                 &tso_strict_rvas,
@@ -1592,6 +1616,11 @@ fn run() -> Result<(), String> {
             } else {
                 0.0
             };
+            let pre_tso_end_ns = t0.elapsed().as_nanos() as u64;
+            if let Some(tb) = compile_trace.as_mut() {
+                tb.push(aot_perfetto::TraceRecord::new(pre_tso_start_ns, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 8, st.total_funcs as u64, 0));
+                tb.push(aot_perfetto::TraceRecord::new(pre_tso_end_ns, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 8, 0, 0));
+            }
             eprintln!(
                 "[v2] Phase B1 selective-tso (sharded, mode={tso_mode_name}): {}/{} funcs strict ({pct:.2}%) [atomic={}, spin={}, vol={}, 1hop={}, rva={}], {}/{} relaxed",
                 st.strict_funcs, st.total_funcs, st.by_explicit_sync, st.by_spin_loop, st.by_vol_meta, st.by_1hop_helper, st.by_explicit_rva, st.relaxed_funcs, st.total_funcs,
@@ -1700,7 +1729,7 @@ fn run() -> Result<(), String> {
                 ns_summaries,
                 &v2_external_align_roots,
                 &v2_inline_memop_set,
-                tso_aggressive_interproc,
+                enable_param_aligns,
                 v2_fast_abi_cfg,
             );
             eprintln!(
@@ -1977,25 +2006,30 @@ fn run() -> Result<(), String> {
     }
     let sb_refs: BTreeMap<u64, &aarch64_ir::SuperBlock> =
         lifted_sbs.iter().map(|(&k, v)| (k, v)).collect();
-    // Phase 3.2: CFG-verify PE .pdata summaries and retire heuristic detect_restored_callee_saved()
-    // wherever .pdata is present and verified. Log any mismatch with exact RVA (never silently guess).
-    let (verified_pdata, pdata_stats) = aot_cfg::verify_all_pe_pdata(&pe);
-    eprintln!(
-        "Phase 3.2 .pdata CFG-verify: {}/{} root verified ({} chained skipped, {} with callee-saved restores, {} mismatches)",
-        pdata_stats.verified_ok,
-        pdata_stats.root_entries,
-        pdata_stats.chained_subregions,
-        pdata_stats.verified_with_saves,
-        pdata_stats.mismatches.len(),
-    );
-    for err in pdata_stats.mismatches.iter().take(5) {
-        eprintln!("  .pdata mismatch (falling back safely): {:?}", err);
-    }
-    let mut fast_specs = aot_cfg::compute_module_fast_abi_with_pdata(
-        &sb_refs,
-        pe.image_base,
-        Some(&verified_pdata),
-    );
+    // Checkpoint v60 (Unknown #189): Skip v1 .pdata CFG-verify and v1 fast-ABI computation when
+    // `lifted_sbs` is empty (the standard v2 sharded path), avoiding wasted single-threaded
+    // disassembly across 50k+ functions (KittyToy).
+    let mut fast_specs = if !sb_refs.is_empty() {
+        let (verified_pdata, pdata_stats) = aot_cfg::verify_all_pe_pdata(&pe);
+        eprintln!(
+            "Phase 3.2 .pdata CFG-verify: {}/{} root verified ({} chained skipped, {} with callee-saved restores, {} mismatches)",
+            pdata_stats.verified_ok,
+            pdata_stats.root_entries,
+            pdata_stats.chained_subregions,
+            pdata_stats.verified_with_saves,
+            pdata_stats.mismatches.len(),
+        );
+        for err in pdata_stats.mismatches.iter().take(5) {
+            eprintln!("  .pdata mismatch (falling back safely): {:?}", err);
+        }
+        aot_cfg::compute_module_fast_abi_with_pdata(
+            &sb_refs,
+            pe.image_base,
+            Some(&verified_pdata),
+        )
+    } else {
+        BTreeMap::new()
+    };
     if v2_rai_bare_ret || v2_deopt {
         aot_cfg::propagate_rai_bare_ret(&pe, &sb_refs, &mut fast_specs);
         let rai_cnt = fast_specs.values().filter(|s| s.rai_safe).count();

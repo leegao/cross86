@@ -201,6 +201,36 @@ impl AlignInfo {
             }
         }
     }
+
+    /// Bitwise OR with a known constant mask.
+    /// Because bitwise OR has no carries between bit positions, all known low bits
+    /// below `self.align` remain exact: `(x | imm) mod A == (rem | (imm & (A - 1)))`.
+    #[inline]
+    pub const fn or_const(self, imm: u64) -> Self {
+        if self.align <= 1 {
+            return Self::UNKNOWN;
+        }
+        let m = (self.align - 1) as u8;
+        Self {
+            align: self.align,
+            rem: (self.rem | (imm as u8)) & m,
+        }
+    }
+
+    /// Bitwise XOR with a known constant mask.
+    /// Because bitwise XOR has no carries between bit positions, all known low bits
+    /// below `self.align` remain exact: `(x ^ imm) mod A == (rem ^ (imm & (A - 1)))`.
+    #[inline]
+    pub const fn xor_const(self, imm: u64) -> Self {
+        if self.align <= 1 {
+            return Self::UNKNOWN;
+        }
+        let m = (self.align - 1) as u8;
+        Self {
+            align: self.align,
+            rem: (self.rem ^ (imm as u8)) & m,
+        }
+    }
 }
 
 /// Shared hardware soundness predicate for emitting ARM64 scalar atomic TSO instructions
@@ -442,6 +472,53 @@ pub fn analyze_with_params(
     }
     let alloc_call_tokens = find_allocator_call_tokens(func, &consts, allocators);
 
+    // Checkpoint v60 (Unknown #185): Track non-escaping local 8-byte stack slots
+    // (`GuestStackFrame { escapes: false, offset: Some(off) }` with `off < 0`) so spilled
+    // aligned pointers (e.g. `rsp + k`, `malloc()`, or aligned params) keep their alignment
+    // across stack reloads. Conservative soundness guards:
+    // - Any unknown-offset stack store (`offset: None`) disables stack-slot forwarding.
+    // - Any slot touched by a non-I64 store or overlapping byte range is pinned UNKNOWN.
+    // - Only local callee-frame slots (`off < 0`) with at least one exact I64 store participate.
+    let mut wild_stack_store = false;
+    let mut stack_write_ranges: Vec<(i32, i32, bool)> = Vec::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let X86Op::Store { ty, prov, .. } = &inst.op {
+                if let crate::ir::MemProvenance::GuestStackFrame { offset, .. } = prov {
+                    match offset {
+                        None => {
+                            wild_stack_store = true;
+                        }
+                        Some(off) => {
+                            let sz = ty.byte_size() as i32;
+                            stack_write_ranges.push((*off, off.saturating_add(sz), *ty == MemType::I64));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut eligible_stack_slots: BTreeSet<i32> = BTreeSet::new();
+    if !wild_stack_store {
+        let mut candidate_i64_offs: BTreeSet<i32> = BTreeSet::new();
+        for &(lo, _hi, is_i64) in &stack_write_ranges {
+            if is_i64 && lo < 0 {
+                candidate_i64_offs.insert(lo);
+            }
+        }
+        for off in candidate_i64_offs {
+            let end = off.saturating_add(8);
+            let clean = stack_write_ranges.iter().all(|&(lo, hi, is_i64)| {
+                // Either completely disjoint from [off, off+8) or an exact I64 store to [off, off+8).
+                hi <= off || lo >= end || (is_i64 && lo == off && hi == end)
+            });
+            if clean {
+                eligible_stack_slots.insert(off);
+            }
+        }
+    }
+    let mut slot_aligns: BTreeMap<i32, AlignInfo> = BTreeMap::new();
+
     // Track `Option<AlignInfo>` where missing = Top (unvisited) during optimistic fixpoint.
     let mut val_map: BTreeMap<ValueId, AlignInfo> = BTreeMap::new();
 
@@ -490,6 +567,26 @@ pub fn analyze_with_params(
 
             // 2. Instructions
             for inst in &b.insts {
+                if let X86Op::Store {
+                    ty: MemType::I64,
+                    val,
+                    prov: crate::ir::MemProvenance::GuestStackFrame { escapes: false, offset: Some(off) },
+                    ..
+                } = &inst.op
+                {
+                    if eligible_stack_slots.contains(off) {
+                        if let Some(&va) = val_map.get(val) {
+                            let new_sa = match slot_aligns.get(off).copied() {
+                                None => va,
+                                Some(prev) => prev.join(va),
+                            };
+                            if slot_aligns.get(off).copied() != Some(new_sa) {
+                                slot_aligns.insert(*off, new_sa);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
                 let Some(dst) = inst.dst else {
                     continue;
                 };
@@ -555,6 +652,24 @@ pub fn analyze_with_params(
                                     .min(16) as u8;
                                 AlignInfo::from_align(g)
                             }
+                            AluKind::Or => {
+                                if let Some(rc) = rhs.and_then(|r| consts.get(&r).copied()) {
+                                    la.or_const(rc)
+                                } else if let Some(lc) = consts.get(lhs).copied() {
+                                    ra.or_const(lc)
+                                } else {
+                                    AlignInfo::UNKNOWN
+                                }
+                            }
+                            AluKind::Xor => {
+                                if let Some(rc) = rhs.and_then(|r| consts.get(&r).copied()) {
+                                    la.xor_const(rc)
+                                } else if let Some(lc) = consts.get(lhs).copied() {
+                                    ra.xor_const(lc)
+                                } else {
+                                    AlignInfo::UNKNOWN
+                                }
+                            }
                             AluKind::Neg => AlignInfo::from_const(0).sub(la),
                             _ => AlignInfo::UNKNOWN,
                         }
@@ -580,6 +695,13 @@ pub fn analyze_with_params(
                         let ta = val_map.get(true_val).copied().unwrap_or(AlignInfo::UNKNOWN);
                         let fa = val_map.get(false_val).copied().unwrap_or(AlignInfo::UNKNOWN);
                         ta.join(fa)
+                    }
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        prov: crate::ir::MemProvenance::GuestStackFrame { escapes: false, offset: Some(off) },
+                        ..
+                    } if eligible_stack_slots.contains(off) => {
+                        slot_aligns.get(off).copied().unwrap_or(AlignInfo::UNKNOWN)
                     }
                     _ => AlignInfo::UNKNOWN,
                 };
@@ -997,5 +1119,106 @@ mod tests {
         assert!(can_use_rcpc2_atomic(MemType::I64, amap.inst_addr_align(BlockId(0), 3), true, false));
         assert!(!can_use_rcpc2_atomic(MemType::I64, amap.inst_addr_align(BlockId(0), 4), true, false));
         assert!(can_use_rcpc2_atomic(MemType::I64, amap.inst_addr_align(BlockId(0), 5), true, false));
+    }
+
+    #[test]
+    fn v60_or_and_xor_const_preserve_alignment() {
+        let a8 = AlignInfo { align: 8, rem: 0 };
+        assert_eq!(a8.or_const(4), AlignInfo { align: 8, rem: 4 });
+        assert!(can_use_rcpc2_atomic(MemType::I32, a8.or_const(4), true, false));
+        let a16 = AlignInfo { align: 16, rem: 8 };
+        assert_eq!(a16.xor_const(8), AlignInfo { align: 16, rem: 0 });
+        assert_eq!(a16.or_const(0x100), AlignInfo { align: 16, rem: 8 });
+        assert_eq!(AlignInfo::UNKNOWN.or_const(4), AlignInfo::UNKNOWN);
+    }
+
+    #[test]
+    fn v60_private_stack_slot_forwards_aligned_pointer_across_spill_reload() {
+        use crate::ir::{AddrExpr, BasicBlock, BlockId, MemOrder, MemProvenance, Terminator, ValueId, Width, X86Function, X86Inst};
+        let mk = |dst: Option<ValueId>, op: X86Op, rip: u64| X86Inst {
+            dst,
+            dst_width: dst.map(|_| Width::W64),
+            flag_def: None,
+            op,
+            guest_rip: rip,
+        };
+        let mut f = X86Function::new("spill_reload", 0x140001000);
+        let v_rsp = ValueId(0);
+        let v_ptr = ValueId(1);
+        let v_reloaded = ValueId(2);
+        let v_loaded = ValueId(3);
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x140001000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                mk(Some(v_rsp), X86Op::EntryGpr(Gpr::Rsp), 0x140001000),
+                // v_ptr = rsp - 0x28 -> (8 - 40) mod 16 = 0 (16-byte aligned!)
+                mk(Some(v_ptr), X86Op::Lea(AddrExpr::base_disp(v_rsp, -0x28)), 0x140001000),
+                // Spill v_ptr into private stack slot [rsp - 0x10]
+                mk(
+                    None,
+                    X86Op::Store {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_rsp, -0x10),
+                        val: v_ptr,
+                        prov: MemProvenance::GuestStackFrame { escapes: false, offset: Some(-0x10) },
+                        order: MemOrder::Relaxed,
+                    },
+                    0x140001004,
+                ),
+                // Reload v_reloaded from [rsp - 0x10]
+                mk(
+                    Some(v_reloaded),
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_rsp, -0x10),
+                        prov: MemProvenance::GuestStackFrame { escapes: false, offset: Some(-0x10) },
+                        order: MemOrder::Relaxed,
+                    },
+                    0x140001008,
+                ),
+                // Dereference [v_reloaded + 8] -> 8-byte aligned -> RCPC2 atomic safe!
+                mk(
+                    Some(v_loaded),
+                    X86Op::Load {
+                        ty: MemType::I64,
+                        addr: AddrExpr::base_disp(v_reloaded, 8),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                    0x14000100c,
+                ),
+            ],
+            term: Terminator::Ret {
+                ret_val: Some(v_loaded),
+                rsp_out: v_rsp,
+                out_gprs: vec![(Gpr::Rax, v_loaded)],
+                out_xmms: vec![],
+            },
+        });
+
+        let amap = analyze(&f);
+        assert_eq!(amap.value_align(v_reloaded), AlignInfo { align: 16, rem: 0 });
+        assert!(can_use_rcpc2_atomic(MemType::I64, amap.inst_addr_align(BlockId(0), 4), true, true));
+
+        // Negative soundness check: overlapping 4-byte store to [rsp - 0x0c] invalidates [rsp - 0x10].
+        f.blocks[0].insts.insert(
+            3,
+            mk(
+                None,
+                X86Op::Store {
+                    ty: MemType::I32,
+                    addr: AddrExpr::base_disp(v_rsp, -0x0c),
+                    val: v_ptr,
+                    prov: MemProvenance::GuestStackFrame { escapes: false, offset: Some(-0x0c) },
+                    order: MemOrder::Relaxed,
+                },
+                0x140001006,
+            ),
+        );
+        let amap_clobbered = analyze(&f);
+        assert_eq!(amap_clobbered.value_align(v_reloaded), AlignInfo::UNKNOWN);
     }
 }

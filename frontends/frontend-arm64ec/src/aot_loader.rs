@@ -794,6 +794,21 @@ fn dump_aot_profile(tag: &str) {
     }
 }
 
+/// Checkpoint v60: Normalize a guest RIP using `image_slide` into a pure PE RVA when the
+/// address falls within standard 64-bit PE image bases (`0x140000000` EXE / `0x180000000` DLL)
+/// so `aot.entry`, `aot.ext_call`, and `aot.ext_call.jit_fallback` RVAs match `aot.v2_fn@0x<rva>`.
+#[inline]
+fn normalize_trace_rva(rip: u64, image_slide: u64) -> u32 {
+    let unslid = rip.wrapping_sub(image_slide);
+    if (0x1_4000_0000..0x1_6000_0000).contains(&unslid) {
+        (unslid - 0x1_4000_0000) as u32
+    } else if (0x1_8000_0000..0x1_a000_0000).contains(&unslid) {
+        (unslid - 0x1_8000_0000) as u32
+    } else {
+        unslid as u32
+    }
+}
+
 static AOT_EXEC_HITS: AtomicU64 = AtomicU64::new(0);
 static AOT_FAST_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static AOT_SMC_INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
@@ -2226,7 +2241,7 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     // (e.g. `main()` calling `ExitProcess` via `@__c86_ext_call`) still record their hit.
     let _trace_aot = crate::aot_trace::TraceScope::enter(
         crate::aot_trace::TraceCategory::AotEntry,
-        entry_rip.wrapping_sub(image_slide) as u32,
+        normalize_trace_rva(entry_rip, image_slide),
         entry_rip,
         0,
     );
@@ -3179,7 +3194,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
 ) -> u64 {
     let _trace_ext = crate::aot_trace::TraceScope::enter(
         crate::aot_trace::TraceCategory::ExtCallBridge,
-        target_rip.wrapping_sub(unsafe { (*st_ptr).image_slide }) as u32,
+        normalize_trace_rva(target_rip, unsafe { (*st_ptr).image_slide }),
         target_rip,
         0,
     );
@@ -3362,7 +3377,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
     sync_mini_to_guest(st, &mut ts.context, resume_target_rip);
     let _trace_jit = crate::aot_trace::TraceScope::enter(
         crate::aot_trace::TraceCategory::ExtCallJitFallback,
-        resume_target_rip.wrapping_sub(st.image_slide) as u32,
+        normalize_trace_rva(resume_target_rip, st.image_slide),
         resume_target_rip,
         return_rip,
     );
