@@ -27,6 +27,10 @@ use aot_perfetto::{TraceBuffer, TraceRecord};
 static TRACE_STATE: AtomicU8 = AtomicU8::new(0);
 static FLUSHED: AtomicBool = AtomicBool::new(false);
 static TRACE_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
+/// Optional monotonic tick deadline after which `push_record` auto-flushes the trace
+/// (for GUI apps/games that are killed externally before `ProcessTerm` runs).
+/// `0` means disabled (flush only on `ProcessTerm`).
+static FLUSH_DEADLINE_TICKS: AtomicU64 = AtomicU64::new(0);
 
 struct TraceRuntime {
     buf: TraceBuffer,
@@ -68,6 +72,13 @@ fn init_slow() -> bool {
 
     let freq = read_counter_freq();
     TRACE_FREQ_HZ.store(freq, Ordering::Relaxed);
+
+    if let Some(secs) = parse_env_usize(b"CROSS86_AOT_PERFETTO_FLUSH_AFTER_SECS") {
+        if secs > 0 {
+            let deadline = read_ticks().saturating_add((secs as u64).saturating_mul(freq));
+            FLUSH_DEADLINE_TICKS.store(deadline, Ordering::Release);
+        }
+    }
 
     let pid = crate::ntdll::current_thread_info()
         .map(|t| t.process_id as u32)
@@ -170,7 +181,8 @@ fn push_record(
     if !is_enabled() {
         return;
     }
-    let rec = TraceRecord::new(read_ticks(), current_tid_fast(), kind, cat, rva_or_id, arg0, arg1);
+    let ticks = read_ticks();
+    let rec = TraceRecord::new(ticks, current_tid_fast(), kind, cat, rva_or_id, arg0, arg1);
     if let Some(mut guard) = TRACE_RUNTIME.try_lock() {
         if let Some(rt) = guard.as_mut() {
             rt.buf.push(rec);
@@ -181,6 +193,10 @@ fn push_record(
         if let Some(rt) = guard.as_mut() {
             rt.buf.push(rec);
         }
+    }
+    let deadline = FLUSH_DEADLINE_TICKS.load(Ordering::Relaxed);
+    if deadline != 0 && ticks >= deadline {
+        flush_on_exit();
     }
 }
 
@@ -261,6 +277,8 @@ pub fn flush_on_exit() {
     if FLUSHED.swap(true, Ordering::AcqRel) {
         return;
     }
+    TRACE_STATE.store(1, Ordering::Release);
+    FLUSH_DEADLINE_TICKS.store(0, Ordering::Release);
     let mut guard = TRACE_RUNTIME.lock();
     let Some(rt) = guard.take() else {
         return;
