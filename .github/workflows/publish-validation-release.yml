@@ -137,6 +137,7 @@ jobs:
           download_all_artifacts() {
             local run_id="$1"
             local prefix="$2"
+            local exclude_name="${3:-}"
 
             local artifacts_json
             artifacts_json="$(
@@ -153,6 +154,10 @@ jobs:
               local art_id art_name safe_name dest_path
               art_id="$(jq -r '.id' <<<"$art_line")"
               art_name="$(jq -r '.name' <<<"$art_line")"
+              if [[ -n "$exclude_name" && "$art_name" == "$exclude_name" ]]; then
+                log "  Skipping excluded artifact '${art_name}' (id=${art_id})"
+                continue
+              fi
               safe_name="$(printf '%s' "$art_name" | tr -c 'A-Za-z0-9._-' '_')"
               dest_path="${TMP_DIR}/${prefix}_${safe_name}.zip"
               log "  Downloading artifact '${art_name}' (id=${art_id}) -> $(basename "$dest_path")"
@@ -215,6 +220,7 @@ jobs:
 
           AOT_RUNS=()
           BENCH_RUNS=()
+          PERFETTO_RUNS=()
           OTHER_RUNS=()
           COMMIT_SHA=""
           SOURCE_DESC=""
@@ -256,6 +262,10 @@ jobs:
                   BENCH_RUNS+=("$run_id")
                   log "  Classified run ${run_id} (${run_name}) as benchmark.yml"
                   ;;
+                */perfetto-profile.yml|.github/workflows/perfetto-profile.yml)
+                  PERFETTO_RUNS+=("$run_id")
+                  log "  Classified run ${run_id} (${run_name}) as perfetto-profile.yml"
+                  ;;
                 *)
                   OTHER_RUNS+=("$run_id")
                   log "  Classified run ${run_id} (${run_name:-$run_path}) as generic workflow run"
@@ -281,8 +291,13 @@ jobs:
                 --jq '.workflow_runs | sort_by(.created_at) | .[].id'
             )
 
-            if [[ ${#AOT_RUNS[@]} -eq 0 && ${#BENCH_RUNS[@]} -eq 0 ]]; then
-              echo "ERROR: no aot.yml or benchmark.yml runs found for commit ${COMMIT_SHA} (ref: ${REF})." >&2
+            mapfile -t PERFETTO_RUNS < <(
+              gh api "repos/${REPO}/actions/workflows/perfetto-profile.yml/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+                --jq '.workflow_runs | sort_by(.created_at) | .[].id'
+            )
+
+            if [[ ${#AOT_RUNS[@]} -eq 0 && ${#BENCH_RUNS[@]} -eq 0 && ${#PERFETTO_RUNS[@]} -eq 0 ]]; then
+              echo "ERROR: no aot.yml, benchmark.yml, or perfetto-profile.yml runs found for commit ${COMMIT_SHA} (ref: ${REF})." >&2
               exit 1
             fi
           fi
@@ -297,6 +312,12 @@ jobs:
             log "Processing ${#BENCH_RUNS[@]} benchmark.yml run(s): ${BENCH_RUNS[*]}"
           else
             log "WARNING: no benchmark.yml run(s) selected."
+          fi
+
+          if [[ ${#PERFETTO_RUNS[@]} -gt 0 ]]; then
+            log "Processing ${#PERFETTO_RUNS[@]} perfetto-profile.yml run(s): ${PERFETTO_RUNS[*]}"
+          else
+            log "WARNING: no perfetto-profile.yml run(s) selected."
           fi
 
           if [[ ${#OTHER_RUNS[@]} -gt 0 ]]; then
@@ -339,6 +360,16 @@ jobs:
             save_run_summaries "$run_id" "$prefix"
           done
 
+          # perfetto-profile.yml logs, artifacts (excluding compiler binary), and summaries
+          for run_id in "${PERFETTO_RUNS[@]}"; do
+            log "Processing perfetto-profile.yml run ${run_id}..."
+            prefix="perfetto-${run_id}"
+            log "  Downloading raw logs -> ${prefix}.zip"
+            gh api "repos/${REPO}/actions/runs/${run_id}/logs" >"${TMP_DIR}/${prefix}.zip"
+            download_all_artifacts "$run_id" "$prefix" "perfetto-cross86-aot-compiler" "perfetto-aot-kittytoy" || true
+            save_run_summaries "$run_id" "$prefix"
+          done
+
           # Generic workflow runs (when explicitly specified via run_ids)
           for run_id in "${OTHER_RUNS[@]}"; do
             log "Processing workflow run ${run_id}..."
@@ -354,6 +385,8 @@ jobs:
             PRIMARY_RUN="${AOT_RUNS[0]}"
           elif [[ ${#BENCH_RUNS[@]} -gt 0 ]]; then
             PRIMARY_RUN="${BENCH_RUNS[0]}"
+          elif [[ ${#PERFETTO_RUNS[@]} -gt 0 ]]; then
+            PRIMARY_RUN="${PERFETTO_RUNS[0]}"
           else
             PRIMARY_RUN="${OTHER_RUNS[0]}"
           fi
@@ -386,6 +419,9 @@ jobs:
             fi
             if [[ ${#BENCH_RUNS[@]} -gt 0 ]]; then
               echo "- **Benchmark run(s):** ${BENCH_RUNS[*]}"
+            fi
+            if [[ ${#PERFETTO_RUNS[@]} -gt 0 ]]; then
+              echo "- **Perfetto profile run(s):** ${PERFETTO_RUNS[*]}"
             fi
             if [[ ${#OTHER_RUNS[@]} -gt 0 ]]; then
               echo "- **Other run(s):** ${OTHER_RUNS[*]}"

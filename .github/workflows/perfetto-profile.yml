@@ -64,7 +64,7 @@ on:
       top_n:
         description: Number of hotspots to show in cross86_trace_analyze (--top)
         required: false
-        default: "40"
+        default: "250"
         type: string
       duration_seconds:
         description: Maximum seconds to run each target before graceful shutdown
@@ -399,7 +399,7 @@ jobs:
           TARGET_PROFILE: ${{ inputs.target_profile || 'generic' }}
           V2_DEOPT: ${{ inputs.v2_deopt }}
           V2_PERFETTO_TRACE: ${{ inputs.v2_perfetto_trace || 'all' }}
-          TOP_N: ${{ inputs.top_n || '40' }}
+          TOP_N: ${{ inputs.top_n || '250' }}
         run: |
           set -euo pipefail
           chmod +x ./cross86_aot ./cross86_trace_analyze
@@ -713,7 +713,7 @@ jobs:
           LABEL: ${{ matrix.label }}
           DISPLAY_NAME: ${{ matrix.display_name }}
           EXE_NAME: ${{ matrix.exe_name }}
-          TOP_N: ${{ inputs.top_n || '40' }}
+          TOP_N: ${{ inputs.top_n || '250' }}
           ELAPSED_SECONDS: ${{ steps.run_profile.outputs.elapsed_seconds }}
           SKIPPED: ${{ steps.run_profile.outputs.skipped }}
           TSO_MODE: ${{ inputs.tso_mode || 'selective' }}
