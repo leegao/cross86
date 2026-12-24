@@ -15,3 +15,4 @@ aot-cfg = { path = "../aot-cfg" }
 iced-x86 = { workspace = true, features = ["decoder", "instr_info", "no_std"] }
 aot-x86-ir = { path = "../aot-x86-ir" }
 aot-llvm-v2 = { path = "../aot-llvm-v2" }
+aot-perfetto = { path = "../aot-perfetto" }

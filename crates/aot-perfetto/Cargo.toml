@@ -1,0 +1,19 @@
+[package]
+name = "aot-perfetto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[[bin]]
+name = "cross86_trace_analyze"
+path = "src/bin/cross86_trace_analyze.rs"
+required-features = ["std"]
+
+[lints]
+workspace = true

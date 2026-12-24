@@ -7,6 +7,7 @@ extern crate alloc;
 
 mod abi;
 mod aot_loader;
+mod aot_trace;
 #[cfg(not(test))]
 mod allocator;
 mod cache_service;

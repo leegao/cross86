@@ -12,6 +12,7 @@ members = [
   "crates/aot-x86-ir",
   "crates/aot-llvm-v2",
   "crates/aot-llvm",
+  "crates/aot-perfetto",
   "crates/backend-aarch64",
   "crates/translator-config",
   "crates/code-cache",

@@ -114,6 +114,7 @@ dependencies = [
  "aot-cfg",
  "aot-llvm-sys",
  "aot-llvm-v2",
+ "aot-perfetto",
  "aot-x86-ir",
  "iced-x86",
  "x86-lifter",
@@ -130,6 +131,10 @@ dependencies = [
  "aot-llvm-sys",
  "aot-x86-ir",
 ]
+
+[[package]]
+name = "aot-perfetto"
+version = "0.1.0"
 
 [[package]]
 name = "aot-x86-ir"
@@ -363,6 +368,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "frontend-arm64ec"
 version = "0.1.0"
 dependencies = [
+ "aot-perfetto",
  "backend-aarch64",
  "blake3",
  "code-cache",

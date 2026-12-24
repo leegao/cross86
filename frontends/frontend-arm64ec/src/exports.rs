@@ -94,6 +94,7 @@ pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i3
     };
     if after == 0 {
         crate::aot_loader::log_termination_stats();
+        crate::aot_trace::flush_on_exit();
         process.begin_termination();
     } else {
         process.finish_termination();

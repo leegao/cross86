@@ -496,6 +496,10 @@ pub struct EmitOptions {
     /// Checkpoint v55: Run the compile-time SSA invariant verifier on every emitted function
     /// and fail fast on omitted-entry leaks or silent register zeroing.
     pub verify_invariants: bool,
+    /// Checkpoint v58: Optional guest RVA for compiler-instrumented Perfetto function
+    /// enter/exit tracing (`--v2-perfetto-trace`). Emits `@__c86_trace_fn(0, rva, 0)` on
+    /// entry and `@__c86_trace_fn(1, rva, 0)` before every return/tail-jump.
+    pub perfetto_trace_rva: Option<u32>,
 }
 
 impl Default for EmitOptions {
@@ -520,6 +524,7 @@ impl Default for EmitOptions {
             enable_pic1: false,
             pgo_hint: PgoFnHint::None,
             verify_invariants: false,
+            perfetto_trace_rva: None,
         }
     }
 }
@@ -3043,6 +3048,11 @@ fn emit_ir_impl(
             }
         }
         if b.id == BlockId(0) {
+            if let Some(trace_rva) = opts.perfetto_trace_rva {
+                em.needed_intrinsics
+                    .insert("declare void @__c86_trace_fn(i32, i32, i64)".to_string());
+                let _ = writeln!(em.ir, "  call void @__c86_trace_fn(i32 0, i32 {trace_rva}, i64 0)");
+            }
             if has_state_ptr && uses_rip_rel {
                 if let Some(anchor_base) = em.rip_anchor_base {
                     let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
@@ -6624,7 +6634,13 @@ fn emit_ir_impl(
                 rsp_out,
                 out_gprs,
                 out_xmms,
-            } => match mode {
+            } => {
+                if let Some(trace_rva) = opts.perfetto_trace_rva {
+                    em.needed_intrinsics
+                        .insert("declare void @__c86_trace_fn(i32, i32, i64)".to_string());
+                    let _ = writeln!(em.ir, "  call void @__c86_trace_fn(i32 1, i32 {trace_rva}, i64 0)");
+                }
+                match mode {
                 EmitMode::StandaloneSsa => {
                     if let Some(rv) = ret_val {
                         let _ = writeln!(em.ir, "  ret i64 {}", val_name(*rv));
@@ -6726,7 +6742,9 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  ret {ret_ty} {cur}");
                     }
                 }
-            },
+            }
+            }
+,
             Terminator::Deopt { target_rip, deopt } => {
                 // Unknown #158: `Terminator::Deopt` targets are compile-time unslid VAs
                 // (`deopt.guest_rip`); slide them by `%image_slide` so ASLR-relocated
@@ -6762,6 +6780,11 @@ fn emit_ir_impl(
                 }
             }
             Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
+                if let Some(trace_rva) = opts.perfetto_trace_rva {
+                    em.needed_intrinsics
+                        .insert("declare void @__c86_trace_fn(i32, i32, i64)".to_string());
+                    let _ = writeln!(em.ir, "  call void @__c86_trace_fn(i32 1, i32 {trace_rva}, i64 0)");
+                }
                 match mode {
                     EmitMode::GuestContext { .. } => {
                         for &(g, v) in out_gprs {
@@ -9255,5 +9278,28 @@ Between calls:
         opts.verify_invariants = true;
         emit_guest_context_function_ir_with_callees(&func, "v56_irred", &opts, false, &fast_map)
             .expect("irreducible mutually-recursive omitted Phi cycle must pass verify_invariants");
+    }
+
+    #[test]
+    fn v58_perfetto_fn_trace_emits_balanced_enter_exit() {
+        // mov rax, rcx; add rax, 1; ret
+        let code: &[u8] = &[0x48, 0x89, 0xc8, 0x48, 0x83, 0xc0, 0x01, 0xc3];
+        let func = lift_function("v58_trace", 0x14000_1234, code, &LiftConfig::default()).unwrap();
+        let mut opts = EmitOptions::default();
+        opts.perfetto_trace_rva = Some(0x1234);
+        let (ir, intrs, _) = emit_guest_context_function_ir(&func, "fn_1234", &opts, true)
+            .expect("emit");
+        assert!(
+            intrs.contains("declare void @__c86_trace_fn(i32, i32, i64)"),
+            "missing @__c86_trace_fn declaration: {intrs:?}"
+        );
+        assert!(
+            ir.contains("call void @__c86_trace_fn(i32 0, i32 4660, i64 0)"),
+            "missing enter trace call in IR:\n{ir}"
+        );
+        assert!(
+            ir.contains("call void @__c86_trace_fn(i32 1, i32 4660, i64 0)"),
+            "missing exit trace call in IR:\n{ir}"
+        );
     }
 }

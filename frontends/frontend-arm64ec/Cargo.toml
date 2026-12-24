@@ -11,6 +11,7 @@ crate-type = ["staticlib"]
 path = "src/lib.rs"
 
 [dependencies]
+aot-perfetto = { path = "../../crates/aot-perfetto", default-features = false }
 backend-aarch64 = { path = "../../crates/backend-aarch64" }
 blake3 = { version = "1.8.2", default-features = false }
 translator-config = { path = "../../crates/translator-config" }

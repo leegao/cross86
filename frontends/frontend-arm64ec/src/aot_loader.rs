@@ -1002,6 +1002,12 @@ fn record_deopt_and_maybe_demote(entry_rip: u64, target_rip: u64) {
         if cur == entry_rip {
             let cnt = HOT_DEOPT_COUNTS[idx].fetch_add(1, Ordering::Relaxed) + 1;
             if cnt == threshold && demote_aot_entry(entry_rip) {
+                crate::aot_trace::record_instant(
+                    crate::aot_trace::TraceCategory::HotDeoptDemote,
+                    (entry_rip & 0xffff_ffff) as u32,
+                    entry_rip,
+                    u64::from(cnt),
+                );
                 let mut msg = String::new();
                 let _ = write!(
                     &mut msg,
@@ -1447,6 +1453,17 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 b"c86_cpuid_handler_ptr",
                 cross86_aot_cpuid_bridge as *const () as u64,
             );
+        if crate::aot_trace::is_enabled() {
+            let _trace_patched = patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_trace_handler_ptr",
+                crate::aot_trace::cross86_aot_trace_v2_event as *const () as u64,
+            );
+        }
         let ic_cache_addr = find_exported_symbol_addr(
                 base_ptr,
                 dll_base,
@@ -2207,7 +2224,24 @@ pub fn try_execute_aot(thread: &mut crate::thread::ThreadState) -> bool {
     };
     // Unknown #81: Count entry before invoking AOT so process-terminating functions
     // (e.g. `main()` calling `ExitProcess` via `@__c86_ext_call`) still record their hit.
+    let _trace_aot = crate::aot_trace::TraceScope::enter(
+        crate::aot_trace::TraceCategory::AotEntry,
+        entry_rip.wrapping_sub(image_slide) as u32,
+        entry_rip,
+        0,
+    );
     let hits = AOT_EXEC_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if (hits & 0xfff) == 0 && crate::aot_trace::is_enabled() {
+        crate::aot_trace::record_counter(crate::aot_trace::CounterId::AotHits, hits);
+        crate::aot_trace::record_counter(
+            crate::aot_trace::CounterId::AotExtCalls,
+            AOT_EXT_CALLS.load(Ordering::Relaxed),
+        );
+        crate::aot_trace::record_counter(
+            crate::aot_trace::CounterId::AotDeopts,
+            AOT_DEOPT_HITS.load(Ordering::Relaxed),
+        );
+    }
     if hits == 1 {
         crate::hang_watchdog::maybe_start();
     }
@@ -3143,6 +3177,12 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
     orig_call_rsp: u64,
     orig_return_rip: Option<u64>,
 ) -> u64 {
+    let _trace_ext = crate::aot_trace::TraceScope::enter(
+        crate::aot_trace::TraceCategory::ExtCallBridge,
+        (target_rip & 0xffff_ffff) as u32,
+        target_rip,
+        0,
+    );
     let ec = AOT_EXT_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if is_aot_profile() {
         prof_inc(&PROF_EXT_RIP, &PROF_EXT_CNT, target_rip);
@@ -3320,6 +3360,12 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
         ntdll::debug_print(&msg);
     }
     sync_mini_to_guest(st, &mut ts.context, resume_target_rip);
+    let _trace_jit = crate::aot_trace::TraceScope::enter(
+        crate::aot_trace::TraceCategory::ExtCallJitFallback,
+        (resume_target_rip & 0xffff_ffff) as u32,
+        resume_target_rip,
+        return_rip,
+    );
     let _ret_guard = unsafe { ExtCallReturnGuard::enter(thread_ptr, return_rip) };
     match ts.run_jit_call_until(return_rip, expected_rsp) {
         Ok(()) => {

@@ -598,8 +598,30 @@ fn main() {
     }
 }
 
+#[derive(Debug, Clone)]
+enum V2PerfettoTraceMode {
+    Off,
+    All,
+    PgoHot,
+    Rvas(BTreeSet<u32>),
+}
+
+impl V2PerfettoTraceMode {
+    fn should_trace(&self, rva: u32, pgo_hot: Option<&BTreeSet<u32>>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::PgoHot => pgo_hot.map_or(false, |h| h.contains(&rva)),
+            Self::Rvas(set) => set.contains(&rva),
+        }
+    }
+}
+
 fn run() -> Result<(), String> {
     let t0 = Instant::now();
+    let mut perfetto_compile_trace_path: Option<String> = None;
+    let mut v2_perfetto_trace = V2PerfettoTraceMode::Off;
+    let mut compile_trace: Option<aot_perfetto::TraceBuffer> = None;
     let args: Vec<String> = std::env::args().collect();
     let mut positional: Vec<&str> = Vec::new();
     let mut shard_size: usize = 1000;
@@ -763,6 +785,18 @@ fn run() -> Result<(), String> {
             pgo_profile_path = Some(v.to_string());
         } else if a == "--enable-pic1" {
             enable_pic1_cli = true;
+        } else if let Some(v) = a.strip_prefix("--perfetto-compile-trace=") {
+            perfetto_compile_trace_path = Some(v.to_string());
+        } else if a == "--v2-perfetto-trace" || a == "--v2-perfetto-trace=all" {
+            v2_perfetto_trace = V2PerfettoTraceMode::All;
+        } else if a == "--v2-perfetto-trace=pgo" {
+            v2_perfetto_trace = V2PerfettoTraceMode::PgoHot;
+        } else if let Some(v) = a.strip_prefix("--v2-perfetto-trace=") {
+            let mut set = BTreeSet::new();
+            for rva in parse_rva_list(v)? {
+                set.insert(rva);
+            }
+            v2_perfetto_trace = V2PerfettoTraceMode::Rvas(set);
         } else if let Some(v) = a.strip_prefix("--fallback-manifest=") {
             fallback_manifest_path = Some(v.to_string());
         } else if let Some(v) = a.strip_prefix("--only-rva=") {
@@ -847,6 +881,18 @@ fn run() -> Result<(), String> {
         shard_bytes = 524_288; // 512 KB guest .text cap per shard (Unknown #147)
     }
     let total_guest_bytes: usize = funcs.iter().map(function_guest_bytes).sum();
+    if perfetto_compile_trace_path.is_some() {
+        let mut tb = aot_perfetto::TraceBuffer::with_capacity(65_536);
+        tb.register_name(1, "pe_load_and_cfg".to_string());
+        tb.register_name(2, "v2_prepass".to_string());
+        tb.register_name(3, "shard_clustering_lpt".to_string());
+        tb.register_name(4, "meta_obj_emit".to_string());
+        tb.register_name(5, "lld_link".to_string());
+        let load_end_ns = t0.elapsed().as_nanos() as u64;
+        tb.push(aot_perfetto::TraceRecord::new(0, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 1, funcs.len() as u64, 0));
+        tb.push(aot_perfetto::TraceRecord::new(load_end_ns, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 1, 0, 0));
+        compile_trace = Some(tb);
+    }
     let sharded = funcs.len() > shard_size
         || (shard_bytes > 0 && total_guest_bytes > shard_bytes && funcs.len() > 1);
     let backend_name = if use_aot_jit { "aot-jit" } else if use_v2_ir { "v2" } else { "llvm" };
@@ -1209,6 +1255,7 @@ fn run() -> Result<(), String> {
     let mut v2_dual_st_rvas: BTreeSet<u32> = BTreeSet::new();
     let mut v2_lifted_st_ir: BTreeMap<u64, String> = BTreeMap::new();
     let mut v2_ir_weights: BTreeMap<u32, usize> = BTreeMap::new();
+    let prepass_trace_start = t0.elapsed().as_nanos() as u64;
     if use_v2_ir && !pe.has_writable_code_section && sharded {
         let pre_t0 = Instant::now();
         let v2_lift_cfg = v2_lift_cfg_opt.as_ref().unwrap();
@@ -1792,13 +1839,16 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-            let fn_emit_opts = if let Some(spec) = v2_eh_specs.get(root_rva) {
+            let mut fn_emit_opts = if let Some(spec) = v2_eh_specs.get(root_rva) {
                 let mut opts = v2_emit_opts.clone();
                 opts.eh_spec = Some(spec.clone());
                 opts
             } else {
                 v2_emit_opts.clone()
             };
+            if v2_perfetto_trace.should_trace(*root_rva, None) {
+                fn_emit_opts.perfetto_trace_rva = Some(*root_rva);
+            }
             match aot_llvm_v2::emit_guest_context_function_ir_with_callees(
                 v2_fn,
                 sym,
@@ -2034,6 +2084,11 @@ fn run() -> Result<(), String> {
         } else {
             (None, None)
         };
+    let cluster_trace_start = t0.elapsed().as_nanos() as u64;
+    if let Some(tb) = compile_trace.as_mut() {
+        tb.push(aot_perfetto::TraceRecord::new(prepass_trace_start, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 2, 0, 0));
+        tb.push(aot_perfetto::TraceRecord::new(cluster_trace_start, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 2, 0, 0));
+    }
     let chunks: Vec<Vec<aot_cfg::FunctionSpanSet>> = if sharded && use_v2_ir {
         let ch = partition_shards_lpt(
             &funcs,
@@ -2083,6 +2138,11 @@ fn run() -> Result<(), String> {
             .collect()
     };
     let num_shards = chunks.len();
+    if let Some(tb) = compile_trace.as_mut() {
+        let cluster_end = t0.elapsed().as_nanos() as u64;
+        tb.push(aot_perfetto::TraceRecord::new(cluster_trace_start, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 3, num_shards as u64, 0));
+        tb.push(aot_perfetto::TraceRecord::new(cluster_end, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 3, 0, 0));
+    }
     let ctx = ShardCompileContext {
         input_pe,
         pe: &pe,
@@ -2113,6 +2173,8 @@ fn run() -> Result<(), String> {
         bisect: &bisect,
         linkage,
         sharded,
+        v2_perfetto_trace: &v2_perfetto_trace,
+        compile_t0: t0,
         num_shards,
         target_triple,
         target_features,
@@ -2212,6 +2274,30 @@ fn run() -> Result<(), String> {
         eprintln!("[shard-profile] top slowest shards (of {num_shards}):");
         for (idx, secs, nat, bytes, lo, hi) in by_time.into_iter().take(5) {
             eprintln!("  shard #{idx:03} ({lo:#x}..{hi:#x}): {secs:.2}s, {nat} native, {bytes} obj bytes");
+        }
+    }
+    if let Some(tb) = compile_trace.as_mut() {
+        for out in &shard_outputs {
+            let sid = 1000u32 + out.shard_idx as u32;
+            tb.register_name(sid, format!("shard_{:03}", out.shard_idx));
+            tb.push(aot_perfetto::TraceRecord::new(
+                out.start_ns,
+                out.worker_tid,
+                aot_perfetto::RecordKind::SliceBegin,
+                aot_perfetto::TraceCategory::CompilePhase,
+                sid,
+                out.native_count as u64,
+                out.obj_bytes_len as u64,
+            ));
+            tb.push(aot_perfetto::TraceRecord::new(
+                out.end_ns,
+                out.worker_tid,
+                aot_perfetto::RecordKind::SliceEnd,
+                aot_perfetto::TraceCategory::CompilePhase,
+                sid,
+                0,
+                0,
+            ));
         }
     }
     for out in shard_outputs {
@@ -2374,6 +2460,7 @@ fn run() -> Result<(), String> {
     fs::write(&rsp_path, &rsp)
         .map_err(|e| format!("failed to write '{}': {e}", rsp_path.display()))?;
 
+    let link_trace_start = t0.elapsed().as_nanos() as u64;
     let link = Command::new(&lld_link)
         .arg(format!("@{}", rsp_path.display()))
         .output()
@@ -2392,6 +2479,22 @@ fn run() -> Result<(), String> {
         .len();
     if dll_len == 0 {
         return Err(format!("lld-link produced a 0-byte DLL at '{}'", out_dll_path.display()));
+    }
+    if let Some(tb) = compile_trace.as_mut() {
+        let link_end = t0.elapsed().as_nanos() as u64;
+        tb.push(aot_perfetto::TraceRecord::new(link_trace_start, 1, aot_perfetto::RecordKind::SliceBegin, aot_perfetto::TraceCategory::CompilePhase, 5, dll_len, 0));
+        tb.push(aot_perfetto::TraceRecord::new(link_end, 1, aot_perfetto::RecordKind::SliceEnd, aot_perfetto::TraceCategory::CompilePhase, 5, 0, 0));
+    }
+    if let (Some(trace_path), Some(tb)) = (&perfetto_compile_trace_path, &compile_trace) {
+        let pftrace = tb.serialize_pftrace(1_000_000_000, "cross86-aot-compile", std::process::id());
+        fs::write(trace_path, &pftrace)
+            .map_err(|e| format!("failed to write --perfetto-compile-trace '{trace_path}': {e}"))?;
+        eprintln!(
+            "[perfetto] wrote compile trace '{}' ({} events, {} bytes)",
+            trace_path,
+            tb.len(),
+            pftrace.len()
+        );
     }
     eprintln!(
         "SUCCESS: Linked {} ({} bytes) with ZERO unresolved symbols in {:.2}s!",
@@ -2459,6 +2562,18 @@ fn emit_meta_sections(
         writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "@c86_ext_call_resume_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "@c86_ic_cache = dso_local dllexport global [1024 x i64] zeroinitializer, align 32\n").unwrap();
+        writeln!(ir, "@c86_trace_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
+        writeln!(ir, "define dso_local void @__c86_trace_fn(i32 %kind, i32 %rva, i64 %extra) noinline uwtable {{").unwrap();
+        writeln!(ir, "entry:").unwrap();
+        writeln!(ir, "  %h = load ptr, ptr @c86_trace_handler_ptr, align 8").unwrap();
+        writeln!(ir, "  %ok = icmp ne ptr %h, null").unwrap();
+        writeln!(ir, "  br i1 %ok, label %do_call, label %done").unwrap();
+        writeln!(ir, "do_call:").unwrap();
+        writeln!(ir, "  call void %h(i32 %kind, i32 %rva, i64 %extra)").unwrap();
+        writeln!(ir, "  br label %done").unwrap();
+        writeln!(ir, "done:").unwrap();
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "}}\n").unwrap();
         writeln!(ir, "define dso_local void @__c86_ext_call(i64 %target_rip, ptr %state) noinline uwtable {{").unwrap();
         writeln!(ir, "entry:").unwrap();
         writeln!(ir, "  %valid_rip = icmp ugt i64 %target_rip, 1").unwrap();
@@ -2794,6 +2909,8 @@ fn emit_meta_sections(
         used_ptrs.push("ptr @__c86_pic1_miss");
         used_ptrs.push("ptr @c86_cpuid_handler_ptr");
         used_ptrs.push("ptr @__c86_cpuid");
+        used_ptrs.push("ptr @c86_trace_handler_ptr");
+        used_ptrs.push("ptr @__c86_trace_fn");
     }
     writeln!(
         ir,
@@ -2834,6 +2951,8 @@ struct ShardCompileContext<'a> {
     bisect: &'a BisectFilter,
     linkage: EmitLinkage,
     sharded: bool,
+    v2_perfetto_trace: &'a V2PerfettoTraceMode,
+    compile_t0: Instant,
     num_shards: usize,
     target_triple: &'a str,
     target_features: &'a str,
@@ -2868,6 +2987,9 @@ struct ShardOutput {
     obj_bytes_len: usize,
     shard_idx: usize,
     elapsed_secs: f64,
+    start_ns: u64,
+    end_ns: u64,
+    worker_tid: u32,
     first_rva: u32,
     last_rva: u32,
 }
@@ -2924,6 +3046,7 @@ fn compile_shard(
     chunk: &[aot_cfg::FunctionSpanSet],
 ) -> Result<ShardOutput, String> {
     let shard_t0 = Instant::now();
+    let shard_start_ns = ctx.compile_t0.elapsed().as_nanos() as u64;
     let first_rva = chunk.first().map_or(0, |f| f.root_rva);
     let last_rva = chunk.last().map_or(0, |f| f.root_rva);
     let mut ir = String::new();
@@ -3076,6 +3199,10 @@ fn compile_shard(
                                 } else {
                                     aot_llvm_v2::PgoFnHint::Cold
                                 };
+                            }
+                            if ctx.v2_perfetto_trace.should_trace(root_rva, ctx.pgo_hot_rvas) {
+                                let eo = fn_eopts_owned.get_or_insert_with(|| eopts.clone());
+                                eo.perfetto_trace_rva = Some(root_rva);
                             }
                             let eff_eopts = fn_eopts_owned.as_ref().unwrap_or(eopts);
                             let pmask = ctx.v2_param_private_masks.get(&guest_va).copied().unwrap_or(0);
@@ -3524,6 +3651,9 @@ fn compile_shard(
         obj_bytes_len,
         shard_idx,
         elapsed_secs: shard_t0.elapsed().as_secs_f64(),
+        start_ns: shard_start_ns,
+        end_ns: ctx.compile_t0.elapsed().as_nanos() as u64,
+        worker_tid: (shard_idx as u32 % 64) + 10,
         first_rva,
         last_rva,
     })

@@ -931,6 +931,18 @@ impl Drop for PerfMapFile {
     }
 }
 
+/// Write raw bytes to a Windows/Wine DOS path (converted to an NT `\??\...` path)
+/// via `NtCreateFile` / `NtWriteFile`. Used by `aot_trace` to flush `.pftrace` files.
+pub(crate) fn write_dos_file(dos_path: &[u16], bytes: &[u8]) -> Result<(), i32> {
+    let nt_name = nt_path(dos_path).ok_or(STATUS_UNSUCCESSFUL)?;
+    let file = PerfMapFile::create_quiet(&nt_name)?;
+    if file.write(bytes) {
+        Ok(())
+    } else {
+        Err(STATUS_UNSUCCESSFUL)
+    }
+}
+
 pub(crate) fn write_failure_log(bytes: &[u8]) -> Option<Vec<u16>> {
     let thread = current_thread_info().ok();
     let mut path = windows_aarch64::config::environment_variable_ascii(b"TEMP")
