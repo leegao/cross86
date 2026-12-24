@@ -20,17 +20,17 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use spin::Mutex;
 
-pub use aot_perfetto::{CounterId, RecordKind, TraceCategory};
+pub use aot_perfetto::{CounterId, RecordKind, RingMode, TraceCategory};
 use aot_perfetto::{TraceBuffer, TraceRecord};
 
 /// 0 = uninitialized, 1 = disabled, 2 = enabled.
 static TRACE_STATE: AtomicU8 = AtomicU8::new(0);
 static FLUSHED: AtomicBool = AtomicBool::new(false);
+static SNAPSHOT_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static TRACE_FREQ_HZ: AtomicU64 = AtomicU64::new(0);
-/// Optional monotonic tick deadline after which `push_record` auto-flushes the trace
-/// (for GUI apps/games that are killed externally before `ProcessTerm` runs).
-/// `0` means disabled (flush only on `ProcessTerm`).
-static FLUSH_DEADLINE_TICKS: AtomicU64 = AtomicU64::new(0);
+static FLUSH_INTERVAL_TICKS: AtomicU64 = AtomicU64::new(0);
+static LAST_FLUSH_TICKS: AtomicU64 = AtomicU64::new(0);
+static PUSH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct TraceRuntime {
     buf: TraceBuffer,
@@ -70,31 +70,33 @@ fn init_slow() -> bool {
         .unwrap_or(DEFAULT_CAPACITY)
         .clamp(MIN_CAPACITY, MAX_CAPACITY);
 
+    // Default to `overwrite` so steady-state hot loops are never lost when startup
+    // initialization saturates the ring buffer (e.g. zstd LOREM_genWord).
+    // Set `CROSS86_AOT_PERFETTO_RING_MODE=drop` to preserve startup events instead.
+    let ring_mode = parse_env_ring_mode(b"CROSS86_AOT_PERFETTO_RING_MODE")
+        .unwrap_or(RingMode::Overwrite);
+
+    // Periodic non-destructive snapshot flush (default 5s; 0 disables) so timeout-killed
+    // GUI apps (AIO-Graphics-Test, KittyToy) still leave a valid `.pftrace` on disk.
+    let flush_secs = parse_env_usize(b"CROSS86_AOT_PERFETTO_FLUSH_SECS").unwrap_or(5);
+
     let freq = read_counter_freq();
     TRACE_FREQ_HZ.store(freq, Ordering::Relaxed);
-
-    if let Some(secs) = parse_env_usize(b"CROSS86_AOT_PERFETTO_FLUSH_AFTER_SECS") {
-        if secs > 0 {
-            let now = read_ticks();
-            let deadline = now.saturating_add((secs as u64).saturating_mul(freq));
-            FLUSH_DEADLINE_TICKS.store(deadline, Ordering::Release);
-            let mut msg = String::new();
-            let _ = write!(
-                &mut msg,
-                "AOT_PERFETTO: enabled capacity={} freq={} now={} flush_after_secs={} deadline={}",
-                capacity, freq, now, secs, deadline
-            );
-            crate::ntdll::debug_print(&msg);
-        }
+    if flush_secs > 0 {
+        FLUSH_INTERVAL_TICKS.store(freq.saturating_mul(flush_secs as u64), Ordering::Relaxed);
     } else {
-        let mut msg = String::new();
-        let _ = write!(
-            &mut msg,
-            "AOT_PERFETTO: enabled capacity={} freq={} flush_after_secs=0",
-            capacity, freq
-        );
-        crate::ntdll::debug_print(&msg);
+        FLUSH_INTERVAL_TICKS.store(0, Ordering::Relaxed);
     }
+    let now = read_ticks();
+    LAST_FLUSH_TICKS.store(now, Ordering::Relaxed);
+
+    let mut msg = String::new();
+    let _ = write!(
+        &mut msg,
+        "AOT_PERFETTO: enabled capacity={} freq={} now={} flush_secs={} mode={:?}",
+        capacity, freq, now, flush_secs, ring_mode
+    );
+    crate::ntdll::debug_print(&msg);
 
     let pid = crate::ntdll::current_thread_info()
         .map(|t| t.process_id as u32)
@@ -103,7 +105,7 @@ fn init_slow() -> bool {
     let mut guard = TRACE_RUNTIME.lock();
     if guard.is_none() {
         *guard = Some(TraceRuntime {
-            buf: TraceBuffer::with_capacity(capacity),
+            buf: TraceBuffer::with_mode(capacity, ring_mode),
             out_path_utf16: path,
             process_id: pid,
         });
@@ -129,10 +131,20 @@ fn parse_env_usize(name: &[u8]) -> Option<usize> {
     any.then_some(val)
 }
 
+fn parse_env_ring_mode(name: &[u8]) -> Option<RingMode> {
+    let raw = windows_aarch64::config::environment_variable_ascii(name)?;
+    let first = *raw.first()? as u8;
+    match first {
+        b'd' | b'D' => Some(RingMode::DropNewest),
+        b'o' | b'O' => Some(RingMode::Overwrite),
+        _ => None,
+    }
+}
+
 /// Read the hardware monotonic tick counter (`cntvct_el0` on AArch64).
 #[inline(always)]
 pub fn read_ticks() -> u64 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
     {
         let ticks: u64;
         // SAFETY: `cntvct_el0` is an unprivileged EL0 virtual counter register on AArch64.
@@ -141,7 +153,7 @@ pub fn read_ticks() -> u64 {
         }
         ticks
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
     {
         0
     }
@@ -150,7 +162,7 @@ pub fn read_ticks() -> u64 {
 /// Read the hardware counter frequency (`cntfrq_el0` on AArch64).
 #[inline(always)]
 fn read_counter_freq() -> u64 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
     {
         let freq: u64;
         // SAFETY: `cntfrq_el0` is an unprivileged EL0 frequency register on AArch64.
@@ -159,7 +171,7 @@ fn read_counter_freq() -> u64 {
         }
         if freq == 0 { 1_000_000_000 } else { freq }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm64ec")))]
     {
         1_000_000_000
     }
@@ -168,7 +180,7 @@ fn read_counter_freq() -> u64 {
 /// Fast current-thread identifier from TEB (fallback 1).
 #[inline(always)]
 fn current_tid_fast() -> u32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm64ec"))]
     {
         let teb: *const u8;
         // SAFETY: On Windows ARM64/ARM64EC, `x18` holds the current thread's TEB pointer.
@@ -197,8 +209,8 @@ fn push_record(
     if !is_enabled() {
         return;
     }
-    let ticks = read_ticks();
-    let rec = TraceRecord::new(ticks, current_tid_fast(), kind, cat, rva_or_id, arg0, arg1);
+    let now = read_ticks();
+    let rec = TraceRecord::new(now, current_tid_fast(), kind, cat, rva_or_id, arg0, arg1);
     if let Some(mut guard) = TRACE_RUNTIME.try_lock() {
         if let Some(rt) = guard.as_mut() {
             rt.buf.push(rec);
@@ -210,9 +222,9 @@ fn push_record(
             rt.buf.push(rec);
         }
     }
-    let deadline = FLUSH_DEADLINE_TICKS.load(Ordering::Relaxed);
-    if deadline != 0 && ticks >= deadline {
-        flush_with_reason("deadline");
+    let seq = PUSH_SEQ.fetch_add(1, Ordering::Relaxed);
+    if (seq & 0xfff) == 0 {
+        maybe_flush_snapshot(now);
     }
 }
 
@@ -284,13 +296,71 @@ pub extern "C" fn cross86_aot_trace_v2_event(kind: u32, rva: u32, extra: u64) {
     push_record(rec_kind, TraceCategory::V2FnTrace, rva, extra, 0);
 }
 
+/// Non-destructive periodic snapshot flush so timeout-killed GUI apps persist valid traces.
+#[cold]
+fn maybe_flush_snapshot(now_ticks: u64) {
+    let interval = FLUSH_INTERVAL_TICKS.load(Ordering::Relaxed);
+    if interval == 0 || FLUSHED.load(Ordering::Acquire) {
+        return;
+    }
+    let last = LAST_FLUSH_TICKS.load(Ordering::Relaxed);
+    if now_ticks.saturating_sub(last) < interval {
+        return;
+    }
+    if SNAPSHOT_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    LAST_FLUSH_TICKS.store(now_ticks, Ordering::Relaxed);
+
+    let snap = {
+        let guard = TRACE_RUNTIME.lock();
+        guard.as_ref().map(|rt| {
+            (
+                rt.buf.clone(),
+                rt.out_path_utf16.clone(),
+                rt.process_id,
+            )
+        })
+    };
+    if let Some((buf, path, pid)) = snap {
+        if !buf.is_empty() {
+            let freq = TRACE_FREQ_HZ.load(Ordering::Relaxed).max(1);
+            let event_count = buf.len();
+            let dropped = buf.dropped();
+            let pftrace = buf.serialize_pftrace(freq, "cross86-aot-runtime", pid);
+            let mut msg = String::new();
+            match crate::ntdll::write_dos_file(&path, &pftrace) {
+                Ok(()) => {
+                    let _ = write!(
+                        &mut msg,
+                        "AOT_PERFETTO: snapshot {} events ({} dropped, {} bytes)",
+                        event_count,
+                        dropped,
+                        pftrace.len()
+                    );
+                }
+                Err(status) => {
+                    let _ = write!(
+                        &mut msg,
+                        "AOT_PERFETTO: snapshot failed (NTSTATUS={:#x}, {} events, {} bytes)",
+                        status as u32,
+                        event_count,
+                        pftrace.len()
+                    );
+                }
+            }
+            crate::ntdll::debug_print(&msg);
+        }
+    }
+    SNAPSHOT_IN_PROGRESS.store(false, Ordering::Release);
+}
+
 /// Serialize buffered trace records to Perfetto `.pftrace` and write to `CROSS86_AOT_PERFETTO`.
 /// Safe to call multiple times; flushes at most once per process.
 pub fn flush_on_exit() {
-    flush_with_reason("exit");
-}
-
-fn flush_with_reason(reason: &str) {
     if TRACE_STATE.load(Ordering::Acquire) != 2 {
         return;
     }
@@ -298,7 +368,7 @@ fn flush_with_reason(reason: &str) {
         return;
     }
     TRACE_STATE.store(1, Ordering::Release);
-    FLUSH_DEADLINE_TICKS.store(0, Ordering::Release);
+    FLUSH_INTERVAL_TICKS.store(0, Ordering::Release);
     let mut guard = TRACE_RUNTIME.lock();
     let Some(rt) = guard.take() else {
         return;
@@ -308,13 +378,6 @@ fn flush_with_reason(reason: &str) {
     let freq = TRACE_FREQ_HZ.load(Ordering::Relaxed).max(1);
     let event_count = rt.buf.len();
     let dropped = rt.buf.dropped();
-    let mut start_msg = String::new();
-    let _ = write!(
-        &mut start_msg,
-        "AOT_PERFETTO: flushing reason={} events={} dropped={} freq={}",
-        reason, event_count, dropped, freq
-    );
-    crate::ntdll::debug_print(&start_msg);
     let pftrace = rt
         .buf
         .serialize_pftrace(freq, "cross86-aot-runtime", rt.process_id);

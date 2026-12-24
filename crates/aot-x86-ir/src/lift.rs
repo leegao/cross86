@@ -3734,7 +3734,11 @@ pub fn lift_function_with_rodata(
                     builder.write_operand(&inst, 0, w, res.expect("andn res"))?;
                     builder.cur_flags = flg.expect("andn flags");
                 }
-                Mnemonic::Ud2 => {
+                Mnemonic::Ud2 | Mnemonic::Int3 => {
+                    // Cold trap after noreturn calls (e.g. MSVC/Clang `__fastfail` /
+                    // `std::vector::__throw_length_error` followed by `int3` padding).
+                    // Lifting as a cold `Terminator::Deopt` avoids failing the entire
+                    // enclosing function (Unknown #186).
                     let tv = builder.emit_const(Width::W64, rip, rip);
                     let deopt = builder.snapshot_deopt(rip);
                     term = Some(Terminator::Deopt { target_rip: tv, deopt });
@@ -4803,5 +4807,32 @@ mod tests {
             "fallthrough edge must stay in-function and return, got {:?}",
             else_block.term
         );
+    }
+
+    #[test]
+    fn test_unknown186_cold_int3_after_noreturn_lifts_as_deopt() {
+        // Simulates `_ZN6x86fid10X86Encoder2ddEj`:
+        //   test ecx, ecx; jz cold; mov eax, ecx; ret
+        // cold:
+        //   int3
+        let bytes: &[u8] = &[
+            0x85, 0xC9,       // test ecx, ecx
+            0x74, 0x03,       // jz +3 (to int3 at offset 7)
+            0x89, 0xC8,       // mov eax, ecx
+            0xC3,             // ret
+            0xCC,             // int3
+        ];
+        let func = lift_function(
+            "test_cold_int3",
+            0x14000_7100,
+            bytes,
+            &LiftConfig::default(),
+        )
+        .expect("cold int3 block must lift cleanly instead of failing the function");
+        crate::verify::verify_function(&func).expect("IR must verify");
+        let has_int3_deopt = func.blocks.iter().any(|b| {
+            matches!(b.term, Terminator::Deopt { ref deopt, .. } if deopt.guest_rip == 0x14000_7107)
+        });
+        assert!(has_int3_deopt, "expected cold int3 block to terminate with Deopt at 0x140007107");
     }
 }

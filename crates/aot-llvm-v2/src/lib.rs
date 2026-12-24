@@ -2027,6 +2027,7 @@ pub fn emit_guest_context_function_ir_with_callees(
             for decl in &intrinsics {
                 let _ = writeln!(full, "{decl}");
             }
+            let _ = writeln!(full, "!95 = !{{!\"llvm.loop.unroll.disable\"}}\n!96 = distinct !{{!96, !95}}\n!98 = !{{!\"branch_weights\", i32 100000, i32 1}}\n!99 = !{{}}");
         }
         Ok((full, intrinsics, needs_deopt))
     } else {
@@ -3711,12 +3712,24 @@ fn emit_ir_impl(
                         } else {
                             ""
                         };
+                        let priv_md = if matches!(
+                            prov,
+                            MemProvenance::GuestStackFrame { escapes: false, .. }
+                                | MemProvenance::FreshAlloc { escapes: false }
+                                | MemProvenance::ThreadPrivateParam
+                                | MemProvenance::ThreadLocalGs
+                                | MemProvenance::ImmutableRdata { .. }
+                        ) {
+                            ", !c86.tso.relaxed !99"
+                        } else {
+                            ""
+                        };
                         match order {
                             MemOrder::Relaxed => {
                                 // Unknown #106: x86-64 relaxed guest loads (including movdqu/movups) may be unaligned.
                                 let _ = writeln!(
                                     em.ir,
-                                    "  {} = load {lty}, ptr {ptr}, align 1{inv}",
+                                    "  {} = load {lty}, ptr {ptr}, align 1{inv}{priv_md}",
                                     val_name(dst)
                                 );
                             }
@@ -3817,16 +3830,28 @@ fn emit_ir_impl(
                     ty,
                     addr,
                     val,
+                    prov,
                     order,
                     ..
                 } => {
                     let ptr = em.emit_addr(addr);
                     let (lty, align) = llvm_mem_ty(*ty);
                     let v = val_name(*val);
+                    let priv_md = if matches!(
+                        prov,
+                        MemProvenance::GuestStackFrame { escapes: false, .. }
+                            | MemProvenance::FreshAlloc { escapes: false }
+                            | MemProvenance::ThreadPrivateParam
+                            | MemProvenance::ThreadLocalGs
+                    ) {
+                        ", !c86.tso.relaxed !99"
+                    } else {
+                        ""
+                    };
                     match order {
                         MemOrder::Relaxed => {
                             // Unknown #106: x86-64 relaxed guest stores (including movdqu/movups) may be unaligned.
-                            let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1");
+                            let _ = writeln!(em.ir, "  store {lty} {v}, ptr {ptr}, align 1{priv_md}");
                         }
                         MemOrder::TsoRelease => {
                             // Phase B3: Respect tso_delay_set/tso_smt elision (StoreBarrier::None)
@@ -4605,10 +4630,22 @@ fn emit_ir_impl(
                         } else {
                             ""
                         };
+                        let priv_md = if matches!(
+                            prov,
+                            MemProvenance::GuestStackFrame { escapes: false, .. }
+                                | MemProvenance::FreshAlloc { escapes: false }
+                                | MemProvenance::ThreadPrivateParam
+                                | MemProvenance::ThreadLocalGs
+                                | MemProvenance::ImmutableRdata { .. }
+                        ) {
+                            ", !c86.tso.relaxed !99"
+                        } else {
+                            ""
+                        };
                         let sc = em.next_tmp();
                         match order {
                             MemOrder::Relaxed => {
-                                let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1{inv}");
+                                let _ = writeln!(em.ir, "  {sc} = load {sty}, ptr {ptr}, align 1{inv}{priv_md}");
                             }
                             MemOrder::TsoAcquire => {
                                 if tso_plan.elide_load_acquire(b.id, inst_idx) {
@@ -4668,6 +4705,7 @@ fn emit_ir_impl(
                     fp_w,
                     addr,
                     val,
+                    prov,
                     order,
                     ..
                 } => {
@@ -4676,13 +4714,24 @@ fn emit_ir_impl(
                         FpWidth::F32 => ("<4 x float>", "float", "i32", 4),
                         FpWidth::F64 => ("<2 x double>", "double", "i64", 8),
                     };
+                    let priv_md = if matches!(
+                        prov,
+                        MemProvenance::GuestStackFrame { escapes: false, .. }
+                            | MemProvenance::FreshAlloc { escapes: false }
+                            | MemProvenance::ThreadPrivateParam
+                            | MemProvenance::ThreadLocalGs
+                    ) {
+                        ", !c86.tso.relaxed !99"
+                    } else {
+                        ""
+                    };
                     let vv = em.next_tmp();
                     let sc = em.next_tmp();
                     let _ = writeln!(em.ir, "  {vv} = bitcast <2 x i64> {} to {vty}", val_name(*val));
                     let _ = writeln!(em.ir, "  {sc} = extractelement {vty} {vv}, i32 0");
                     match order {
                         MemOrder::Relaxed => {
-                            let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1");
+                            let _ = writeln!(em.ir, "  store {sty} {sc}, ptr {ptr}, align 1{priv_md}");
                         }
                         MemOrder::TsoRelease => {
                             let sb = tso_plan.store_barrier(b.id, inst_idx);
@@ -5460,9 +5509,7 @@ fn emit_ir_impl(
                         val_name(*val),
                         val_name(*count)
                     );
-                    if opts.tso_memop_fences {
-                        let _ = writeln!(em.ir, "  fence acquire");
-                    }
+                    // Store-only RepStos does not require trailing fence acquire under x86-TSO.
                 }
                 X86Op::RepStos { elem_w: Width::W32, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_STOSD_HELPER_IR.to_string());
@@ -5476,9 +5523,7 @@ fn emit_ir_impl(
                         val_name(*val),
                         val_name(*count)
                     );
-                    if opts.tso_memop_fences {
-                        let _ = writeln!(em.ir, "  fence acquire");
-                    }
+                    // Store-only RepStos does not require trailing fence acquire under x86-TSO.
                 }
                 X86Op::RepStos { elem_w: Width::W64, dst, val, count, df_zero: true } => {
                     em.needed_intrinsics.insert(REP_STOSQ_HELPER_IR.to_string());
@@ -5492,9 +5537,7 @@ fn emit_ir_impl(
                         val_name(*val),
                         val_name(*count)
                     );
-                    if opts.tso_memop_fences {
-                        let _ = writeln!(em.ir, "  fence acquire");
-                    }
+                    // Store-only RepStos does not require trailing fence acquire under x86-TSO.
                 }
                 X86Op::RepMovs { elem_w, dst, src, count, df_zero: true } => {
                     let (helper_ir, helper_name) = match elem_w {
@@ -9300,6 +9343,53 @@ Between calls:
         assert!(
             ir.contains("call void @__c86_trace_fn(i32 1, i32 4660, i64 0)"),
             "missing exit trace call in IR:\n{ir}"
+        );
+    }
+
+    #[test]
+    fn v59_unknown184_relaxed_stack_md_and_rep_stos_no_trailing_acquire() {
+        // Test 1: Proven non-escaping stack access emits `!c86.tso.relaxed !99` so
+        // Cross86PostO2TsoLowerPass sees through guest-stack spills/reloads.
+        //   sub rsp, 0x10; mov [rsp], rcx; mov [rdx], r8; mov rax, [rsp]; mov [rdx+8], r9; add rsp, 0x10; ret
+        let code: &[u8] = &[
+            0x48, 0x83, 0xEC, 0x10,       // sub rsp, 0x10
+            0x48, 0x89, 0x0C, 0x24,       // mov [rsp], rcx       (stack relaxed)
+            0x4C, 0x89, 0x02,             // mov [rdx], r8        (heap store #1 -> dmb ish)
+            0x48, 0x8B, 0x04, 0x24,       // mov rax, [rsp]       (stack relaxed)
+            0x4C, 0x89, 0x4A, 0x08,       // mov [rdx+8], r9      (heap store #2 -> dmb ishst)
+            0x48, 0x83, 0xC4, 0x10,       // add rsp, 0x10
+            0xC3,                         // ret
+        ];
+        let mut func = lift_function("u184_stack_md", 0x140030000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let ir = emit_function_ir(&func, &opts).expect("emit");
+        assert!(
+            ir.contains("!c86.tso.relaxed !99"),
+            "non-escaping stack load/store must emit !c86.tso.relaxed !99:
+{ir}"
+        );
+        let obj = compile_ir_to_arm64ec_obj(&ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "u184_stack_md");
+        assert_zero_forbidden_ec_regs(&dis);
+        assert!(
+            dis.contains("dmb	ishst") || dis.contains("dmb ishst"),
+            "second heap store across relaxed stack reload must downgrade to dmb ishst:
+{dis}"
+        );
+
+        // Test 2: RepStos (memset) emits leading `fence release` but NO spurious trailing `fence acquire`.
+        //   cld; rep stosb; ret
+        let stos_code: &[u8] = &[0xFC, 0xF3, 0xAA, 0xC3];
+        let mut sfunc = lift_function("u184_rep_stosb", 0x140031000, stos_code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut sfunc, &TsoConfig::default());
+        let sir = emit_function_ir(&sfunc, &opts).expect("emit");
+        assert!(sir.contains("fence release"), "RepStos must keep leading fence release:
+{sir}");
+        assert!(
+            !sir.contains("fence acquire"),
+            "store-only RepStos must not emit spurious trailing fence acquire:
+{sir}"
         );
     }
 }

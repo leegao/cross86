@@ -176,13 +176,40 @@ impl TraceRecord {
     }
 }
 
+/// Ring buffer overflow policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RingMode {
+    /// Keep the first `capacity` events and drop newer events once full.
+    /// Ideal for startup and early-frame call-stack capture.
+    #[default]
+    DropNewest,
+    /// Circular ring: overwrite the oldest event once full, preserving the most
+    /// recent `capacity` events in chronological order (ideal for steady-state
+    /// profiling when startup work would otherwise saturate the buffer).
+    Overwrite,
+}
+
+impl RingMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DropNewest => "drop",
+            Self::Overwrite => "overwrite",
+        }
+    }
+}
+
 /// Fixed-capacity trace event buffer.
 ///
-/// Uses drop-newest semantics once full (never corrupts already-captured startup
-/// and early-frame call-stack nesting) and tracks `dropped` explicitly.
+/// Supports both `RingMode::DropNewest` (default for `with_capacity`) and
+/// `RingMode::Overwrite` (circular ring for steady-state capture), tracking
+/// `dropped` explicitly in both modes.
+#[derive(Clone)]
 pub struct TraceBuffer {
     records: Vec<TraceRecord>,
     capacity: usize,
+    mode: RingMode,
+    write_idx: usize,
+    wrapped: bool,
     dropped: u64,
     base_ticks: u64,
     custom_names: BTreeMap<u32, String>,
@@ -190,14 +217,26 @@ pub struct TraceBuffer {
 
 impl TraceBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
+        Self::with_mode(capacity, RingMode::DropNewest)
+    }
+
+    pub fn with_mode(capacity: usize, mode: RingMode) -> Self {
         let cap = capacity.max(64);
         Self {
             records: Vec::with_capacity(cap),
             capacity: cap,
+            mode,
+            write_idx: 0,
+            wrapped: false,
             dropped: 0,
             base_ticks: 0,
             custom_names: BTreeMap::new(),
         }
+    }
+
+    #[inline]
+    pub fn mode(&self) -> RingMode {
+        self.mode
     }
 
     pub fn register_name(&mut self, id: u32, name: String) {
@@ -211,9 +250,25 @@ impl TraceBuffer {
         }
         if self.records.len() < self.capacity {
             self.records.push(rec);
+            self.write_idx = self.records.len() % self.capacity;
         } else {
             self.dropped = self.dropped.saturating_add(1);
+            if self.mode == RingMode::Overwrite {
+                self.records[self.write_idx] = rec;
+                self.write_idx = (self.write_idx + 1) % self.capacity;
+                self.wrapped = true;
+            }
         }
+    }
+
+    /// Iterate over buffered records in strict chronological order (oldest to newest).
+    pub fn iter_chronological(&self) -> impl Iterator<Item = &TraceRecord> {
+        let (first, second): (&[TraceRecord], &[TraceRecord]) = if self.wrapped {
+            (&self.records[self.write_idx..], &self.records[..self.write_idx])
+        } else {
+            (&self.records[..], &[])
+        };
+        first.iter().chain(second.iter())
     }
 
     #[inline]
@@ -233,6 +288,8 @@ impl TraceBuffer {
 
     pub fn clear(&mut self) {
         self.records.clear();
+        self.write_idx = 0;
+        self.wrapped = false;
         self.dropped = 0;
         self.base_ticks = 0;
     }
@@ -257,7 +314,7 @@ impl TraceBuffer {
         let mut thread_uuids: BTreeMap<u32, u64> = BTreeMap::new();
         let mut counter_uuids: BTreeMap<u32, u64> = BTreeMap::new();
 
-        for rec in &self.records {
+        for rec in self.iter_chronological() {
             if rec.kind == RecordKind::Counter as u8 {
                 if !counter_uuids.contains_key(&rec.rva) {
                     let cuuid = 0xC860_C000_0000_0000u64 | (rec.rva as u64);
@@ -275,9 +332,14 @@ impl TraceBuffer {
             }
         }
 
+        let effective_base = self
+            .iter_chronological()
+            .next()
+            .map(|r| r.ticks)
+            .unwrap_or(self.base_ticks);
         let mut name_buf = String::with_capacity(64);
-        for rec in &self.records {
-            let delta = rec.ticks.saturating_sub(self.base_ticks);
+        for rec in self.iter_chronological() {
+            let delta = rec.ticks.saturating_sub(effective_base);
             let ts_ns = Self::ticks_to_ns(delta, freq_hz);
             let cat = TraceCategory::from_u8(rec.category);
 
@@ -376,14 +438,20 @@ impl TraceBuffer {
         if self.dropped > 0 {
             if let Some(&first_tuuid) = thread_uuids.values().next() {
                 let last_ts = self
-                    .records
+                    .iter_chronological()
                     .last()
-                    .map(|r| Self::ticks_to_ns(r.ticks.saturating_sub(self.base_ticks), freq_hz))
+                    .map(|r| Self::ticks_to_ns(r.ticks.saturating_sub(effective_base), freq_hz))
                     .unwrap_or(0);
-                let anns = [DebugAnnotation {
-                    name: "dropped_events",
-                    value: AnnotationValue::Uint(self.dropped),
-                }];
+                let anns = [
+                    DebugAnnotation {
+                        name: "dropped_events",
+                        value: AnnotationValue::Uint(self.dropped),
+                    },
+                    DebugAnnotation {
+                        name: "ring_mode",
+                        value: AnnotationValue::Str(self.mode.as_str()),
+                    },
+                ];
                 writer.emit_slice_or_instant(
                     last_ts,
                     first_tuuid,

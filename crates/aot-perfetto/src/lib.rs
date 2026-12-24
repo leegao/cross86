@@ -15,7 +15,7 @@ pub mod schema;
 pub mod wire;
 
 pub use analyze::{SpanStats, TraceSummary, analyze_pftrace};
-pub use ring::{CounterId, RecordKind, TraceBuffer, TraceCategory, TraceRecord};
+pub use ring::{CounterId, RecordKind, RingMode, TraceBuffer, TraceCategory, TraceRecord};
 pub use schema::{AnnotationValue, DebugAnnotation, PftraceWriter, TrackEventType};
 pub use wire::WireError;
 
@@ -160,5 +160,41 @@ mod tests {
             summary.instant_counts.get("ring_buffer_overflow").copied(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn ring_overwrite_preserves_newest_in_chronological_order() {
+        let mut buf = TraceBuffer::with_mode(64, RingMode::Overwrite);
+        for i in 0..100u64 {
+            buf.push(TraceRecord::new(
+                1000 + i * 10,
+                7,
+                RecordKind::Instant,
+                TraceCategory::ExtCallBridge,
+                (0x1000 + i) as u32,
+                i,
+                0,
+            ));
+        }
+        assert_eq!(buf.len(), 64);
+        assert_eq!(buf.dropped(), 36);
+        let ticks: alloc::vec::Vec<u64> = buf.iter_chronological().map(|r| r.ticks).collect();
+        assert_eq!(ticks.len(), 64);
+        assert_eq!(ticks[0], 1000 + 36 * 10);
+        assert_eq!(ticks[63], 1000 + 99 * 10);
+        for w in ticks.windows(2) {
+            assert!(w[0] < w[1], "overwrite ring must serialize in chronological order");
+        }
+        // Snapshot serialization must be non-destructive and produce valid pftrace.
+        let bytes1 = buf.serialize_pftrace(1_000_000_000, "zstd.exe", 99);
+        let summary1 = analyze_pftrace(&bytes1).expect("valid snapshot pftrace");
+        assert_eq!(summary1.total_span_ns, 630); // (99 - 36) * 10 ns
+        assert_eq!(
+            summary1.instant_counts.get("ring_buffer_overflow").copied(),
+            Some(1)
+        );
+        // Buffer remains intact after snapshot.
+        assert_eq!(buf.len(), 64);
+        assert_eq!(buf.dropped(), 36);
     }
 }

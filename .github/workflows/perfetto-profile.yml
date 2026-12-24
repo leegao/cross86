@@ -694,12 +694,12 @@ jobs:
           TIMER_PID=$!
 
           START_NS=$(date +%s%N)
-          FLUSH_AFTER_SECS=$(( DURATION_SECONDS > 15 ? DURATION_SECONDS - 10 : (DURATION_SECONDS > 2 ? DURATION_SECONDS - 1 : 1) ))
-          echo "Auto-flush deadline: CROSS86_AOT_PERFETTO_FLUSH_AFTER_SECS=${FLUSH_AFTER_SECS}"
+          echo "Periodic snapshot flush: CROSS86_AOT_PERFETTO_FLUSH_SECS=5 (ring_mode=overwrite)"
           (
             cd game
             CROSS86_AOT_PERFETTO="$RUNTIME_TRACE_DOS" \
-              CROSS86_AOT_PERFETTO_FLUSH_AFTER_SECS="$FLUSH_AFTER_SECS" \
+              CROSS86_AOT_PERFETTO_FLUSH_SECS=5 \
+              CROSS86_AOT_PERFETTO_RING_MODE=overwrite \
               wine "$EXE_NAME" "${ARGS_ARR[@]}" 2>&1 | tee "../$LOG_FILE" || true
           )
           END_NS=$(date +%s%N)

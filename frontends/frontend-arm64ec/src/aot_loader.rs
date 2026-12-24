@@ -3179,7 +3179,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
 ) -> u64 {
     let _trace_ext = crate::aot_trace::TraceScope::enter(
         crate::aot_trace::TraceCategory::ExtCallBridge,
-        (target_rip & 0xffff_ffff) as u32,
+        target_rip.wrapping_sub(unsafe { (*st_ptr).image_slide }) as u32,
         target_rip,
         0,
     );
@@ -3362,7 +3362,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
     sync_mini_to_guest(st, &mut ts.context, resume_target_rip);
     let _trace_jit = crate::aot_trace::TraceScope::enter(
         crate::aot_trace::TraceCategory::ExtCallJitFallback,
-        (resume_target_rip & 0xffff_ffff) as u32,
+        resume_target_rip.wrapping_sub(st.image_slide) as u32,
         resume_target_rip,
         return_rip,
     );

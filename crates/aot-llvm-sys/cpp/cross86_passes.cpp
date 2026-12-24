@@ -469,6 +469,7 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
 
     LLVMContext& Ctx = F.getContext();
     unsigned StOnlyMDKind = Ctx.getMDKindID("c86.tso.st_only");
+    unsigned RelaxedMDKind = Ctx.getMDKindID("c86.tso.relaxed");
     MDNode* EmptyMD = MDNode::get(Ctx, {});
     bool Changed = false;
 
@@ -495,13 +496,15 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
             }
             if (auto* LI = dyn_cast<LoadInst>(&SI)) {
                 if (LI->hasMetadata(LLVMContext::MD_invariant_load) ||
-                    (!LI->isAtomic() && isThreadPrivateAlloca(LI->getPointerOperand()))) {
+                    (!LI->isAtomic() && (LI->hasMetadata(RelaxedMDKind) ||
+                                         isThreadPrivateAlloca(LI->getPointerOperand())))) {
                     continue;
                 }
                 return false;
             }
             if (auto* STI = dyn_cast<StoreInst>(&SI)) {
-                if (!STI->isAtomic() && isThreadPrivateAlloca(STI->getPointerOperand())) {
+                if (!STI->isAtomic() && (STI->hasMetadata(RelaxedMDKind) ||
+                                         isThreadPrivateAlloca(STI->getPointerOperand()))) {
                     continue;
                 }
                 return false;
@@ -521,6 +524,10 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
         bool PendingIsFull = false;
         bool PendingIsAcq = false;
         bool PendingIsStOnly = false;
+        // Tracks whether a full `dmb ish` has executed in this BB with NO subsequent
+        // shared load, call, or atomic. Preserved across downgraded `dmb ishst` fences
+        // so 3rd/4th/Nth post-inlining stores also downgrade to `dmb ishst` (Unknown #184).
+        bool PriorFullFence = false;
         bool SawLoad = false;
         bool SawStore = false;
         bool SawCallOrAtomic = false;
@@ -534,7 +541,7 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
 
                 if (Pending != nullptr) {
                     if (!SawLoad && !SawStore && !SawCallOrAtomic) {
-                        // Back-to-back fences with no intervening memory operations.
+                        // Back-to-back fences with no intervening shared memory operations.
                         if (PendingIsFull) {
                             if (Ord == AtomicOrdering::SequentiallyConsistent &&
                                 Pending->getOrdering() != AtomicOrdering::SequentiallyConsistent) {
@@ -543,6 +550,7 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
                                 PendingIsFull = true;
                                 PendingIsAcq = false;
                                 PendingIsStOnly = false;
+                                PriorFullFence = true;
                             } else {
                                 ToErase.push_back(FI);
                             }
@@ -555,6 +563,7 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
                             PendingIsFull = true;
                             PendingIsAcq = false;
                             PendingIsStOnly = false;
+                            PriorFullFence = true;
                             Changed = true;
                             continue;
                         } else if ((PendingIsAcq && IsAcq) || (PendingIsStOnly && IsStOnly)) {
@@ -562,11 +571,12 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
                             Changed = true;
                             continue;
                         }
-                    } else if (PendingIsFull && IsFull &&
+                    } else if (PriorFullFence && IsFull &&
                                Ord == AtomicOrdering::Release &&
                                !SawLoad && !SawCallOrAtomic && SawStore) {
                         // Post-inlining win: a prior full `dmb ish` already ordered all earlier
-                        // loads, and only non-atomic stores occurred since -> downgrade to `dmb ishst`.
+                        // loads, and only non-atomic shared stores occurred since -> downgrade
+                        // to `dmb ishst` while keeping `PriorFullFence = true`.
                         FI->setMetadata(StOnlyMDKind, EmptyMD);
                         IsStOnly = true;
                         IsFull = false;
@@ -578,28 +588,36 @@ PreservedAnalyses Cross86PostO2TsoLowerPass::run(Function& F, FunctionAnalysisMa
                 PendingIsFull = IsFull;
                 PendingIsAcq = IsAcq;
                 PendingIsStOnly = IsStOnly;
+                if (IsFull) {
+                    PriorFullFence = true;
+                }
                 SawLoad = false;
                 SawStore = false;
                 SawCallOrAtomic = false;
             } else if (auto* LI = dyn_cast<LoadInst>(&I)) {
                 if (LI->hasMetadata(LLVMContext::MD_invariant_load) ||
-                    (!LI->isAtomic() && isThreadPrivateAlloca(LI->getPointerOperand()))) {
+                    (!LI->isAtomic() && (LI->hasMetadata(RelaxedMDKind) ||
+                                         isThreadPrivateAlloca(LI->getPointerOperand())))) {
                     continue;
                 }
                 SawLoad = true;
+                PriorFullFence = false;
                 if (LI->isAtomic()) {
                     SawCallOrAtomic = true;
                 }
             } else if (auto* SI = dyn_cast<StoreInst>(&I)) {
-                if (!SI->isAtomic() && isThreadPrivateAlloca(SI->getPointerOperand())) {
+                if (!SI->isAtomic() && (SI->hasMetadata(RelaxedMDKind) ||
+                                        isThreadPrivateAlloca(SI->getPointerOperand()))) {
                     continue;
                 }
                 SawStore = true;
                 if (SI->isAtomic()) {
                     SawCallOrAtomic = true;
+                    PriorFullFence = false;
                 }
             } else if (I.mayReadOrWriteMemory()) {
                 SawCallOrAtomic = true;
+                PriorFullFence = false;
             }
         }
 

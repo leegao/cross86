@@ -531,10 +531,14 @@ pub fn analyze_with_features(
             let inst = &b.insts[idx];
             // Phase B3: Addr-dep `L1 -addr-> L2` orders L1 before L2 under `aarch64.cat`
             // regardless of whether L1 would otherwise emit `ldapr`/`ldapur`/`ldarb` or `dmb ishld`.
-            let (is_tso_acquire_load, dst_opt) = match &inst.op {
-                X86Op::Load { order, .. } => (*order == MemOrder::TsoAcquire, inst.dst),
-                X86Op::LoadScalarFp { order, .. } => (*order == MemOrder::TsoAcquire, inst.dst),
-                _ => (false, None),
+            let (is_tso_acquire_load, dst_opt, src_addr_opt) = match &inst.op {
+                X86Op::Load { addr, order, .. } => {
+                    (*order == MemOrder::TsoAcquire, inst.dst, Some(addr))
+                }
+                X86Op::LoadScalarFp { addr, order, .. } => {
+                    (*order == MemOrder::TsoAcquire, inst.dst, Some(addr))
+                }
+                _ => (false, None, None),
             };
             if !is_tso_acquire_load || plan.elided_load_acquires.contains(&(b.id, idx)) {
                 continue;
@@ -553,9 +557,13 @@ pub fn analyze_with_features(
                         if *order == MemOrder::TsoAcquire {
                             let addr_dep = addr.base.map_or(false, |v| deps.contains(&v))
                                 || addr.index.map_or(false, |(v, _)| deps.contains(&v));
+                            // ARMv8-A CoRR: two loads from the exact same address with no
+                            // intervening store/call are coherence-ordered (`fr;rf`), so if L2
+                            // is acquire-ordered, L1's trailing `dmb ishld` is redundant.
+                            let same_addr = src_addr_opt.map_or(false, |a1| a1 == addr);
                             let l2_ordered = !plan.elided_load_acquires.contains(&(b.id, j))
                                 || chain_ok.contains(&j);
-                            if addr_dep && l2_ordered {
+                            if (addr_dep || same_addr) && l2_ordered {
                                 elidable = true;
                             }
                         }
@@ -568,9 +576,10 @@ pub fn analyze_with_features(
                         if *order == MemOrder::TsoAcquire {
                             let addr_dep = addr.base.map_or(false, |v| deps.contains(&v))
                                 || addr.index.map_or(false, |(v, _)| deps.contains(&v));
+                            let same_addr = src_addr_opt.map_or(false, |a1| a1 == addr);
                             let l2_ordered = !plan.elided_load_acquires.contains(&(b.id, j))
                                 || chain_ok.contains(&j);
-                            if addr_dep && l2_ordered {
+                            if (addr_dep || same_addr) && l2_ordered {
                                 elidable = true;
                             }
                         }
@@ -967,6 +976,63 @@ mod tests {
             plan.loads_elided >= 1,
             "Phase 2 must elide the preceding non-atomic load's dmb ishld once store uses dmb ish, got {}",
             plan.loads_elided
+        );
+    }
+
+    #[test]
+    fn test_unknown184_same_addr_corr_elides_first_load_acquire() {
+        let mut f = X86Function::new("corr_same_addr", 0x2000);
+        let v_rsp = f.alloc_value();
+        let v_p = f.alloc_value();
+        let v_a = f.alloc_value();
+        let v_b = f.alloc_value();
+        let addr = AddrExpr::base_disp(v_p, 8);
+        f.blocks.push(BasicBlock {
+            id: BlockId(0),
+            guest_rip: 0x2000,
+            phis: vec![],
+            flag_phis: vec![],
+            insts: vec![
+                X86Inst {
+                    dst: Some(v_a),
+                    dst_width: Some(Width::W64),
+                    flag_def: None,
+                    guest_rip: 0x2000,
+                    op: X86Op::Load {
+                        ty: MemType::I64,
+                        addr: addr.clone(),
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                },
+                X86Inst {
+                    dst: Some(v_b),
+                    dst_width: Some(Width::W64),
+                    flag_def: None,
+                    guest_rip: 0x2004,
+                    op: X86Op::Load {
+                        ty: MemType::I64,
+                        addr,
+                        prov: MemProvenance::HeapOrGlobal,
+                        order: MemOrder::TsoAcquire,
+                    },
+                },
+            ],
+            term: Terminator::Ret {
+                ret_val: Some(v_b),
+                rsp_out: v_rsp,
+                out_gprs: vec![(Gpr::Rax, v_b), (Gpr::Rsp, v_rsp)],
+                out_xmms: vec![],
+            },
+        });
+        let plan = analyze(&f, false);
+        assert!(
+            plan.elide_load_acquire(BlockId(0), 0),
+            "first of two consecutive identical-address TsoAcquire loads must elide dmb ishld via CoRR"
+        );
+        assert!(
+            !plan.elide_load_acquire(BlockId(0), 1),
+            "second TsoAcquire load must retain its acquire ordering"
         );
     }
 }
