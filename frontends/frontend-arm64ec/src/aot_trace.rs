@@ -75,9 +75,25 @@ fn init_slow() -> bool {
 
     if let Some(secs) = parse_env_usize(b"CROSS86_AOT_PERFETTO_FLUSH_AFTER_SECS") {
         if secs > 0 {
-            let deadline = read_ticks().saturating_add((secs as u64).saturating_mul(freq));
+            let now = read_ticks();
+            let deadline = now.saturating_add((secs as u64).saturating_mul(freq));
             FLUSH_DEADLINE_TICKS.store(deadline, Ordering::Release);
+            let mut msg = String::new();
+            let _ = write!(
+                &mut msg,
+                "AOT_PERFETTO: enabled capacity={} freq={} now={} flush_after_secs={} deadline={}",
+                capacity, freq, now, secs, deadline
+            );
+            crate::ntdll::debug_print(&msg);
         }
+    } else {
+        let mut msg = String::new();
+        let _ = write!(
+            &mut msg,
+            "AOT_PERFETTO: enabled capacity={} freq={} flush_after_secs=0",
+            capacity, freq
+        );
+        crate::ntdll::debug_print(&msg);
     }
 
     let pid = crate::ntdll::current_thread_info()
@@ -196,7 +212,7 @@ fn push_record(
     }
     let deadline = FLUSH_DEADLINE_TICKS.load(Ordering::Relaxed);
     if deadline != 0 && ticks >= deadline {
-        flush_on_exit();
+        flush_with_reason("deadline");
     }
 }
 
@@ -271,6 +287,10 @@ pub extern "C" fn cross86_aot_trace_v2_event(kind: u32, rva: u32, extra: u64) {
 /// Serialize buffered trace records to Perfetto `.pftrace` and write to `CROSS86_AOT_PERFETTO`.
 /// Safe to call multiple times; flushes at most once per process.
 pub fn flush_on_exit() {
+    flush_with_reason("exit");
+}
+
+fn flush_with_reason(reason: &str) {
     if TRACE_STATE.load(Ordering::Acquire) != 2 {
         return;
     }
@@ -288,6 +308,13 @@ pub fn flush_on_exit() {
     let freq = TRACE_FREQ_HZ.load(Ordering::Relaxed).max(1);
     let event_count = rt.buf.len();
     let dropped = rt.buf.dropped();
+    let mut start_msg = String::new();
+    let _ = write!(
+        &mut start_msg,
+        "AOT_PERFETTO: flushing reason={} events={} dropped={} freq={}",
+        reason, event_count, dropped, freq
+    );
+    crate::ntdll::debug_print(&start_msg);
     let pftrace = rt
         .buf
         .serialize_pftrace(freq, "cross86-aot-runtime", rt.process_id);
