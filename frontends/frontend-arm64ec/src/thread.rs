@@ -473,6 +473,9 @@ impl ThreadState {
     /// Execute guest x86-64/ARM64EC code synchronously inside an external-call bridge
     /// until control returns cleanly to `(return_rip, expected_rsp)`.
     pub(crate) fn run_jit_call_until(&mut self, return_rip: u64, expected_rsp: u64) -> Result<(), ()> {
+        if let Some(runner) = self.runner.as_mut() {
+            runner.reset_transfer_caches_for_ext_call();
+        }
         loop {
             if self.context.rip == return_rip && self.context.gpr[4] == expected_rsp {
                 return Ok(());

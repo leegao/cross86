@@ -2457,6 +2457,7 @@ fn emit_meta_sections(
         // [guest_rip, trampoline_or_fn, body_fn_or_0, 0]). On hit with SMC epoch low-32 == 0,
         // dispatches directly via `blr` without entering the Rust bridge (`#cross86_aot_ext_call_bridge`).
         writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
+        writeln!(ir, "@c86_ext_call_resume_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "@c86_ic_cache = dso_local dllexport global [1024 x i64] zeroinitializer, align 32\n").unwrap();
         writeln!(ir, "define dso_local void @__c86_ext_call(i64 %target_rip, ptr %state) noinline uwtable {{").unwrap();
         writeln!(ir, "entry:").unwrap();
@@ -2531,6 +2532,13 @@ fn emit_meta_sections(
         writeln!(ir, "  %use_orig2 = and i1 %same_rip, %same_rsp").unwrap();
         writeln!(ir, "  %use_orig = or i1 %use_orig1, %use_orig2").unwrap();
         writeln!(ir, "  %resume_rip = select i1 %use_orig, i64 %target_rip, i64 %post_next").unwrap();
+        writeln!(ir, "  %h_resume = load ptr, ptr @c86_ext_call_resume_handler_ptr, align 8").unwrap();
+        writeln!(ir, "  %has_resume = icmp ne ptr %h_resume, null").unwrap();
+        writeln!(ir, "  br i1 %has_resume, label %slow_tail_resume, label %slow_tail_legacy").unwrap();
+        writeln!(ir, "slow_tail_resume:").unwrap();
+        writeln!(ir, "  tail call void %h_resume(i64 %resume_rip, ptr %state, i64 %rsp_val, i64 %ret_rip)").unwrap();
+        writeln!(ir, "  ret void").unwrap();
+        writeln!(ir, "slow_tail_legacy:").unwrap();
         writeln!(ir, "  %h_tail = load ptr, ptr @c86_ext_call_handler_ptr, align 8").unwrap();
         writeln!(ir, "  tail call void %h_tail(i64 %resume_rip, ptr %state)").unwrap();
         writeln!(ir, "  ret void").unwrap();

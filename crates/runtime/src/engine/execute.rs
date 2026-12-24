@@ -331,6 +331,16 @@ where
         self.ret_cache.clear();
     }
 
+    /// Reset fast return-transfer caches (`ret_cache` and call/ret prediction stack)
+    /// when crossing into a bounded synchronous JIT call (e.g. `run_jit_call_until`).
+    /// Prevents a stale `ret_cache` entry or `callret_stack` prediction from chaining
+    /// straight past the caller's `return_rip` into an AOT frame.
+    #[inline]
+    pub fn reset_transfer_caches_for_ext_call(&mut self) {
+        self.ret_cache.clear();
+        self.reset_callret_stack();
+    }
+
     #[inline]
     pub(super) fn refresh_translation_context(
         &mut self,

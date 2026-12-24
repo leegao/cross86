@@ -48,6 +48,45 @@ const STATUS_AOT_STRICT_FAILURE: i32 = 0xC000_0001u32 as i32; // STATUS_UNSUCCES
 
 static AOT_STRICT_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
 static AOT_DEBUG_CACHE: AtomicU8 = AtomicU8::new(0); // 0=uninit, 1=false, 2=true
+static DISABLE_IC_CACHE: AtomicU8 = AtomicU8::new(0);
+static DISABLE_TAIL_CHAIN: AtomicU8 = AtomicU8::new(0);
+static TRACE_DEOPT_CACHE: AtomicU8 = AtomicU8::new(0);
+static TRACE_TAIL_CACHE: AtomicU8 = AtomicU8::new(0);
+
+fn env_flag_cached(cache: &AtomicU8, name: &[u8]) -> bool {
+    let cached = cache.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
+    }
+    let enabled = match windows_aarch64::config::environment_variable_ascii(name) {
+        Some(val) => {
+            let decoded = String::from_utf16_lossy(&val);
+            let trimmed = decoded.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    };
+    cache.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+    enabled
+}
+
+fn is_ic_cache_disabled() -> bool {
+    env_flag_cached(&DISABLE_IC_CACHE, b"CROSS86_DISABLE_IC_CACHE")
+}
+
+fn is_tail_chain_disabled() -> bool {
+    env_flag_cached(&DISABLE_TAIL_CHAIN, b"CROSS86_DISABLE_TAIL_CHAIN")
+}
+
+fn is_trace_deopt() -> bool {
+    env_flag_cached(&TRACE_DEOPT_CACHE, b"CROSS86_AOT_TRACE_DEOPT")
+}
+
+fn is_trace_tail() -> bool {
+    env_flag_cached(&TRACE_TAIL_CACHE, b"CROSS86_AOT_TRACE_TAIL")
+}
 
 /// Returns true when `CROSS86_AOT_DEBUG=1` (or `true`/`yes`) is set in the process environment.
 /// Gates verbose per-hit diagnostic prints off the hot execution path.
@@ -1008,6 +1047,8 @@ unsafe extern "C" {
     fn cross86_deopt_trampoline();
     #[link_name = "#__cross86_aot_to_jit_bridge"]
     fn cross86_aot_to_jit_bridge();
+    #[link_name = "#__cross86_aot_to_jit_resume_bridge"]
+    fn cross86_aot_to_jit_resume_bridge();
     #[link_name = "#__cross86_aot_call_arm64ec"]
     fn cross86_aot_call_arm64ec(ec_target: u64, state: *mut MiniGuestState);
 }
@@ -1387,6 +1428,15 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 opt_size,
                 b"c86_ext_call_handler_ptr",
                 cross86_aot_to_jit_bridge as *const () as u64,
+            );
+        let _ext_call_resume_patched = patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_ext_call_resume_handler_ptr",
+                cross86_aot_to_jit_resume_bridge as *const () as u64,
             );
         let _cpuid_patched = patch_exported_handler(
                 base_ptr,
@@ -2496,12 +2546,12 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     st.next_rip = target_rip;
     record_deopt_and_maybe_demote(entry_rip, target_rip);
 
-    if hit_no <= 10 || (hit_no % 250 == 0) {
+    if is_trace_deopt() || hit_no <= 10 || (hit_no % 250 == 0) {
         let mut msg = String::new();
         let _ = write!(
             &mut msg,
-            "AOT deopt #{}! target_rip={:#x} frames_unwound={} frames_reconstructed={} written_mask={:#x} new_rsp={:#x}",
-            hit_no, target_rip, frames_unwound, frames_reconstructed, already_written_mask, st.gpr[4]
+            "AOT deopt #{}! entry_rip={:#x} target_rip={:#x} frames_unwound={} frames_reconstructed={} written_mask={:#x} new_rsp={:#x} thunk_sp={:#x}",
+            hit_no, entry_rip, target_rip, frames_unwound, frames_reconstructed, already_written_mask, st.gpr[4], thunk_sp
         );
         ntdll::debug_print(&msg);
     }
@@ -3063,6 +3113,36 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     target_rip: u64,
     st_ptr: *mut MiniGuestState,
 ) -> u64 {
+    if st_ptr.is_null() {
+        strict_abort("Phase 3.6 ext_call bridge entered with null MiniGuestState");
+    }
+    let orig_call_rsp = unsafe { (*st_ptr).gpr[4] };
+    let orig_return_rip = fast_read_stack_u64(orig_call_rsp);
+    unsafe { cross86_aot_ext_call_bridge_inner(target_rip, st_ptr, orig_call_rsp, orig_return_rip) }
+}
+
+/// Resume variant invoked by `@__c86_ext_call` `slow_tail:` when an IC-cached callee exits
+/// non-normally (e.g. a mid-function `TailJump` like `__mingw_pformat`'s switch table).
+/// Preserves the caller's `orig_call_rsp` and `orig_return_rip` instead of re-reading `[st.gpr[4]]`.
+#[unsafe(export_name = "#cross86_aot_ext_call_resume_bridge")]
+pub unsafe extern "C" fn cross86_aot_ext_call_resume_bridge(
+    resume_rip: u64,
+    st_ptr: *mut MiniGuestState,
+    orig_call_rsp: u64,
+    orig_return_rip: u64,
+) -> u64 {
+    if st_ptr.is_null() {
+        strict_abort("Phase 3.6 ext_call resume bridge entered with null MiniGuestState");
+    }
+    unsafe { cross86_aot_ext_call_bridge_inner(resume_rip, st_ptr, orig_call_rsp, Some(orig_return_rip)) }
+}
+
+unsafe fn cross86_aot_ext_call_bridge_inner(
+    target_rip: u64,
+    st_ptr: *mut MiniGuestState,
+    orig_call_rsp: u64,
+    orig_return_rip: Option<u64>,
+) -> u64 {
     let ec = AOT_EXT_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     if is_aot_profile() {
         prof_inc(&PROF_EXT_RIP, &PROF_EXT_CNT, target_rip);
@@ -3070,12 +3150,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
             dump_aot_profile("ext_periodic");
         }
     }
-    if st_ptr.is_null() {
-        strict_abort("Phase 3.6 ext_call bridge entered with null MiniGuestState");
-    }
     let st = unsafe { &mut *st_ptr };
-    let orig_call_rsp = st.gpr[4];
-    let orig_return_rip = fast_read_stack_u64(orig_call_rsp);
     let mut resume_target_rip = target_rip;
     let mut aot_fast_ran = false;
 
@@ -3084,6 +3159,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     // `st.next_rip` untouched), `st.image_slide`, `st.smc_epoch_ptr`, and `orig_call_rsp` /
     // `orig_return_rip` (in case the callee tail-calls or deopts with a modified guest RSP).
     if let Some(return_rip) = orig_return_rip {
+        if st.gpr[4] == orig_call_rsp {
         if let Some((_, _, thread_ptr, _)) = find_active_deopt_anchor() {
             if !thread_ptr.is_null() {
                 let saved_slide = st.image_slide;
@@ -3141,7 +3217,8 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                     // calls the callee directly on the caller's host stack without establishing
                     // a new `thunk_sp`, so a deopt inside an IC-cached callee unwinds right
                     // through `@__c86_ext_call` and destroys all outer AOT caller frames.
-                    let can_cache_ic = !has_deopt
+                    let can_cache_ic = !is_ic_cache_disabled()
+                        && !has_deopt
                         && !did_deopt
                         && ic_cache_addr != 0
                         && smc_epoch_ptr == saved_smc
@@ -3162,7 +3239,8 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                     // `rsp == orig_call_rsp`, `callee_next_rip > 1`, `callee_next_rip != cur_rip`).
                     // NEVER chain directly into AOT after a deopt: `deopt_unwinder` may have only
                     // reconstructed a partial `written_mask`, so deopts must hand off to JIT.
-                    if !did_deopt
+                    if !is_tail_chain_disabled()
+                        && !did_deopt
                         && callee_next_rip > 1
                         && callee_next_rip != cur_rip
                         && st.gpr[4] == orig_call_rsp
@@ -3170,9 +3248,19 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                         if can_cache_ic {
                             populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body);
                         }
+                        if is_trace_tail() {
+                            let mut msg = String::new();
+                            let _ = write!(&mut msg, "AOT tail_chain hop={}: {:#x} -> {:#x} rsp={:#x}", _hop, cur_rip, callee_next_rip, st.gpr[4]);
+                            ntdll::debug_print(&msg);
+                        }
                         cur_rip = callee_next_rip;
                         resume_target_rip = callee_next_rip;
                         continue;
+                    }
+                    if is_trace_tail() && (did_deopt || (callee_next_rip != return_rip && callee_next_rip != 0)) {
+                        let mut msg = String::new();
+                        let _ = write!(&mut msg, "AOT ext_exit cur={:#x} next={:#x} ret={:#x} rsp={:#x} orig_rsp={:#x} did_deopt={} has_deopt={} can_ic={}", cur_rip, callee_next_rip, return_rip, st.gpr[4], orig_call_rsp, did_deopt, has_deopt, can_cache_ic);
+                        ntdll::debug_print(&msg);
                     }
                     if callee_next_rip != 0
                         && !(callee_next_rip == cur_rip && st.gpr[4] == orig_call_rsp)
@@ -3185,6 +3273,7 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
                 st.smc_epoch_ptr = saved_smc;
                 st.next_rip = saved_next;
             }
+        }
         }
     }
 
@@ -3225,14 +3314,29 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
 
     let expected_rsp = call_rsp.wrapping_add(8);
     let ts = unsafe { &mut *thread_ptr };
+    if is_trace_tail() {
+        let mut msg = String::new();
+        let _ = write!(&mut msg, "AOT jit_fallback target={:#x} resume={:#x} ret={:#x} rsp={:#x} exp_rsp={:#x} aot_ran={}", target_rip, resume_target_rip, return_rip, call_rsp, expected_rsp, aot_fast_ran);
+        ntdll::debug_print(&msg);
+    }
     sync_mini_to_guest(st, &mut ts.context, resume_target_rip);
     let _ret_guard = unsafe { ExtCallReturnGuard::enter(thread_ptr, return_rip) };
     match ts.run_jit_call_until(return_rip, expected_rsp) {
         Ok(()) => {
+            if is_trace_tail() {
+                let mut msg = String::new();
+                let _ = write!(&mut msg, "AOT jit_return ok=true target={:#x} ctx_rip={:#x}", target_rip, ts.context.rip);
+                ntdll::debug_print(&msg);
+            }
             sync_guest_to_mini(&ts.context, st, st.image_slide, st.smc_epoch_ptr, None);
             0
         }
         Err(()) => {
+            if is_trace_tail() {
+                let mut msg = String::new();
+                let _ = write!(&mut msg, "AOT jit_return ok=false target={:#x} ctx_rip={:#x}", target_rip, ts.context.rip);
+                ntdll::debug_print(&msg);
+            }
             let resume_rip = ts.context.rip;
             let outer = unsafe { &mut *outer_state_ptr };
             sync_guest_to_mini(

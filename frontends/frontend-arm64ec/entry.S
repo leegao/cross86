@@ -862,6 +862,32 @@ native_func __cross86_aot_to_jit_bridge
   ldp x19, x20, [sp], #208
   ret
 
+native_func __cross86_aot_to_jit_resume_bridge
+  stp x19, x20, [sp, #-208]!
+  stp x21, x22, [sp, #16]
+  stp x25, x26, [sp, #32]
+  stp x27, x29, [sp, #48]
+  str x30,      [sp, #64]
+  stp q8,  q9,  [sp, #80]
+  stp q10, q11, [sp, #112]
+  stp q12, q13, [sp, #144]
+  stp q14, q15, [sp, #176]
+  bl "#cross86_aot_ext_call_resume_bridge"
+  cbz x0, 1f
+  mov sp, x0
+  b __cross86_jit_to_aot_thunk_epilogue
+1:
+  ldp q14, q15, [sp, #176]
+  ldp q12, q13, [sp, #144]
+  ldp q10, q11, [sp, #112]
+  ldp q8,  q9,  [sp, #80]
+  ldr x30,      [sp, #64]
+  ldp x27, x29, [sp, #48]
+  ldp x25, x26, [sp, #32]
+  ldp x21, x22, [sp, #16]
+  ldp x19, x20, [sp], #208
+  ret
+
 // Phase 3.6 Direct ARM64EC Win32 DLL Invocation Bridge via `$ientry_thunk`.
 // ARM64EC-strict: uses ZERO forbidden registers (no x13, x14, x23, x24, x28, q16..q31).
 // Signature: void __cross86_aot_call_arm64ec(uint64_t ec_target /*x0*/, MiniGuestState* st /*x1*/)
