@@ -494,7 +494,7 @@ jobs:
             python3 curl tar xz-utils zstd unzip p7zip-full xvfb \
             libpulse0 libasound2t64 libgl1 libvulkan1 \
             libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1 libxfixes3 \
-            libxinerama1 libxxf86vm1 libfreetype6 fontconfig procps
+            libxinerama1 libxxf86vm1 libfreetype6 fontconfig procps xdotool
 
       - name: Download ${{ matrix.display_name }} binaries
         env:
@@ -660,18 +660,34 @@ jobs:
             read -ra ARGS_ARR <<< "$EXE_ARGS"
           fi
 
-          # Graceful shutdown timer: send SIGTERM first so ProcessTerm flushes
-          # the runtime .pftrace buffer before falling back to SIGKILL.
+          # Graceful shutdown timer: send WM_DELETE_WINDOW via xdotool so GUI apps
+          # exit through Windows ExitProcess -> ProcessTerm and flush the runtime
+          # .pftrace buffer. POSIX SIGTERM kills the Wine host process before
+          # ProcessTerm runs, so keep it strictly as a fallback.
           (
             sleep "$DURATION_SECONDS"
-            echo "[${DISPLAY_NAME} Profiler] ${DURATION_SECONDS}s reached; sending SIGTERM to flush Perfetto trace..."
-            pkill -TERM -f "$EXE_NAME" 2>/dev/null || true
-            for _ in $(seq 1 10); do
+            echo "[${DISPLAY_NAME} Profiler] ${DURATION_SECONDS}s reached; requesting graceful window close (WM_CLOSE) to flush Perfetto trace..."
+            if command -v xdotool >/dev/null 2>&1; then
+              for wid in $(DISPLAY=:99 xdotool search --onlyvisible --name "." 2>/dev/null || true); do
+                DISPLAY=:99 xdotool windowclose "$wid" 2>/dev/null || true
+              done
+            fi
+            for _ in $(seq 1 15); do
               if ! pgrep -f "$EXE_NAME" >/dev/null 2>&1; then
                 break
               fi
               sleep 1
             done
+            if pgrep -f "$EXE_NAME" >/dev/null 2>&1; then
+              echo "[${DISPLAY_NAME} Profiler] Still running after WM_CLOSE; sending SIGTERM fallback..."
+              pkill -TERM -f "$EXE_NAME" 2>/dev/null || true
+              for _ in $(seq 1 5); do
+                if ! pgrep -f "$EXE_NAME" >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 1
+              done
+            fi
             pkill -9 -f "$EXE_NAME" 2>/dev/null || true
             wineserver -k 2>/dev/null || true
           ) &
