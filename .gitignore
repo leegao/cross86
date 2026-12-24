@@ -20,3 +20,6 @@ crates/crosscheck/harness/harness-x86
 artifacts/
 docs/
 patches/llvm21-cross86-aot-cc124.patch.bak
+predownloaded/
+pull_github_artifacts.sh
+archive-cross86.zip
