@@ -546,8 +546,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p traces
-          cp -f "aot_in/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
-          cp -f aot_in/*.pftrace aot_in/*.txt traces/ 2>/dev/null || true
+          cp -f "aot_in/game/${EXE_NAME}.aot.dll" "game/${EXE_NAME}.aot.dll"
+          cp -f aot_in/traces/*.pftrace aot_in/traces/*.txt traces/ 2>/dev/null || true
           test -f "game/${EXE_NAME}"
           test -f "game/${EXE_NAME}.aot.dll"
           ls -lh game/ traces/
