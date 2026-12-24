@@ -464,7 +464,7 @@ jobs:
 
   profile-run:
     name: Profile ${{ matrix.display_name }} (runtime Perfetto)
-    needs: [aot-compile]
+    needs: [build-tools, aot-compile]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     strategy:
