@@ -729,12 +729,20 @@ pub fn lift_function_with_rodata(
     leaders.insert(entry_rip);
     for sw in switches.values() {
         load_rip_to_switch_idx.insert(sw.load_rip, (sw.jmp_rip, sw.idx_gpr));
-        switch_elided_rips.insert(sw.load_rip);
-        switch_elided_rips.insert(sw.add_rip);
+        if sw.elide_load_and_add {
+            if sw.load_rip != sw.jmp_rip {
+                switch_elided_rips.insert(sw.load_rip);
+            }
+            if let Some(add_rip) = sw.add_rip {
+                switch_elided_rips.insert(add_rip);
+            }
+        }
         for &t in &sw.targets {
             leaders.insert(t);
         }
-        leaders.insert(sw.default_rip);
+        if let Some(def) = sw.default_rip {
+            leaders.insert(def);
+        }
     }
     for inst in &decoded {
         let m = inst.mnemonic();
@@ -841,7 +849,7 @@ pub fn lift_function_with_rodata(
                             if let Some(&tpos) = bb_id_to_pos.get(&tid) { succ.push(tpos); }
                         }
                     }
-                    if let Some(&did) = rip_to_bb.get(&sw.default_rip) {
+                    if let Some(&did) = sw.default_rip.and_then(|d| rip_to_bb.get(&d)) {
                         if let Some(&dpos) = bb_id_to_pos.get(&did) { succ.push(dpos); }
                     }
                 }
@@ -2030,11 +2038,60 @@ pub fn lift_function_with_rodata(
                             };
                             targets.push(tbb);
                         }
-                        let Some(&default) = rip_to_bb.get(&sw.default_rip) else {
-                            return Err(LiftError::UnsupportedMnemonic {
-                                rip,
-                                mnemonic: Mnemonic::Jmp,
+                        let default = if let Some(def_rip) = sw.default_rip {
+                            let Some(&def_bb) = rip_to_bb.get(&def_rip) else {
+                                return Err(LiftError::UnsupportedMnemonic {
+                                    rip,
+                                    mnemonic: Mnemonic::Jmp,
+                                });
+                            };
+                            def_bb
+                        } else {
+                            // Unbounded contiguous `.rdata` jump table (e.g. computed-goto VM):
+                            // emit a sound synthetic TailJump fallback block for out-of-range indices.
+                            let tv = builder.read_operand(inst, 0, Width::W64)?;
+                            let fb_id = BlockId(next_synthetic_bb_id);
+                            next_synthetic_bb_id += 1;
+                            let mut in_gprs = BTreeMap::new();
+                            for g in Gpr::ALL {
+                                in_gprs.insert(g, builder.func.alloc_value());
+                            }
+                            let mut in_xmms = BTreeMap::new();
+                            for x in Xmm::ALL {
+                                in_xmms.insert(x, builder.func.alloc_value());
+                            }
+                            let in_fl = builder.func.alloc_flag();
+                            let out_gprs: Vec<(Gpr, ValueId)> =
+                                Gpr::ALL.iter().map(|&g| (g, in_gprs[&g])).collect();
+                            let out_xmms: Vec<(Xmm, ValueId)> = Xmm::ALL
+                                .iter()
+                                .filter_map(|&x| {
+                                    if builder.written_xmms.contains(&x) {
+                                        Some((x, in_xmms[&x]))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            builder.block_in_gpr.insert(fb_id, in_gprs.clone());
+                            builder.block_in_xmm.insert(fb_id, in_xmms.clone());
+                            builder.block_in_flags.insert(fb_id, in_fl);
+                            builder.block_out_gpr.insert(fb_id, in_gprs);
+                            builder.block_out_xmm.insert(fb_id, in_xmms);
+                            builder.block_out_flags.insert(fb_id, in_fl);
+                            synthetic_blocks.push(BasicBlock {
+                                id: fb_id,
+                                guest_rip: rip,
+                                phis: Vec::new(),
+                                flag_phis: Vec::new(),
+                                insts: Vec::new(),
+                                term: Terminator::TailJump {
+                                    target_rip: tv,
+                                    out_gprs,
+                                    out_xmms,
+                                },
                             });
+                            fb_id
                         };
                         term = Some(Terminator::Switch {
                             idx,
@@ -3797,8 +3854,14 @@ pub fn lift_function_with_rodata(
                     );
                     builder.write_xmm(dst_x, res.expect("cvtsi2fp"));
                 }
-                Mnemonic::Sqrtss | Mnemonic::Sqrtsd => {
-                    let fp_w = if m == Mnemonic::Sqrtss { FpWidth::F32 } else { FpWidth::F64 };
+                Mnemonic::Sqrtss | Mnemonic::Sqrtsd | Mnemonic::Rcpss | Mnemonic::Rsqrtss => {
+                    let (op, fp_w) = match m {
+                        Mnemonic::Sqrtss => (FpBinOp::Sqrt, FpWidth::F32),
+                        Mnemonic::Sqrtsd => (FpBinOp::Sqrt, FpWidth::F64),
+                        Mnemonic::Rcpss => (FpBinOp::Rcp, FpWidth::F32),
+                        Mnemonic::Rsqrtss => (FpBinOp::Rsqrt, FpWidth::F32),
+                        _ => unreachable!(),
+                    };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
                         LiftError::UnsupportedOperand {
                             rip,
@@ -3811,14 +3874,90 @@ pub fn lift_function_with_rodata(
                         Some(Width::W128),
                         false,
                         X86Op::ScalarFp {
-                            op: FpBinOp::Sqrt,
+                            op,
                             fp_w,
                             dst_vec,
                             src_vec,
                         },
                         rip,
                     );
-                    builder.write_xmm(dst_x, res.expect("sqrtss/sd"));
+                    builder.write_xmm(dst_x, res.expect("scalar fp unary"));
+                }
+                Mnemonic::Sqrtps | Mnemonic::Sqrtpd | Mnemonic::Rcpps | Mnemonic::Rsqrtps => {
+                    let (op, fp_w) = match m {
+                        Mnemonic::Sqrtps => (FpBinOp::Sqrt, FpWidth::F32),
+                        Mnemonic::Sqrtpd => (FpBinOp::Sqrt, FpWidth::F64),
+                        Mnemonic::Rcpps => (FpBinOp::Rcp, FpWidth::F32),
+                        Mnemonic::Rsqrtps => (FpBinOp::Rsqrt, FpWidth::F32),
+                        _ => unreachable!(),
+                    };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::PackedFp {
+                            op,
+                            fp_w,
+                            lhs: rhs,
+                            rhs,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("packed fp unary"));
+                }
+                Mnemonic::Cmpss | Mnemonic::Cmpsd => {
+                    let fp_w = if m == Mnemonic::Cmpss { FpWidth::F32 } else { FpWidth::F64 };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let pred = (inst.immediate(2) & 7) as u8;
+                    let dst_vec = builder.read_xmm(dst_x);
+                    let src_vec = builder.read_xmm_or_mem_scalar_fp(&inst, 1, fp_w)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::ScalarFpCmpMask {
+                            pred,
+                            fp_w,
+                            dst_vec,
+                            src_vec,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("cmpss/cmpsd"));
+                }
+                Mnemonic::Cmpps | Mnemonic::Cmppd => {
+                    let fp_w = if m == Mnemonic::Cmpps { FpWidth::F32 } else { FpWidth::F64 };
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let pred = (inst.immediate(2) & 7) as u8;
+                    let lhs = builder.read_xmm(dst_x);
+                    let rhs = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(
+                        Some(Width::W128),
+                        false,
+                        X86Op::PackedFpCmpMask {
+                            pred,
+                            fp_w,
+                            lhs,
+                            rhs,
+                        },
+                        rip,
+                    );
+                    builder.write_xmm(dst_x, res.expect("cmpps/cmppd"));
                 }
                 // --- Phase 5.3: First-Class Static-Depth SSA `double` x87 FPU Modeling ---
                 Mnemonic::Fld => {

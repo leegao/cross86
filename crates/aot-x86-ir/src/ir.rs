@@ -200,6 +200,8 @@ pub enum FpBinOp {
     Mul,
     Div,
     Sqrt,
+    Rcp,
+    Rsqrt,
     Min,
     Max,
 }
@@ -525,6 +527,20 @@ pub enum X86Op {
         lhs: ValueId,
         rhs: ValueId,
     },
+    /// SSE/SSE2 scalar FP predicate compare (`CMPSS`/`CMPSD`) writing all-1s/0s mask to lane 0, preserving upper lanes.
+    ScalarFpCmpMask {
+        pred: u8,
+        fp_w: FpWidth,
+        dst_vec: ValueId,
+        src_vec: ValueId,
+    },
+    /// SSE/SSE2 packed FP predicate compare (`CMPPS`/`CMPPD`) writing all-1s/0s mask per lane.
+    PackedFpCmpMask {
+        pred: u8,
+        fp_w: FpWidth,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
     /// SSE2 128-bit bitwise op (`XORPS`/`ANDPS`/`ORPS`/`PXOR`/`PAND`/`POR`).
     VecBitwise {
         op: VecBitOp,
@@ -842,11 +858,13 @@ impl X86Inst {
                 out.push(*count);
             }
             X86Op::ScalarFp { dst_vec, src_vec, .. }
+            | X86Op::ScalarFpCmpMask { dst_vec, src_vec, .. }
             | X86Op::MergeScalarFp { dst_vec, src_vec, .. } => {
                 out.push(*dst_vec);
                 out.push(*src_vec);
             }
             X86Op::PackedFp { lhs, rhs, .. }
+            | X86Op::PackedFpCmpMask { lhs, rhs, .. }
             | X86Op::VecBitwise { lhs, rhs, .. }
             | X86Op::VecIntBin { lhs, rhs, .. }
             | X86Op::FpCmp { lhs, rhs, .. }
@@ -1054,11 +1072,13 @@ impl X86Inst {
                 f(count);
             }
             X86Op::ScalarFp { dst_vec, src_vec, .. }
+            | X86Op::ScalarFpCmpMask { dst_vec, src_vec, .. }
             | X86Op::MergeScalarFp { dst_vec, src_vec, .. } => {
                 f(dst_vec);
                 f(src_vec);
             }
             X86Op::PackedFp { lhs, rhs, .. }
+            | X86Op::PackedFpCmpMask { lhs, rhs, .. }
             | X86Op::VecBitwise { lhs, rhs, .. }
             | X86Op::VecIntBin { lhs, rhs, .. }
             | X86Op::FpCmp { lhs, rhs, .. }

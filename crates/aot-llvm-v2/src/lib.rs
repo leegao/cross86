@@ -862,8 +862,24 @@ fn fp_binop_llvm(op: FpBinOp) -> &'static str {
         FpBinOp::Mul => "fmul",
         FpBinOp::Div => "fdiv",
         FpBinOp::Sqrt => "sqrt",
+        FpBinOp::Rcp => "rcp",
+        FpBinOp::Rsqrt => "rsqrt",
         FpBinOp::Min => "min",
         FpBinOp::Max => "max",
+    }
+}
+
+fn sse_fp_cmp_pred(pred: u8) -> &'static str {
+    match pred & 7 {
+        0 => "oeq",
+        1 => "olt",
+        2 => "ole",
+        3 => "uno",
+        4 => "une",
+        5 => "uge",
+        6 => "ugt",
+        7 => "ord",
+        _ => unreachable!(),
     }
 }
 
@@ -4539,6 +4555,39 @@ fn emit_ir_impl(
                             };
                             em.needed_intrinsics.insert(format!("declare {sty} {intr}({sty})"));
                             let _ = writeln!(em.ir, "  {r0} = call {sty} {intr}({sty} {s0})");
+                        } else if matches!(op, FpBinOp::Rcp) {
+                            if matches!(mode, EmitMode::StandaloneSsa) {
+                                let _ = writeln!(em.ir, "  {r0} = fdiv float 1.0, {s0}");
+                            } else {
+                                // Match cross86 JIT `emit_scalar_estimate` bit-for-bit on ARM64:
+                                // frecpe + frecps + fmul (1 Newton-Raphson step).
+                                em.needed_intrinsics.insert("declare float @llvm.aarch64.neon.frecpe.f32(float)".to_string());
+                                em.needed_intrinsics.insert("declare float @llvm.aarch64.neon.frecps.f32(float, float)".to_string());
+                                let est = em.next_tmp();
+                                let step = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {est} = call float @llvm.aarch64.neon.frecpe.f32(float {s0})");
+                                let _ = writeln!(em.ir, "  {step} = call float @llvm.aarch64.neon.frecps.f32(float {est}, float {s0})");
+                                let _ = writeln!(em.ir, "  {r0} = fmul float {est}, {step}");
+                            }
+                        } else if matches!(op, FpBinOp::Rsqrt) {
+                            if matches!(mode, EmitMode::StandaloneSsa) {
+                                em.needed_intrinsics.insert("declare float @llvm.sqrt.f32(float)".to_string());
+                                let sq = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {sq} = call float @llvm.sqrt.f32(float {s0})");
+                                let _ = writeln!(em.ir, "  {r0} = fdiv float 1.0, {sq}");
+                            } else {
+                                // Match cross86 JIT `emit_scalar_estimate` bit-for-bit on ARM64:
+                                // frsqrte + fmul + frsqrts + fmul (1 Newton-Raphson step).
+                                em.needed_intrinsics.insert("declare float @llvm.aarch64.neon.frsqrte.f32(float)".to_string());
+                                em.needed_intrinsics.insert("declare float @llvm.aarch64.neon.frsqrts.f32(float, float)".to_string());
+                                let est = em.next_tmp();
+                                let prod = em.next_tmp();
+                                let step = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {est} = call float @llvm.aarch64.neon.frsqrte.f32(float {s0})");
+                                let _ = writeln!(em.ir, "  {prod} = fmul float {s0}, {est}");
+                                let _ = writeln!(em.ir, "  {step} = call float @llvm.aarch64.neon.frsqrts.f32(float {prod}, float {est})");
+                                let _ = writeln!(em.ir, "  {r0} = fmul float {step}, {est}");
+                            }
                         } else if matches!(op, FpBinOp::Min | FpBinOp::Max) {
                             let pred = if matches!(op, FpBinOp::Min) { "olt" } else { "ogt" };
                             let cmp = em.next_tmp();
@@ -4565,7 +4614,43 @@ fn emit_ir_impl(
                         let res = em.next_tmp();
                         let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(*lhs));
                         let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(*rhs));
-                        if matches!(op, FpBinOp::Min | FpBinOp::Max) {
+                        if matches!(op, FpBinOp::Sqrt) {
+                            let intr = match fp_w {
+                                FpWidth::F32 => "@llvm.sqrt.v4f32",
+                                FpWidth::F64 => "@llvm.sqrt.v2f64",
+                            };
+                            em.needed_intrinsics.insert(format!("declare {vty} {intr}({vty})"));
+                            let _ = writeln!(em.ir, "  {res} = call {vty} {intr}({vty} {rv})");
+                        } else if matches!(op, FpBinOp::Rcp) {
+                            if matches!(mode, EmitMode::StandaloneSsa) {
+                                let _ = writeln!(em.ir, "  {res} = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, {rv}");
+                            } else {
+                                em.needed_intrinsics.insert("declare <4 x float> @llvm.aarch64.neon.frecpe.v4f32(<4 x float>)".to_string());
+                                em.needed_intrinsics.insert("declare <4 x float> @llvm.aarch64.neon.frecps.v4f32(<4 x float>, <4 x float>)".to_string());
+                                let est = em.next_tmp();
+                                let step = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {est} = call <4 x float> @llvm.aarch64.neon.frecpe.v4f32(<4 x float> {rv})");
+                                let _ = writeln!(em.ir, "  {step} = call <4 x float> @llvm.aarch64.neon.frecps.v4f32(<4 x float> {est}, <4 x float> {rv})");
+                                let _ = writeln!(em.ir, "  {res} = fmul <4 x float> {est}, {step}");
+                            }
+                        } else if matches!(op, FpBinOp::Rsqrt) {
+                            if matches!(mode, EmitMode::StandaloneSsa) {
+                                em.needed_intrinsics.insert("declare <4 x float> @llvm.sqrt.v4f32(<4 x float>)".to_string());
+                                let sq = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {sq} = call <4 x float> @llvm.sqrt.v4f32(<4 x float> {rv})");
+                                let _ = writeln!(em.ir, "  {res} = fdiv <4 x float> <float 1.0, float 1.0, float 1.0, float 1.0>, {sq}");
+                            } else {
+                                em.needed_intrinsics.insert("declare <4 x float> @llvm.aarch64.neon.frsqrte.v4f32(<4 x float>)".to_string());
+                                em.needed_intrinsics.insert("declare <4 x float> @llvm.aarch64.neon.frsqrts.v4f32(<4 x float>, <4 x float>)".to_string());
+                                let est = em.next_tmp();
+                                let prod = em.next_tmp();
+                                let step = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {est} = call <4 x float> @llvm.aarch64.neon.frsqrte.v4f32(<4 x float> {rv})");
+                                let _ = writeln!(em.ir, "  {prod} = fmul <4 x float> {rv}, {est}");
+                                let _ = writeln!(em.ir, "  {step} = call <4 x float> @llvm.aarch64.neon.frsqrts.v4f32(<4 x float> {prod}, <4 x float> {est})");
+                                let _ = writeln!(em.ir, "  {res} = fmul <4 x float> {step}, {est}");
+                            }
+                        } else if matches!(op, FpBinOp::Min | FpBinOp::Max) {
                             let pred = if matches!(op, FpBinOp::Min) { "olt" } else { "ogt" };
                             let bty = match fp_w {
                                 FpWidth::F32 => "<4 x i1>",
@@ -4579,6 +4664,68 @@ fn emit_ir_impl(
                             let _ = writeln!(em.ir, "  {res} = {fop} {vty} {lv}, {rv}");
                         }
                         let _ = writeln!(em.ir, "  {} = bitcast {vty} {res} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::ScalarFpCmpMask {
+                    pred,
+                    fp_w,
+                    dst_vec,
+                    src_vec,
+                } => {
+                    if let Some(dst) = inst.dst {
+                        let (vty, sty, ivty, isty) = match fp_w {
+                            FpWidth::F32 => ("<4 x float>", "float", "<4 x i32>", "i32"),
+                            FpWidth::F64 => ("<2 x double>", "double", "<2 x i64>", "i64"),
+                        };
+                        let dv = em.next_tmp();
+                        let sv = em.next_tmp();
+                        let d0 = em.next_tmp();
+                        let s0 = em.next_tmp();
+                        let cmp = em.next_tmp();
+                        let mask = em.next_tmp();
+                        let div = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let pstr = sse_fp_cmp_pred(*pred);
+                        let _ = writeln!(em.ir, "  {dv} = bitcast <2 x i64> {} to {vty}", val_name(*dst_vec));
+                        let _ = writeln!(em.ir, "  {sv} = bitcast <2 x i64> {} to {vty}", val_name(*src_vec));
+                        let _ = writeln!(em.ir, "  {d0} = extractelement {vty} {dv}, i32 0");
+                        let _ = writeln!(em.ir, "  {s0} = extractelement {vty} {sv}, i32 0");
+                        let _ = writeln!(em.ir, "  {cmp} = fcmp {pstr} {sty} {d0}, {s0}");
+                        let _ = writeln!(em.ir, "  {mask} = sext i1 {cmp} to {isty}");
+                        if matches!(fp_w, FpWidth::F32) {
+                            let _ = writeln!(em.ir, "  {div} = bitcast <2 x i64> {} to {ivty}", val_name(*dst_vec));
+                            let _ = writeln!(em.ir, "  {rv} = insertelement {ivty} {div}, {isty} {mask}, i32 0");
+                            let _ = writeln!(em.ir, "  {} = bitcast {ivty} {rv} to <2 x i64>", val_name(dst));
+                        } else {
+                            let _ = writeln!(em.ir, "  {} = insertelement <2 x i64> {}, i64 {mask}, i32 0", val_name(dst), val_name(*dst_vec));
+                        }
+                    }
+                }
+                X86Op::PackedFpCmpMask {
+                    pred,
+                    fp_w,
+                    lhs,
+                    rhs,
+                } => {
+                    if let Some(dst) = inst.dst {
+                        let (vty, bty, ivty) = match fp_w {
+                            FpWidth::F32 => ("<4 x float>", "<4 x i1>", "<4 x i32>"),
+                            FpWidth::F64 => ("<2 x double>", "<2 x i1>", "<2 x i64>"),
+                        };
+                        let lv = em.next_tmp();
+                        let rv = em.next_tmp();
+                        let cmp = em.next_tmp();
+                        let mask = em.next_tmp();
+                        let pstr = sse_fp_cmp_pred(*pred);
+                        let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {vty}", val_name(*lhs));
+                        let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {vty}", val_name(*rhs));
+                        let _ = writeln!(em.ir, "  {cmp} = fcmp {pstr} {vty} {lv}, {rv}");
+                        if matches!(fp_w, FpWidth::F32) {
+                            let _ = writeln!(em.ir, "  {mask} = sext {bty} {cmp} to {ivty}");
+                            let _ = writeln!(em.ir, "  {} = bitcast {ivty} {mask} to <2 x i64>", val_name(dst));
+                        } else {
+                            let _ = writeln!(em.ir, "  {} = sext {bty} {cmp} to <2 x i64>", val_name(dst));
+                        }
                     }
                 }
                 X86Op::VecBitwise { op, lhs, rhs } => {
@@ -4874,7 +5021,7 @@ fn emit_ir_impl(
                             FpBinOp::Sub => "fsub",
                             FpBinOp::Mul => "fmul",
                             FpBinOp::Div => "fdiv",
-                            FpBinOp::Sqrt | FpBinOp::Min | FpBinOp::Max => unreachable!("X87BinF64 does not use Sqrt/Min/Max"),
+                            FpBinOp::Sqrt | FpBinOp::Rcp | FpBinOp::Rsqrt | FpBinOp::Min | FpBinOp::Max => unreachable!("X87BinF64 does not use Sqrt/Rcp/Rsqrt/Min/Max"),
                         };
                         let _ = writeln!(em.ir, "  {d_out} = {mop} double {dl}, {dr}");
                         let _ = writeln!(em.ir, "  {} = bitcast double {d_out} to i64", val_name(dst));
@@ -9391,5 +9538,87 @@ Between calls:
             "store-only RepStos must not emit spurious trailing fence acquire:
 {sir}"
         );
+    }
+
+    #[test]
+    fn v61_sse_rcp_rsqrt_and_cmp_mask_compile_clean_arm64ec() {
+        // rsqrtss xmm0, xmm1; rcpss xmm2, xmm3; cmpless xmm0, xmm2; cmpltsd xmm1, xmm3; cmpps xmm0, xmm1, 0; ret
+        let code: &[u8] = &[
+            0xF3, 0x0F, 0x52, 0xC1,       // rsqrtss xmm0, xmm1
+            0xF3, 0x0F, 0x53, 0xD3,       // rcpss xmm2, xmm3
+            0xF3, 0x0F, 0xC2, 0xC2, 0x02, // cmpless xmm0, xmm2
+            0xF2, 0x0F, 0xC2, 0xCB, 0x01, // cmpltsd xmm1, xmm3
+            0x0F, 0xC2, 0xC1, 0x00,       // cmpeqps xmm0, xmm1
+            0xC3,                         // ret
+        ];
+        let mut func = lift_function("v61_sse_ops", 0x140061000, code, &LiftConfig::default()).expect("lift");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (fn_ir, intrs, _) = emit_guest_context_function_ir(&func, "v61_sse_ops", &opts, true).expect("emit");
+        assert!(fn_ir.contains("@llvm.aarch64.neon.frsqrte.f32"), "missing frsqrte:\n{fn_ir}");
+        assert!(fn_ir.contains("@llvm.aarch64.neon.frecpe.f32"), "missing frecpe:\n{fn_ir}");
+        assert!(fn_ir.contains("fcmp ole float"), "missing cmpless:\n{fn_ir}");
+        assert!(fn_ir.contains("fcmp olt double"), "missing cmpltsd:\n{fn_ir}");
+        let mut mod_ir = String::from("target triple = \"arm64ec-pc-windows-msvc\"\n");
+        for decl in &intrs {
+            mod_ir.push_str(decl);
+            mod_ir.push('\n');
+        }
+        mod_ir.push_str(&fn_ir);
+        mod_ir.push_str("!99 = !{}\n");
+        let obj = compile_ir_to_arm64ec_obj(&mod_ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "v61_sse_ops");
+        assert_zero_forbidden_ec_regs(&dis);
+        assert!(dis.contains("frsqrte"), "missing ARM64 frsqrte:\n{dis}");
+        assert!(dis.contains("frecpe"), "missing ARM64 frecpe:\n{dis}");
+    }
+
+    #[test]
+    fn v61_unbounded_computed_goto_switch_compiles_with_sound_tailjump_fallback() {
+        //   0x140062000: push r12                       (41 54)
+        //   0x140062002: lea r12, [rip + 0x0FF7]        (4c 8d 25 f7 0f 00 00) -> 0x140063000
+        //   0x140062009: jmp qword ptr [r12 + rax*8]    (41 ff 24 c4)
+        //   0x14006200d: add rcx, 1                     (48 83 c1 01)
+        //   0x140062011: pop r12                        (41 5c)
+        //   0x140062013: ret                            (c3)
+        let code: &[u8] = &[
+            0x41, 0x54,
+            0x4c, 0x8d, 0x25, 0xf7, 0x0f, 0x00, 0x00,
+            0x41, 0xff, 0x24, 0xc4,
+            0x48, 0x83, 0xc1, 0x01,
+            0x41, 0x5c,
+            0xc3,
+        ];
+        let mut tbl = Vec::new();
+        tbl.extend_from_slice(&0x14006200du64.to_le_bytes());
+        tbl.extend_from_slice(&0x140062011u64.to_le_bytes());
+        tbl.extend_from_slice(&0u64.to_le_bytes());
+        let rodata = [aot_x86_ir::jump_table::RodataSlice {
+            va: 0x140063000,
+            bytes: &tbl,
+        }];
+        let mut func = aot_x86_ir::lift::lift_function_with_rodata(
+            "v61_cgoto",
+            0x140062000,
+            code,
+            &LiftConfig::default(),
+            &rodata,
+        )
+        .expect("lift computed goto");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        assert_eq!(aot_x86_ir::verify_function(&func), Ok(()));
+        let opts = EmitOptions::default();
+        let (fn_ir, intrs, _) = emit_guest_context_function_ir(&func, "v61_cgoto", &opts, true).expect("emit");
+        assert!(fn_ir.contains("switch i64"), "expected LLVM switch IR:\n{fn_ir}");
+        let mut mod_ir = String::from("target triple = \"arm64ec-pc-windows-msvc\"\n");
+        for decl in &intrs {
+            mod_ir.push_str(decl);
+            mod_ir.push('\n');
+        }
+        mod_ir.push_str(&fn_ir);
+        mod_ir.push_str("\n!99 = !{}\n");
+        let obj = compile_ir_to_arm64ec_obj(&mod_ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "v61_cgoto");
+        assert_zero_forbidden_ec_regs(&dis);
     }
 }
