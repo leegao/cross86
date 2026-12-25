@@ -180,6 +180,11 @@ pub struct ThreadState {
     native_exclusive: NativeExclusiveState,
     pub(crate) aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
     pub(crate) aot_deopt_depth: usize,
+    /// Checkpoint v64 (Unknown #201): Per-thread deopt counter & IC-deopt handoff flag so
+    /// `#cross86_aot_ic_deopt_call` detects deopts without reading global `AOT_DEOPT_HITS`
+    /// and prevents `cross86_aot_ext_call_resume_bridge` from re-entering AOT after a deopt.
+    pub(crate) aot_deopt_count: u64,
+    pub(crate) aot_last_ic_deopted: bool,
     /// Unknown #111: preserves a `DispatchTarget` (e.g. `KiUserExceptionDispatcher`
     /// after `#DE`/`#AV` in JIT) produced inside `run_jit_call_until` while unwinding
     /// out of an AOT deopt frame so `run_until_native` dispatches it immediately
@@ -214,6 +219,8 @@ impl ThreadState {
             native_exclusive: NativeExclusiveState::default(),
             aot_deopt_anchors: [crate::aot_loader::AotDeoptAnchor::EMPTY; crate::aot_loader::AOT_DEOPT_ANCHOR_CAP],
             aot_deopt_depth: 0,
+            aot_deopt_count: 0,
+            aot_last_ic_deopted: false,
             pending_dispatch_target: None,
             diag_aot_entry_va: AtomicU64::new(0),
             diag_last_deopt_rva: AtomicU64::new(0),

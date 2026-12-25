@@ -471,7 +471,14 @@ fn partition_shards_lpt(
     let outlier_cap: usize = raw_avg_bin_w.saturating_mul(2);
     let trimmed_total_w: usize = work_units.iter().map(|u| u.0.min(outlier_cap)).sum();
     let target_bin_w: usize = (trimmed_total_w / num_shards.max(1)).max(1);
-    let balance_slack: usize = target_bin_w / 5;
+    // Checkpoint v64 (Unknown #189 Ph4): Tighten call-graph clustering slack on large
+    // shard counts (>=16 shards, e.g. KittyToy 100 shards) from 20% to 12% so affinity
+    // grouping cannot overload individual shards (`shard_045`/`shard_079`) by +50-100%.
+    let balance_slack: usize = if num_shards >= 16 {
+        (target_bin_w.saturating_mul(3) / 25).max(1)
+    } else {
+        target_bin_w / 5
+    };
     let avg_funcs_per_bin: usize = (active_count / num_shards.max(1)).max(1);
     let max_funcs_soft: usize = avg_funcs_per_bin
         .max(max_funcs.min(avg_funcs_per_bin.saturating_mul(2)))
@@ -1349,13 +1356,25 @@ fn run() -> Result<(), String> {
                     s.spawn(|| {
                         let mut local = Vec::new();
                         let _empty_no_escape: BTreeMap<u64, u16> = BTreeMap::new();
-                        const PREPASS_CHUNK: usize = 16;
+                        // Checkpoint v64 (Unknown #200 Ph2): Guided self-scheduling.
+                        // `eligible_idxs` is sorted descending by guest byte size, so claiming
+                        // 16 functions at a time from index 0 gave Worker 0 all 16 largest
+                        // monster functions at once (regressing `v2_prepass_lift` from 157s to
+                        // 224s on KittyToy). Steal 1-by-1 for the top `jobs * 64` largest
+                        // functions, then switch to chunk=16 for the small-function tail.
+                        const PREPASS_TAIL_CHUNK: usize = 16;
+                        let single_cutoff: usize = jobs.saturating_mul(64);
                         loop {
-                            let start = next_work.fetch_add(PREPASS_CHUNK, Ordering::Relaxed);
+                            let cur = next_work.load(Ordering::Relaxed);
+                            if cur >= eligible_idxs.len() {
+                                break;
+                            }
+                            let chunk = if cur < single_cutoff { 1 } else { PREPASS_TAIL_CHUNK };
+                            let start = next_work.fetch_add(chunk, Ordering::Relaxed);
                             if start >= eligible_idxs.len() {
                                 break;
                             }
-                            let end = (start + PREPASS_CHUNK).min(eligible_idxs.len());
+                            let end = (start + chunk).min(eligible_idxs.len());
                             for &idx in &eligible_idxs[start..end] {
                             let f = &funcs_ref[idx];
                             let root_rva = f.root_rva;
@@ -1396,18 +1415,15 @@ fn run() -> Result<(), String> {
                                     // LLVM pass-pipeline floor (+128) and cap the quadratic CFG term at
                                     // 32 * ir_insts so a few mega-functions don't inflate `target_bin_w`
                                     // and pack 1,100+ small functions into a single 66s straggler shard.
-                                    // Checkpoint v63 (Unknown #189 Phase 3): Scale the quadratic CFG
-                                    // cost by `opt_level` (`-O0/-O1` skips GVN/LICM/JumpThreading so
-                                    // compile cost is much closer to linear in insts + blocks).
+                                    // Checkpoint v64 (Unknown #189 Ph4): Keep full `(64, 32)`
+                                    // quadratic CFG weighting across all opt levels. v63's 4x
+                                    // `-O1` down-scaling under-weighted monster functions whose
+                                    // LLVM `-O1` Greedy RA + SelectionDAG + LiveIntervals cost
+                                    // stays super-linear, causing 90-92s outliers on KittyToy.
                                     let ir_blocks = v2_fn.blocks.len();
                                     let ir_insts: usize = v2_fn.blocks.iter().map(|b| b.insts.len()).sum();
-                                    let (quad_div, quad_cap_mult) = if opt_level <= 1 {
-                                        (256usize, 8usize)
-                                    } else {
-                                        (64usize, 32usize)
-                                    };
-                                    let quad = (ir_blocks.saturating_mul(ir_insts) / quad_div)
-                                        .min(ir_insts.saturating_mul(quad_cap_mult));
+                                    let quad = (ir_blocks.saturating_mul(ir_insts) / 64)
+                                        .min(ir_insts.saturating_mul(32));
                                     let ir_weight: usize = 128usize
                                         .saturating_add(ir_insts)
                                         .saturating_add(ir_blocks.saturating_mul(4))
@@ -2635,15 +2651,18 @@ fn emit_meta_sections(
         writeln!(ir, "}}\n").unwrap();
     }
     if emit_ext_call_stub {
-        // Phase 3.6 + Phase C1 + Checkpoint v63 (Unknown #198): Cross-DLL external-call bridge
-        // pointer + 4,096-slot (2,048 sets x 2 ways, 128 KB, align 64) write-once lock-free
-        // 2-way set-associative inline indirect-call dispatch cache (`@c86_ic_cache`, 4x i64/slot:
-        // [guest_rip, trampoline_or_fn, body_fn_or_0, 0]; both ways share one 64-byte cache line).
-        // On hit with SMC epoch low-32 == 0, dispatches directly via `blr` without entering the
-        // Rust bridge (`#cross86_aot_ext_call_bridge`).
+        // Phase 3.6 + Phase C1 + Checkpoint v64 (Unknown #201 + #202): Cross-DLL external-call
+        // bridge pointers + 8,192-slot (2,048 sets x 4 ways, 256 KB, align 64) lock-free seqlock
+        // 4-way set-associative inline indirect-call dispatch cache (`@c86_ic_cache_v2`, 4x i64/slot:
+        // [guest_rip, trampoline_or_fn, body_fn_or_0 | has_deopt_bit, seqlock_seq]).
+        // - `!has_deopt` hits dispatch directly via `blr` without entering Rust.
+        // - `has_deopt` hits dispatch via lightweight anchor-protected `@c86_ic_deopt_call_handler_ptr`
+        //   (`#cross86_aot_ic_deopt_call`), skipping registry/fast_cache/global-atomic bridge overhead
+        //   while preserving 100% Unknown #165 deopt unwinding safety.
         writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "@c86_ext_call_resume_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
-        writeln!(ir, "@c86_ic_cache = dso_local dllexport global [16384 x i64] zeroinitializer, align 64\n").unwrap();
+        writeln!(ir, "@c86_ic_deopt_call_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
+        writeln!(ir, "@c86_ic_cache_v2 = dso_local dllexport global [32768 x i64] zeroinitializer, align 64\n").unwrap();
         writeln!(ir, "@c86_trace_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "define dso_local void @__c86_trace_fn(i32 %kind, i32 %rva, i64 %extra) noinline uwtable {{").unwrap();
         writeln!(ir, "entry:").unwrap();
@@ -2676,31 +2695,86 @@ fn emit_meta_sections(
         writeln!(ir, "  %h2 = lshr i64 %target_rip, 13").unwrap();
         writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
         writeln!(ir, "  %set = and i64 %hx, 2047").unwrap();
-        writeln!(ir, "  %way0_base = shl nuw nsw i64 %set, 3").unwrap();
-        writeln!(ir, "  %slot0_rip_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way0_base").unwrap();
-        writeln!(ir, "  %cached_rip0 = load atomic i64, ptr %slot0_rip_p acquire, align 8").unwrap();
+        writeln!(ir, "  %way0_base = shl nuw nsw i64 %set, 4").unwrap();
+        writeln!(ir, "  %slot0_rip_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way0_base").unwrap();
+        writeln!(ir, "  %cached_rip0 = load atomic i64, ptr %slot0_rip_p monotonic, align 8").unwrap();
         writeln!(ir, "  %hit0 = icmp eq i64 %cached_rip0, %target_rip").unwrap();
         writeln!(ir, "  br i1 %hit0, label %fast_hit, label %probe_way1").unwrap();
         writeln!(ir, "probe_way1:").unwrap();
         writeln!(ir, "  %way1_base = or disjoint i64 %way0_base, 4").unwrap();
-        writeln!(ir, "  %slot1_rip_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way1_base").unwrap();
-        writeln!(ir, "  %cached_rip1 = load atomic i64, ptr %slot1_rip_p acquire, align 8").unwrap();
+        writeln!(ir, "  %slot1_rip_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way1_base").unwrap();
+        writeln!(ir, "  %cached_rip1 = load atomic i64, ptr %slot1_rip_p monotonic, align 8").unwrap();
         writeln!(ir, "  %hit1 = icmp eq i64 %cached_rip1, %target_rip").unwrap();
-        writeln!(ir, "  br i1 %hit1, label %fast_hit, label %slow").unwrap();
+        writeln!(ir, "  br i1 %hit1, label %fast_hit, label %probe_way2").unwrap();
+        writeln!(ir, "probe_way2:").unwrap();
+        writeln!(ir, "  %way2_base = or disjoint i64 %way0_base, 8").unwrap();
+        writeln!(ir, "  %slot2_rip_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way2_base").unwrap();
+        writeln!(ir, "  %cached_rip2 = load atomic i64, ptr %slot2_rip_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %hit2 = icmp eq i64 %cached_rip2, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %hit2, label %fast_hit, label %probe_way3").unwrap();
+        writeln!(ir, "probe_way3:").unwrap();
+        writeln!(ir, "  %way3_base = or disjoint i64 %way0_base, 12").unwrap();
+        writeln!(ir, "  %slot3_rip_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way3_base").unwrap();
+        writeln!(ir, "  %cached_rip3 = load atomic i64, ptr %slot3_rip_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %hit3 = icmp eq i64 %cached_rip3, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %hit3, label %fast_hit, label %slow").unwrap();
         writeln!(ir, "fast_hit:").unwrap();
-        writeln!(ir, "  %base_idx = phi i64 [ %way0_base, %probe ], [ %way1_base, %probe_way1 ]").unwrap();
+        writeln!(ir, "  %base_idx = phi i64 [ %way0_base, %probe ], [ %way1_base, %probe_way1 ], [ %way2_base, %probe_way2 ], [ %way3_base, %probe_way3 ]").unwrap();
+        writeln!(ir, "  %seq_idx = or disjoint i64 %base_idx, 3").unwrap();
+        writeln!(ir, "  %seq_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %seq_idx").unwrap();
+        writeln!(ir, "  %seq1 = load atomic i64, ptr %seq_p acquire, align 8").unwrap();
+        writeln!(ir, "  %seq_odd = and i64 %seq1, 1").unwrap();
+        writeln!(ir, "  %seq_even = icmp eq i64 %seq_odd, 0").unwrap();
+        writeln!(ir, "  br i1 %seq_even, label %seqlock_read, label %slow").unwrap();
+        writeln!(ir, "seqlock_read:").unwrap();
+        writeln!(ir, "  %rip_chk_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %base_idx").unwrap();
         writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
         writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
-        writeln!(ir, "  %tramp_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
-        writeln!(ir, "  %body_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
-        writeln!(ir, "  %tramp_i = load i64, ptr %tramp_p, align 8").unwrap();
-        writeln!(ir, "  %body_i = load i64, ptr %body_p, align 8").unwrap();
+        writeln!(ir, "  %tramp_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %tramp_idx").unwrap();
+        writeln!(ir, "  %body_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %body_idx").unwrap();
+        writeln!(ir, "  %rip_chk = load atomic i64, ptr %rip_chk_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %tramp_i = load atomic i64, ptr %tramp_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %body_raw = load atomic i64, ptr %body_p monotonic, align 8").unwrap();
+        writeln!(ir, "  fence acquire").unwrap();
+        writeln!(ir, "  %seq2 = load atomic i64, ptr %seq_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %ok_seq = icmp eq i64 %seq1, %seq2").unwrap();
+        writeln!(ir, "  %ok_rip_chk = icmp eq i64 %rip_chk, %target_rip").unwrap();
+        writeln!(ir, "  %snap_ok = and i1 %ok_seq, %ok_rip_chk").unwrap();
+        writeln!(ir, "  br i1 %snap_ok, label %dispatch_ic, label %slow").unwrap();
+        writeln!(ir, "dispatch_ic:").unwrap();
+        writeln!(ir, "  %has_deopt_bit = and i64 %body_raw, 1").unwrap();
+        writeln!(ir, "  %body_i = and i64 %body_raw, -2").unwrap();
         writeln!(ir, "  %next_p = getelementptr inbounds i8, ptr %state, i64 160").unwrap();
         writeln!(ir, "  %saved_next = load i64, ptr %next_p, align 8").unwrap();
         writeln!(ir, "  %rsp_p = getelementptr inbounds i8, ptr %state, i64 32").unwrap();
         writeln!(ir, "  %rsp_val = load i64, ptr %rsp_p, align 8").unwrap();
         writeln!(ir, "  %ra_p = inttoptr i64 %rsp_val to ptr").unwrap();
         writeln!(ir, "  %ret_rip = load i64, ptr %ra_p, align 1").unwrap();
+        writeln!(ir, "  %needs_deopt_anchor = icmp ne i64 %has_deopt_bit, 0").unwrap();
+        writeln!(ir, "  br i1 %needs_deopt_anchor, label %call_deopt_ic, label %call_direct_ic").unwrap();
+        writeln!(ir, "call_deopt_ic:").unwrap();
+        writeln!(ir, "  %h_deopt = load ptr, ptr @c86_ic_deopt_call_handler_ptr, align 8").unwrap();
+        writeln!(ir, "  %has_h_deopt = icmp ne ptr %h_deopt, null").unwrap();
+        writeln!(ir, "  br i1 %has_h_deopt, label %do_call_deopt_ic, label %slow").unwrap();
+        writeln!(ir, "do_call_deopt_ic:").unwrap();
+        writeln!(ir, "  %deopt_is_shape = icmp ne i64 %body_i, 0").unwrap();
+        writeln!(ir, "  %deopt_init_next = select i1 %deopt_is_shape, i64 %ret_rip, i64 0").unwrap();
+        writeln!(ir, "  store i64 %deopt_init_next, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %deopt_rc = call i64 %h_deopt(i64 %target_rip, ptr %state, i64 %tramp_i, i64 %body_i)").unwrap();
+        writeln!(ir, "  %deopt_clean = icmp eq i64 %deopt_rc, 0").unwrap();
+        writeln!(ir, "  br i1 %deopt_clean, label %after_call, label %deopt_ic_non_clean").unwrap();
+        writeln!(ir, "deopt_ic_non_clean:").unwrap();
+        writeln!(ir, "  %deopt_did_fire = icmp eq i64 %deopt_rc, 1").unwrap();
+        writeln!(ir, "  br i1 %deopt_did_fire, label %deopt_ic_fired, label %deopt_ic_unavail").unwrap();
+        writeln!(ir, "deopt_ic_fired:").unwrap();
+        writeln!(ir, "  %d_post_next = load i64, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  %d_post_rsp = load i64, ptr %rsp_p, align 8").unwrap();
+        writeln!(ir, "  br label %slow_tail").unwrap();
+        writeln!(ir, "deopt_ic_unavail:").unwrap();
+        writeln!(ir, "  store i64 %saved_next, ptr %next_p, align 8").unwrap();
+        writeln!(ir, "  br label %slow").unwrap();
+        writeln!(ir, "call_direct_ic:").unwrap();
         writeln!(ir, "  %is_shape = icmp ne i64 %body_i, 0").unwrap();
         writeln!(ir, "  br i1 %is_shape, label %call_shape, label %call_v1").unwrap();
         writeln!(ir, "call_shape:").unwrap();
@@ -2730,12 +2804,14 @@ fn emit_meta_sections(
         // (`#cross86_aot_ext_call_bridge`), which checks `did_deopt` and pushes a `DeoptAnchorGuard`
         // per hop before chaining. Do not inline a `tail_retry` loop here (caused the AIO
         // Graphics Test `WithinEndChild` regression introduced in f9e8651).
-        writeln!(ir, "  %use_orig1 = icmp eq i64 %post_next, 0").unwrap();
-        writeln!(ir, "  %same_rip = icmp eq i64 %post_next, %target_rip").unwrap();
-        writeln!(ir, "  %same_rsp = icmp eq i64 %post_rsp, %rsp_val").unwrap();
+        writeln!(ir, "  %st_post_next = phi i64 [ %post_next, %after_call ], [ %d_post_next, %deopt_ic_fired ]").unwrap();
+        writeln!(ir, "  %st_post_rsp = phi i64 [ %post_rsp, %after_call ], [ %d_post_rsp, %deopt_ic_fired ]").unwrap();
+        writeln!(ir, "  %use_orig1 = icmp eq i64 %st_post_next, 0").unwrap();
+        writeln!(ir, "  %same_rip = icmp eq i64 %st_post_next, %target_rip").unwrap();
+        writeln!(ir, "  %same_rsp = icmp eq i64 %st_post_rsp, %rsp_val").unwrap();
         writeln!(ir, "  %use_orig2 = and i1 %same_rip, %same_rsp").unwrap();
         writeln!(ir, "  %use_orig = or i1 %use_orig1, %use_orig2").unwrap();
-        writeln!(ir, "  %resume_rip = select i1 %use_orig, i64 %target_rip, i64 %post_next").unwrap();
+        writeln!(ir, "  %resume_rip = select i1 %use_orig, i64 %target_rip, i64 %st_post_next").unwrap();
         writeln!(ir, "  %h_resume = load ptr, ptr @c86_ext_call_resume_handler_ptr, align 8").unwrap();
         writeln!(ir, "  %has_resume = icmp ne ptr %h_resume, null").unwrap();
         writeln!(ir, "  br i1 %has_resume, label %slow_tail_resume, label %slow_tail_legacy").unwrap();
@@ -2773,33 +2849,64 @@ fn emit_meta_sections(
         writeln!(ir, "  %h2 = lshr i64 %target_rip, 13").unwrap();
         writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
         writeln!(ir, "  %set = and i64 %hx, 2047").unwrap();
-        writeln!(ir, "  %way0_base = shl nuw nsw i64 %set, 3").unwrap();
-        writeln!(ir, "  %ic_rip0_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way0_base").unwrap();
-        writeln!(ir, "  %ic_rip0 = load atomic i64, ptr %ic_rip0_p acquire, align 8").unwrap();
+        writeln!(ir, "  %way0_base = shl nuw nsw i64 %set, 4").unwrap();
+        writeln!(ir, "  %ic_rip0_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way0_base").unwrap();
+        writeln!(ir, "  %ic_rip0 = load atomic i64, ptr %ic_rip0_p monotonic, align 8").unwrap();
         writeln!(ir, "  %ic_hit0 = icmp eq i64 %ic_rip0, %target_rip").unwrap();
-        writeln!(ir, "  br i1 %ic_hit0, label %try_claim, label %probe_ic_way1").unwrap();
+        writeln!(ir, "  br i1 %ic_hit0, label %seqlock_chk, label %probe_ic_way1").unwrap();
         writeln!(ir, "probe_ic_way1:").unwrap();
         writeln!(ir, "  %way1_base = or disjoint i64 %way0_base, 4").unwrap();
-        writeln!(ir, "  %ic_rip1_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way1_base").unwrap();
-        writeln!(ir, "  %ic_rip1 = load atomic i64, ptr %ic_rip1_p acquire, align 8").unwrap();
+        writeln!(ir, "  %ic_rip1_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way1_base").unwrap();
+        writeln!(ir, "  %ic_rip1 = load atomic i64, ptr %ic_rip1_p monotonic, align 8").unwrap();
         writeln!(ir, "  %ic_hit1 = icmp eq i64 %ic_rip1, %target_rip").unwrap();
-        writeln!(ir, "  br i1 %ic_hit1, label %try_claim, label %done").unwrap();
+        writeln!(ir, "  br i1 %ic_hit1, label %seqlock_chk, label %probe_ic_way2").unwrap();
+        writeln!(ir, "probe_ic_way2:").unwrap();
+        writeln!(ir, "  %way2_base = or disjoint i64 %way0_base, 8").unwrap();
+        writeln!(ir, "  %ic_rip2_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way2_base").unwrap();
+        writeln!(ir, "  %ic_rip2 = load atomic i64, ptr %ic_rip2_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %ic_hit2 = icmp eq i64 %ic_rip2, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %ic_hit2, label %seqlock_chk, label %probe_ic_way3").unwrap();
+        writeln!(ir, "probe_ic_way3:").unwrap();
+        writeln!(ir, "  %way3_base = or disjoint i64 %way0_base, 12").unwrap();
+        writeln!(ir, "  %ic_rip3_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %way3_base").unwrap();
+        writeln!(ir, "  %ic_rip3 = load atomic i64, ptr %ic_rip3_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %ic_hit3 = icmp eq i64 %ic_rip3, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %ic_hit3, label %seqlock_chk, label %done").unwrap();
+        writeln!(ir, "seqlock_chk:").unwrap();
+        writeln!(ir, "  %base_idx = phi i64 [ %way0_base, %probe_ic ], [ %way1_base, %probe_ic_way1 ], [ %way2_base, %probe_ic_way2 ], [ %way3_base, %probe_ic_way3 ]").unwrap();
+        writeln!(ir, "  %seq_idx = or disjoint i64 %base_idx, 3").unwrap();
+        writeln!(ir, "  %seq_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %seq_idx").unwrap();
+        writeln!(ir, "  %seq1 = load atomic i64, ptr %seq_p acquire, align 8").unwrap();
+        writeln!(ir, "  %seq_odd = and i64 %seq1, 1").unwrap();
+        writeln!(ir, "  %seq_even = icmp eq i64 %seq_odd, 0").unwrap();
+        writeln!(ir, "  br i1 %seq_even, label %seqlock_read, label %done").unwrap();
+        writeln!(ir, "seqlock_read:").unwrap();
+        writeln!(ir, "  %ic_rip_chk_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %base_idx").unwrap();
+        writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
+        writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
+        writeln!(ir, "  %ic_tramp_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %tramp_idx").unwrap();
+        writeln!(ir, "  %ic_body_p = getelementptr inbounds [32768 x i64], ptr @c86_ic_cache_v2, i64 0, i64 %body_idx").unwrap();
+        writeln!(ir, "  %ic_rip_chk = load atomic i64, ptr %ic_rip_chk_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %tramp_i = load atomic i64, ptr %ic_tramp_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %body_raw = load atomic i64, ptr %ic_body_p monotonic, align 8").unwrap();
+        writeln!(ir, "  fence acquire").unwrap();
+        writeln!(ir, "  %seq2 = load atomic i64, ptr %seq_p monotonic, align 8").unwrap();
+        writeln!(ir, "  %ok_seq = icmp eq i64 %seq1, %seq2").unwrap();
+        writeln!(ir, "  %ok_rip = icmp eq i64 %ic_rip_chk, %target_rip").unwrap();
+        writeln!(ir, "  %has_deopt_bit = and i64 %body_raw, 1").unwrap();
+        writeln!(ir, "  %no_deopt = icmp eq i64 %has_deopt_bit, 0").unwrap();
+        writeln!(ir, "  %snap_ok = and i1 %ok_seq, %ok_rip").unwrap();
+        writeln!(ir, "  %pic_safe = and i1 %snap_ok, %no_deopt").unwrap();
+        writeln!(ir, "  br i1 %pic_safe, label %try_claim, label %done").unwrap();
         writeln!(ir, "try_claim:").unwrap();
-        writeln!(ir, "  %base_idx = phi i64 [ %way0_base, %probe_ic ], [ %way1_base, %probe_ic_way1 ]").unwrap();
         writeln!(ir, "  %cas = cmpxchg ptr %st_p, i64 0, i64 1 acq_rel monotonic").unwrap();
         writeln!(ir, "  %won = extractvalue {{ i64, i1 }} %cas, 1").unwrap();
         writeln!(ir, "  br i1 %won, label %fill, label %done").unwrap();
         writeln!(ir, "fill:").unwrap();
-        writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
-        writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
-        writeln!(ir, "  %ic_tramp_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
-        writeln!(ir, "  %ic_body_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
-        writeln!(ir, "  %tramp_i = load i64, ptr %ic_tramp_p, align 8").unwrap();
-        writeln!(ir, "  %body_i = load i64, ptr %ic_body_p, align 8").unwrap();
         writeln!(ir, "  %p_tramp = getelementptr inbounds [4 x i64], ptr %pic_slot, i64 0, i64 1").unwrap();
         writeln!(ir, "  %p_body = getelementptr inbounds [4 x i64], ptr %pic_slot, i64 0, i64 2").unwrap();
         writeln!(ir, "  store i64 %tramp_i, ptr %p_tramp, align 8").unwrap();
-        writeln!(ir, "  store i64 %body_i, ptr %p_body, align 8").unwrap();
+        writeln!(ir, "  store i64 %body_raw, ptr %p_body, align 8").unwrap();
         writeln!(ir, "  store atomic i64 %target_rip, ptr %pic_slot release, align 8").unwrap();
         writeln!(ir, "  store atomic i64 2, ptr %st_p release, align 8").unwrap();
         writeln!(ir, "  br label %done").unwrap();
@@ -3001,6 +3108,8 @@ fn emit_meta_sections(
     }
     if emit_ext_call_stub {
         used_ptrs.push("ptr @c86_ext_call_handler_ptr");
+        used_ptrs.push("ptr @c86_ic_deopt_call_handler_ptr");
+        used_ptrs.push("ptr @c86_ic_cache_v2");
         used_ptrs.push("ptr @__c86_ext_call");
         used_ptrs.push("ptr @__c86_pic1_miss");
         used_ptrs.push("ptr @c86_cpuid_handler_ptr");
@@ -4021,11 +4130,18 @@ mod v48_pgo_tests {
             &BTreeMap::new(),
         );
         assert!(
-            ir.contains("@c86_ic_cache = dso_local dllexport global [16384 x i64] zeroinitializer, align 64"),
-            "expected 4096-slot 2-way @c86_ic_cache global"
+            ir.contains("@c86_ic_cache_v2 = dso_local dllexport global [32768 x i64] zeroinitializer, align 64"),
+            "expected 8192-slot 4-way seqlock @c86_ic_cache_v2 global"
         );
-        assert!(ir.contains("probe_way1:"), "expected 2-way probe in @__c86_ext_call");
-        assert!(ir.contains("probe_ic_way1:"), "expected 2-way probe in @__c86_pic1_miss");
+        assert!(
+            ir.contains("@c86_ic_deopt_call_handler_ptr = dso_local dllexport global ptr null, align 8"),
+            "expected @c86_ic_deopt_call_handler_ptr export"
+        );
+        assert!(ir.contains("probe_way3:"), "expected 4-way probe in @__c86_ext_call");
+        assert!(ir.contains("seqlock_read:"), "expected seqlock snapshot read in @__c86_ext_call");
+        assert!(ir.contains("call_deopt_ic:"), "expected anchor-protected has_deopt IC path in @__c86_ext_call");
+        assert!(ir.contains("probe_ic_way3:"), "expected 4-way probe in @__c86_pic1_miss");
+        assert!(ir.contains("%no_deopt = icmp eq i64 %has_deopt_bit, 0"), "expected PIC-1 !has_deopt guard");
         assert!(ir.contains("and i64 %hx, 2047"), "expected 2048-set mask");
         aot_llvm_sys::init_aarch64();
         let out = aot_llvm_sys::compile_ir(

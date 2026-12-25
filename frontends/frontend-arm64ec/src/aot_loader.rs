@@ -638,55 +638,78 @@ struct AotModuleState {
     invalid_bits: Box<[AtomicU64]>,
     /// Lock-free 4096-entry direct-mapped cache: `(rva as u64) | (((idx + 1) as u64) << 32)`.
     fast_cache: Box<[AtomicU64]>,
-    /// Checkpoint v63 (Unknown #198): Address of exported `@c86_ic_cache`
-    /// (`[16384 x i64]` = 2048 sets x 2 ways x 4-u64 slots = 128 KB) in `.aot.dll`, or 0.
+    /// Checkpoint v64 (Unknown #201 + #202): Address of exported `@c86_ic_cache_v2`
+    /// (`[32768 x i64]` = 2048 sets x 4 ways x 4-u64 seqlock slots = 256 KB) in `.aot.dll`, or 0.
     ic_cache_addr: u64,
+    /// True if `.aot.dll` exported `@c86_ic_deopt_call_handler_ptr` and was patched with
+    /// `#cross86_aot_ic_deopt_call`, enabling anchor-protected IC caching of `has_deopt` entries.
+    has_ic_deopt_handler: bool,
 }
 
 const IC_CACHE_SETS: usize = 2048;
-const IC_CACHE_WAYS: usize = 2;
+const IC_CACHE_WAYS: usize = 4;
+static IC_VICTIM_CTR: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn ic_cache_set_index(guest_rip: u64) -> usize {
     (((guest_rip >> 4) ^ (guest_rip >> 13)) & ((IC_CACHE_SETS as u64) - 1)) as usize
 }
 
-/// Phase C1 + Checkpoint v63 (Unknown #198): Write-once lock-free 2-way set-associative
-/// publication of an intra-module AOT target into `@c86_ic_cache`.
-/// Both ways sit in the same 64-byte cache line (`[guest_rip, tramp, body, 0]` x 2).
-/// `0` = empty, `1` = busy/tombstone.
-fn populate_ic_cache_slot(ic_cache_addr: u64, target_rip: u64, tramp: u64, body: u64) {
+/// Checkpoint v64 (Unknown #201 + #202): Lock-free 4-way set-associative seqlock publication
+/// with round-robin victim replacement into `@c86_ic_cache_v2`.
+/// Slot layout: `[guest_rip, tramp, body | has_deopt_bit, seqlock_seq]`.
+/// `seqlock_seq` even = quiescent, odd = writer active. Readers validate `seq1 == seq2 &&
+/// rip == target_rip` across `ldar` + `dmb ishld` (zero torn reads, zero startup saturation).
+fn populate_ic_cache_slot(
+    ic_cache_addr: u64,
+    target_rip: u64,
+    tramp: u64,
+    body: u64,
+    has_deopt: bool,
+) {
     if ic_cache_addr == 0 || target_rip <= 1 || tramp == 0 {
         return;
     }
     let set = ic_cache_set_index(target_rip);
     let set_base = (ic_cache_addr as *const AtomicU64).wrapping_add(set * IC_CACHE_WAYS * 4);
+    let mut empty_way: Option<usize> = None;
     for way in 0..IC_CACHE_WAYS {
         let base = set_base.wrapping_add(way * 4);
-        let rip_atom = unsafe { &*base };
-        let cur = rip_atom.load(Ordering::Relaxed);
+        let cur = unsafe { (&*base).load(Ordering::Relaxed) };
         if cur == target_rip {
             return;
         }
-        if cur != 0 {
-            continue;
-        }
-        if rip_atom
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
-        {
-            unsafe {
-                (&*base.add(1)).store(tramp, Ordering::Relaxed);
-                (&*base.add(2)).store(body, Ordering::Relaxed);
-            }
-            rip_atom.store(target_rip, Ordering::Release);
-            return;
+        if (cur == 0 || cur == 1) && empty_way.is_none() {
+            empty_way = Some(way);
         }
     }
+    let chosen_way = empty_way.unwrap_or_else(|| {
+        IC_VICTIM_CTR.fetch_add(1, Ordering::Relaxed) & (IC_CACHE_WAYS - 1)
+    });
+    let base = set_base.wrapping_add(chosen_way * 4);
+    let seq_atom = unsafe { &*base.add(3) };
+    let seq = seq_atom.load(Ordering::Acquire);
+    if (seq & 1) != 0 {
+        return;
+    }
+    if seq_atom
+        .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    // `body` is either 0 (V1) or an ARM64 function pointer (4-byte aligned, bit 0 == 0).
+    let body_tagged = (body & !1u64) | u64::from(has_deopt);
+    unsafe {
+        (&*base).store(target_rip, Ordering::Relaxed);
+        (&*base.add(1)).store(tramp, Ordering::Relaxed);
+        (&*base.add(2)).store(body_tagged, Ordering::Relaxed);
+    }
+    seq_atom.store(seq.wrapping_add(2), Ordering::Release);
 }
 
-/// Phase C1 + Unknown #162 + v63: Tombstone a matching `@c86_ic_cache` slot (`guest_rip -> 1`)
-/// across all ways in its set.
+/// Phase C1 + Unknown #162 + v64: Race-free seqlock tombstone (`guest_rip -> 1`)
+/// across all 4 ways in its set.
 fn tombstone_ic_cache_slot(ic_cache_addr: u64, guest_rip: u64) {
     if ic_cache_addr == 0 || guest_rip <= 1 {
         return;
@@ -694,8 +717,29 @@ fn tombstone_ic_cache_slot(ic_cache_addr: u64, guest_rip: u64) {
     let set = ic_cache_set_index(guest_rip);
     let set_base = (ic_cache_addr as *const AtomicU64).wrapping_add(set * IC_CACHE_WAYS * 4);
     for way in 0..IC_CACHE_WAYS {
-        let rip_atom = unsafe { &*set_base.wrapping_add(way * 4) };
-        let _ = rip_atom.compare_exchange(guest_rip, 1, Ordering::AcqRel, Ordering::Relaxed);
+        let base = set_base.wrapping_add(way * 4);
+        let rip_atom = unsafe { &*base };
+        let seq_atom = unsafe { &*base.add(3) };
+        for _attempt in 0..64 {
+            let seq = seq_atom.load(Ordering::Acquire);
+            if (seq & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if rip_atom.load(Ordering::Relaxed) != guest_rip {
+                break;
+            }
+            if seq_atom
+                .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                if rip_atom.load(Ordering::Relaxed) == guest_rip {
+                    rip_atom.store(1, Ordering::Relaxed);
+                }
+                seq_atom.store(seq.wrapping_add(2), Ordering::Release);
+                break;
+            }
+        }
     }
 }
 
@@ -1391,7 +1435,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
 
     let dll_base = hmod as u64;
     let base_ptr = dll_base as *const u8;
-    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr) = unsafe {
+    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr, has_ic_deopt_handler) = unsafe {
         let mz = base_ptr.cast::<u16>().read();
         if mz != 0x5a4d {
             if is_aot_strict() {
@@ -1499,15 +1543,24 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 crate::aot_trace::cross86_aot_trace_v2_event as *const () as u64,
             );
         }
+        let has_ic_deopt_handler = patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_ic_deopt_call_handler_ptr",
+                cross86_aot_ic_deopt_call as *const () as u64,
+            );
         let ic_cache_addr = find_exported_symbol_addr(
                 base_ptr,
                 dll_base,
                 opt_base,
                 opt_magic,
                 opt_size,
-                b"c86_ic_cache",
+                b"c86_ic_cache_v2",
             );
-        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr)
+        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr, has_ic_deopt_handler)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
         crate::deopt_unwinder::parse_concatenated_llvm_stackmaps_to_c86deopt(raw, dll_base)
@@ -1793,6 +1846,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         invalid_bits: inv_vec.into_boxed_slice(),
         fast_cache,
         ic_cache_addr,
+        has_ic_deopt_handler,
     })
 }
 
@@ -1997,6 +2051,7 @@ enum LookupResult {
         image_slide: u64,
         smc_epoch_ptr: u64,
         ic_cache_addr: u64,
+        has_ic_deopt_handler: bool,
         has_deopt: bool,
     },
     /// Module is registered, but either has no `.aot.dll` or this RIP has no valid native entry.
@@ -2122,6 +2177,7 @@ fn lookup_aot_fn(guest_rip: u64) -> LookupResult {
                         image_slide,
                         smc_epoch_ptr,
                         ic_cache_addr: m.ic_cache_addr,
+                        has_ic_deopt_handler: m.has_ic_deopt_handler,
                         has_deopt,
                     },
                     None => LookupResult::MissInKnownModule,
@@ -2457,7 +2513,10 @@ pub unsafe extern "C" fn cross86_deopt_unwind_and_reconstruct(
     let r = unsafe { &*regs };
     let st = unsafe { &mut *state_ptr };
     if !thread_state.is_null() {
-        unsafe { (*thread_state).diag_last_deopt_rva.store(target_rip, Ordering::Relaxed); }
+        unsafe {
+            (*thread_state).aot_deopt_count = (*thread_state).aot_deopt_count.wrapping_add(1);
+            (*thread_state).diag_last_deopt_rva.store(target_rip, Ordering::Relaxed);
+        }
     }
 
     // Unknown #69 & #72: Unwind directly using our pure #![no_std] Windows ARM64 .pdata/.xdata
@@ -3180,6 +3239,48 @@ pub(crate) fn call_arm64ec_direct_from_context(
 /// Fast-paths direct ARM64EC Win32 DLL targets via `__cross86_aot_call_arm64ec` (`$ientry_thunk`);
 /// otherwise runs guest x86-64 / JIT code synchronously via `ThreadState::run_jit_call_until` until
 /// `(return_rip, old_rsp + 8)` and returns `0`, or returns `thunk_sp` on exception/longjmp bailout.
+/// Checkpoint v64 (Unknown #201): Ultra-lightweight anchor-protected IC fast-path for
+/// intra-module `C86_META_FLAG_HAS_DEOPT` targets cached in `@c86_ic_cache_v2`.
+///
+/// `@__c86_ext_call` has already verified the SMC epoch, read `(tramp, body)` via seqlock,
+/// saved `st.next_rip`, and set `st.next_rip = if body != 0 { ret_rip } else { 0 }`.
+/// Returns:
+/// - `0`: callee returned without deopt (`@__c86_ext_call` runs `after_call:` normal/tail check).
+/// - `1`: callee deopted (`aot_last_ic_deopted = true`; `@__c86_ext_call` hands off to `resume_bridge` -> JIT).
+/// - `2`: deopt anchor unavailable (`@__c86_ext_call` restores `st.next_rip` and falls back to `slow:`).
+#[unsafe(export_name = "#cross86_aot_ic_deopt_call")]
+pub unsafe extern "C" fn cross86_aot_ic_deopt_call(
+    target_rip: u64,
+    st_ptr: *mut MiniGuestState,
+    tramp: u64,
+    body: u64,
+) -> u64 {
+    let cpu_area = crate::abi::current_cpu_area();
+    let Some(ts) = (unsafe { crate::thread::from_cpu_area(cpu_area) }) else {
+        return 2;
+    };
+    let thread_ptr = ts as *mut crate::thread::ThreadState;
+    let frame_sp = &target_rip as *const u64 as u64;
+    let Some((anchor_guard, thunk_sp_ptr)) =
+        (unsafe { DeoptAnchorGuard::push(thread_ptr, frame_sp, st_ptr, target_rip) })
+    else {
+        return 2;
+    };
+    let deopts_before = unsafe { (*thread_ptr).aot_deopt_count };
+    if body != 0 {
+        unsafe { jit_to_aot_shape_thunk(tramp, st_ptr, body, thunk_sp_ptr) };
+    } else {
+        unsafe { jit_to_aot_thunk(tramp, st_ptr, thunk_sp_ptr) };
+    }
+    drop(anchor_guard);
+    if unsafe { (*thread_ptr).aot_deopt_count } != deopts_before {
+        unsafe { (*thread_ptr).aot_last_ic_deopted = true; }
+        1
+    } else {
+        0
+    }
+}
+
 #[unsafe(export_name = "#cross86_aot_ext_call_bridge")]
 pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     target_rip: u64,
@@ -3190,11 +3291,12 @@ pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     }
     let orig_call_rsp = unsafe { (*st_ptr).gpr[4] };
     let orig_return_rip = fast_read_stack_u64(orig_call_rsp);
-    unsafe { cross86_aot_ext_call_bridge_inner(target_rip, st_ptr, orig_call_rsp, orig_return_rip) }
+    unsafe { cross86_aot_ext_call_bridge_inner(target_rip, st_ptr, orig_call_rsp, orig_return_rip, true) }
 }
 
 /// Resume variant invoked by `@__c86_ext_call` `slow_tail:` when an IC-cached callee exits
-/// non-normally (e.g. a mid-function `TailJump` like `__mingw_pformat`'s switch table).
+/// non-normally (e.g. a mid-function `TailJump` like `__mingw_pformat`'s switch table, or a
+/// deopt inside `#cross86_aot_ic_deopt_call`).
 /// Preserves the caller's `orig_call_rsp` and `orig_return_rip` instead of re-reading `[st.gpr[4]]`.
 #[unsafe(export_name = "#cross86_aot_ext_call_resume_bridge")]
 pub unsafe extern "C" fn cross86_aot_ext_call_resume_bridge(
@@ -3206,7 +3308,23 @@ pub unsafe extern "C" fn cross86_aot_ext_call_resume_bridge(
     if st_ptr.is_null() {
         strict_abort("Phase 3.6 ext_call resume bridge entered with null MiniGuestState");
     }
-    unsafe { cross86_aot_ext_call_bridge_inner(resume_rip, st_ptr, orig_call_rsp, Some(orig_return_rip)) }
+    let mut allow_aot_fast = true;
+    let cpu_area = crate::abi::current_cpu_area();
+    if let Some(ts) = unsafe { crate::thread::from_cpu_area(cpu_area) } {
+        if ts.aot_last_ic_deopted {
+            ts.aot_last_ic_deopted = false;
+            allow_aot_fast = false;
+        }
+    }
+    unsafe {
+        cross86_aot_ext_call_bridge_inner(
+            resume_rip,
+            st_ptr,
+            orig_call_rsp,
+            Some(orig_return_rip),
+            allow_aot_fast,
+        )
+    }
 }
 
 unsafe fn cross86_aot_ext_call_bridge_inner(
@@ -3214,6 +3332,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
     st_ptr: *mut MiniGuestState,
     orig_call_rsp: u64,
     orig_return_rip: Option<u64>,
+    allow_aot_fast: bool,
 ) -> u64 {
     let _trace_ext = crate::aot_trace::TraceScope::enter(
         crate::aot_trace::TraceCategory::ExtCallBridge,
@@ -3237,7 +3356,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
     // `st.next_rip` untouched), `st.image_slide`, `st.smc_epoch_ptr`, and `orig_call_rsp` /
     // `orig_return_rip` (in case the callee tail-calls or deopts with a modified guest RSP).
     if let Some(return_rip) = orig_return_rip {
-        if st.gpr[4] == orig_call_rsp {
+        if allow_aot_fast && st.gpr[4] == orig_call_rsp {
         if let Some((_, _, thread_ptr, _)) = find_active_deopt_anchor() {
             if !thread_ptr.is_null() {
                 let saved_slide = st.image_slide;
@@ -3251,6 +3370,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                         image_slide,
                         smc_epoch_ptr,
                         ic_cache_addr,
+                        has_ic_deopt_handler,
                         has_deopt,
                     } = lookup_aot_fn(cur_rip)
                     else {
@@ -3277,7 +3397,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                         }
                     }
                     let prev_args = (st.gpr[0], st.gpr[1], st.gpr[2], st.gpr[8], st.gpr[9]);
-                    let deopts_before = AOT_DEOPT_HITS.load(Ordering::Relaxed);
+                    let deopts_before = unsafe { (*thread_ptr).aot_deopt_count };
                     let (ic_tramp, ic_body) = match target {
                         DispatchTarget::V1Direct(fn_ptr) => {
                             unsafe { jit_to_aot_thunk(fn_ptr, st_ptr, thunk_sp_ptr) };
@@ -3289,15 +3409,16 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                         }
                     };
                     drop(anchor_guard);
-                    let did_deopt = AOT_DEOPT_HITS.load(Ordering::Relaxed) != deopts_before;
+                    let did_deopt = unsafe { (*thread_ptr).aot_deopt_count } != deopts_before;
                     let callee_next_rip = st.next_rip;
-                    // Unknown #165: NEVER cache a `C86_META_FLAG_HAS_DEOPT` entry (or an entry
-                    // that just deopted) in `@c86_ic_cache`. `@__c86_ext_call`'s IC fast-path
-                    // calls the callee directly on the caller's host stack without establishing
-                    // a new `thunk_sp`, so a deopt inside an IC-cached callee unwinds right
-                    // through `@__c86_ext_call` and destroys all outer AOT caller frames.
+                    // Unknown #165 + Checkpoint v64 (Unknown #201): Never cache an entry that
+                    // just deopted (`!did_deopt`). `C86_META_FLAG_HAS_DEOPT` entries are cached
+                    // in `@c86_ic_cache_v2` ONLY when `has_ic_deopt_handler` is bound, tagging
+                    // bit 0 of `slot[2]` so `@__c86_ext_call` dispatches them through
+                    // `#cross86_aot_ic_deopt_call` (which pushes a `DeoptAnchorGuard` + `thunk_sp`)
+                    // and `@__c86_pic1_miss` excludes them from per-callsite PIC-1 slots.
                     let can_cache_ic = !is_ic_cache_disabled()
-                        && !has_deopt
+                        && (!has_deopt || has_ic_deopt_handler)
                         && !did_deopt
                         && ic_cache_addr != 0
                         && smc_epoch_ptr == saved_smc
@@ -3307,7 +3428,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                         && st.gpr[4] == orig_call_rsp.wrapping_add(8)
                     {
                         if can_cache_ic {
-                            populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body);
+                            populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body, has_deopt);
                         }
                         st.image_slide = saved_slide;
                         st.smc_epoch_ptr = saved_smc;
@@ -3331,7 +3452,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                         && st.gpr[4] == orig_call_rsp
                     {
                         if can_cache_ic {
-                            populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body);
+                            populate_ic_cache_slot(ic_cache_addr, cur_rip, ic_tramp, ic_body, has_deopt);
                         }
                         if is_trace_tail() {
                             let mut msg = String::new();
