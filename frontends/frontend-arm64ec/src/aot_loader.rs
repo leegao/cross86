@@ -3222,7 +3222,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                 let saved_next = st.next_rip;
                 let frame_sp = &orig_call_rsp as *const u64 as u64;
                 let mut cur_rip = target_rip;
-                for _hop in 0..16 {
+                for _hop in 0..32 {
                     let LookupResult::Hit {
                         target,
                         image_slide,
@@ -3253,6 +3253,7 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                             dump_aot_profile("periodic");
                         }
                     }
+                    let prev_args = (st.gpr[0], st.gpr[1], st.gpr[2], st.gpr[8], st.gpr[9]);
                     let deopts_before = AOT_DEOPT_HITS.load(Ordering::Relaxed);
                     let (ic_tramp, ic_body) = match target {
                         DispatchTarget::V1Direct(fn_ptr) => {
@@ -3294,10 +3295,16 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
                     // `rsp == orig_call_rsp`, `callee_next_rip > 1`, `callee_next_rip != cur_rip`).
                     // NEVER chain directly into AOT after a deopt: `deopt_unwinder` may have only
                     // reconstructed a partial `written_mask`, so deopts must hand off to JIT.
+                    // Checkpoint v62 (Unknown #196): Allow self-tail-call chaining (e.g. libstdc++
+                    // `__si_class_type_info::__do_dyncast` 0x1cb6aa0 walking C++ single-inheritance
+                    // RTTI chains) whenever argument/return GPRs made forward progress; `_hop in 0..32`
+                    // bounds worst-case chain length before yielding cleanly to JIT.
+                    let made_progress = callee_next_rip != cur_rip
+                        || (st.gpr[0], st.gpr[1], st.gpr[2], st.gpr[8], st.gpr[9]) != prev_args;
                     if !is_tail_chain_disabled()
                         && !did_deopt
                         && callee_next_rip > 1
-                        && callee_next_rip != cur_rip
+                        && made_progress
                         && st.gpr[4] == orig_call_rsp
                     {
                         if can_cache_ic {

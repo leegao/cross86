@@ -5276,6 +5276,28 @@ fn emit_ir_impl(
                         let _ = writeln!(em.ir, "  {} = bitcast <4 x float> {vf} to <2 x i64>", val_name(dst));
                     }
                 }
+                X86Op::CvtPd2Ps { src } => {
+                    if let Some(dst) = inst.dst {
+                        let vd = em.next_tmp();
+                        let vf2 = em.next_tmp();
+                        let vf4 = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {vd} = bitcast <2 x i64> {} to <2 x double>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {vf2} = fptrunc <2 x double> {vd} to <2 x float>");
+                        let _ = writeln!(em.ir, "  {vf4} = shufflevector <2 x float> {vf2}, <2 x float> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 2, i32 3>");
+                        let _ = writeln!(em.ir, "  {} = bitcast <4 x float> {vf4} to <2 x i64>", val_name(dst));
+                    }
+                }
+                X86Op::CvtDq2Pd { src } => {
+                    if let Some(dst) = inst.dst {
+                        let vi4 = em.next_tmp();
+                        let vi2 = em.next_tmp();
+                        let vd2 = em.next_tmp();
+                        let _ = writeln!(em.ir, "  {vi4} = bitcast <2 x i64> {} to <4 x i32>", val_name(*src));
+                        let _ = writeln!(em.ir, "  {vi2} = shufflevector <4 x i32> {vi4}, <4 x i32> poison, <2 x i32> <i32 0, i32 1>");
+                        let _ = writeln!(em.ir, "  {vd2} = sitofp <2 x i32> {vi2} to <2 x double>");
+                        let _ = writeln!(em.ir, "  {} = bitcast <2 x double> {vd2} to <2 x i64>", val_name(dst));
+                    }
+                }
                 X86Op::CvtTps2Dq { src } => {
                     if let Some(dst) = inst.dst {
                         em.needed_intrinsics.insert(
@@ -5355,6 +5377,66 @@ fn emit_ir_impl(
                                 let _ = writeln!(em.ir, "  {ml} = and <2 x i64> {}, <i64 4294967295, i64 4294967295>", val_name(*lhs));
                                 let _ = writeln!(em.ir, "  {mr} = and <2 x i64> {}, <i64 4294967295, i64 4294967295>", val_name(*rhs));
                                 let _ = writeln!(em.ir, "  {} = mul <2 x i64> {ml}, {mr}", val_name(dst));
+                            }
+                            aot_x86_ir::VecIntBinOp::AvgU => {
+                                // Checkpoint v62 (Unknown #197): SSE2 `PAVGB`/`PAVGW` = `(a + b + 1) >> 1`.
+                                // Widening to i16/i32 and shifting right by 1 is exact for all unsigned
+                                // inputs and lowers directly to ARM64 NEON `urhadd vN.16b` / `urhadd vN.8h`.
+                                let (nty, wty, ones) = if *elem_bits == 8 {
+                                    ("<16 x i8>", "<16 x i16>", "<i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1, i16 1>")
+                                } else {
+                                    ("<8 x i16>", "<8 x i32>", "<i32 1, i32 1, i32 1, i32 1, i32 1, i32 1, i32 1, i32 1>")
+                                };
+                                let lv = em.next_tmp();
+                                let rv = em.next_tmp();
+                                let lz = em.next_tmp();
+                                let rz = em.next_tmp();
+                                let s1 = em.next_tmp();
+                                let s2 = em.next_tmp();
+                                let sh = em.next_tmp();
+                                let tr = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to {nty}", val_name(*lhs));
+                                let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to {nty}", val_name(*rhs));
+                                let _ = writeln!(em.ir, "  {lz} = zext {nty} {lv} to {wty}");
+                                let _ = writeln!(em.ir, "  {rz} = zext {nty} {rv} to {wty}");
+                                let _ = writeln!(em.ir, "  {s1} = add nuw {wty} {lz}, {rz}");
+                                let _ = writeln!(em.ir, "  {s2} = add nuw {wty} {s1}, {ones}");
+                                let _ = writeln!(em.ir, "  {sh} = lshr {wty} {s2}, {ones}");
+                                let _ = writeln!(em.ir, "  {tr} = trunc {wty} {sh} to {nty}");
+                                let _ = writeln!(em.ir, "  {} = bitcast {nty} {tr} to <2 x i64>", val_name(dst));
+                            }
+                            aot_x86_ir::VecIntBinOp::SadU8 => {
+                                // Checkpoint v62 (Unknown #197): SSE2 `PSADBW` — sum of absolute unsigned
+                                // byte differences per 8-byte half into two i64 lanes (upper 48 bits 0).
+                                em.needed_intrinsics.insert("declare <16 x i16> @llvm.abs.v16i16(<16 x i16>, i1 immarg)".to_string());
+                                em.needed_intrinsics.insert("declare i16 @llvm.vector.reduce.add.v8i16(<8 x i16>)".to_string());
+                                let lv = em.next_tmp();
+                                let rv = em.next_tmp();
+                                let lz = em.next_tmp();
+                                let rz = em.next_tmp();
+                                let diff = em.next_tmp();
+                                let adiff = em.next_tmp();
+                                let lo8 = em.next_tmp();
+                                let hi8 = em.next_tmp();
+                                let slo = em.next_tmp();
+                                let shi = em.next_tmp();
+                                let zlo = em.next_tmp();
+                                let zhi = em.next_tmp();
+                                let v0 = em.next_tmp();
+                                let _ = writeln!(em.ir, "  {lv} = bitcast <2 x i64> {} to <16 x i8>", val_name(*lhs));
+                                let _ = writeln!(em.ir, "  {rv} = bitcast <2 x i64> {} to <16 x i8>", val_name(*rhs));
+                                let _ = writeln!(em.ir, "  {lz} = zext <16 x i8> {lv} to <16 x i16>");
+                                let _ = writeln!(em.ir, "  {rz} = zext <16 x i8> {rv} to <16 x i16>");
+                                let _ = writeln!(em.ir, "  {diff} = sub nsw <16 x i16> {lz}, {rz}");
+                                let _ = writeln!(em.ir, "  {adiff} = call <16 x i16> @llvm.abs.v16i16(<16 x i16> {diff}, i1 false)");
+                                let _ = writeln!(em.ir, "  {lo8} = shufflevector <16 x i16> {adiff}, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>");
+                                let _ = writeln!(em.ir, "  {hi8} = shufflevector <16 x i16> {adiff}, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>");
+                                let _ = writeln!(em.ir, "  {slo} = call i16 @llvm.vector.reduce.add.v8i16(<8 x i16> {lo8})");
+                                let _ = writeln!(em.ir, "  {shi} = call i16 @llvm.vector.reduce.add.v8i16(<8 x i16> {hi8})");
+                                let _ = writeln!(em.ir, "  {zlo} = zext i16 {slo} to i64");
+                                let _ = writeln!(em.ir, "  {zhi} = zext i16 {shi} to i64");
+                                let _ = writeln!(em.ir, "  {v0} = insertelement <2 x i64> zeroinitializer, i64 {zlo}, i32 0");
+                                let _ = writeln!(em.ir, "  {} = insertelement <2 x i64> {v0}, i64 {zhi}, i32 1", val_name(dst));
                             }
                         }
                     }
@@ -9619,6 +9701,47 @@ Between calls:
         mod_ir.push_str("\n!99 = !{}\n");
         let obj = compile_ir_to_arm64ec_obj(&mod_ir, &opts).expect("compile obj");
         let dis = disassemble_coff(&obj, "v61_cgoto");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
+    #[test]
+    fn v62_sse2_pavg_psadbw_cvtpd2ps_cvtdq2pd_compile_clean_arm64ec() {
+        // pavgb xmm0, xmm1   -> 66 0f e0 c1
+        // pavgw xmm0, xmm2   -> 66 0f e3 c2
+        // psadbw xmm0, xmm1  -> 66 0f f6 c1
+        // cvtdq2pd xmm2, xmm0 -> f3 0f e6 d0
+        // cvtpd2ps xmm0, xmm3 -> 66 0f 5a c3 (independent live-in so LLVM doesn't fold with cvtdq2pd)
+        // ret                -> c3
+        let code: &[u8] = &[
+            0x66, 0x0f, 0xe0, 0xc1,
+            0x66, 0x0f, 0xe3, 0xc2,
+            0x66, 0x0f, 0xf6, 0xc1,
+            0xf3, 0x0f, 0xe6, 0xd0,
+            0x66, 0x0f, 0x5a, 0xc3,
+            0xc3,
+        ];
+        let mut func = aot_x86_ir::lift::lift_function(
+            "v62_sse2_pack",
+            0x140064000,
+            code,
+            &LiftConfig::default(),
+        )
+        .expect("lift v62 sse2");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        assert_eq!(aot_x86_ir::verify_function(&func), Ok(()));
+        let opts = EmitOptions::default();
+        let (fn_ir, intrs, _) =
+            emit_guest_context_function_ir(&func, "v62_sse2_pack", &opts, true).expect("emit");
+        let mut mod_ir = String::from("target triple = \"arm64ec-pc-windows-msvc\"\n");
+        for decl in &intrs {
+            mod_ir.push_str(decl);
+            mod_ir.push('\n');
+        }
+        mod_ir.push_str(&fn_ir);
+        mod_ir.push_str("\n!99 = !{}\n");
+        let obj = compile_ir_to_arm64ec_obj(&mod_ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "v62_sse2_pack");
+        assert!(dis.contains("urhadd"), "expected ARM64 NEON urhadd in:\n{dis}");
+        assert!(dis.contains("fcvtn"), "expected ARM64 NEON fcvtn for cvtpd2ps in:\n{dis}");
         assert_zero_forbidden_ec_regs(&dis);
     }
 }

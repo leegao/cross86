@@ -3445,6 +3445,28 @@ pub fn lift_function_with_rodata(
                     let (res, _) = builder.emit(Some(Width::W128), false, X86Op::CvtDq2Ps { src }, rip);
                     builder.write_xmm(dst_x, res.expect("cvtdq2ps"));
                 }
+                Mnemonic::Cvtpd2ps => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for Cvtpd2ps, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(Some(Width::W128), false, X86Op::CvtPd2Ps { src }, rip);
+                    builder.write_xmm(dst_x, res.expect("cvtpd2ps"));
+                }
+                Mnemonic::Cvtdq2pd => {
+                    let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
+                        LiftError::UnsupportedOperand {
+                            rip,
+                            detail: format!("expected XMM dst for Cvtdq2pd, got {:?}", inst.op_register(0)),
+                        }
+                    })?;
+                    let src = builder.read_xmm_or_mem_v128(&inst, 1)?;
+                    let (res, _) = builder.emit(Some(Width::W128), false, X86Op::CvtDq2Pd { src }, rip);
+                    builder.write_xmm(dst_x, res.expect("cvtdq2pd"));
+                }
                 Mnemonic::Cvttps2dq => {
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {
                         LiftError::UnsupportedOperand {
@@ -3559,7 +3581,10 @@ pub fn lift_function_with_rodata(
                 | Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd
                 | Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd
                 | Mnemonic::Pmuludq
-                | Mnemonic::Psubusb => {
+                | Mnemonic::Psubusb
+                | Mnemonic::Pavgb
+                | Mnemonic::Pavgw
+                | Mnemonic::Psadbw => {
                     let (op, elem_bits) = match m {
                         Mnemonic::Paddb => (VecIntBinOp::Add, 8u8),
                         Mnemonic::Paddw => (VecIntBinOp::Add, 16u8),
@@ -3577,6 +3602,9 @@ pub fn lift_function_with_rodata(
                         Mnemonic::Pcmpeqd => (VecIntBinOp::CmpEq, 32u8),
                         Mnemonic::Pmuludq => (VecIntBinOp::MulUdq, 64u8),
                         Mnemonic::Psubusb => (VecIntBinOp::SubUsat, 8u8),
+                        Mnemonic::Pavgb => (VecIntBinOp::AvgU, 8u8),
+                        Mnemonic::Pavgw => (VecIntBinOp::AvgU, 16u8),
+                        Mnemonic::Psadbw => (VecIntBinOp::SadU8, 8u8),
                         _ => unreachable!(),
                     };
                     let dst_x = decode_xmm(inst.op_register(0)).ok_or_else(|| {

@@ -214,6 +214,10 @@ pub enum VecIntBinOp {
     CmpEq,
     MulUdq,
     SubUsat,
+    /// SSE2 `PAVGB`/`PAVGW`: unsigned rounding halving add `(a + b + 1) >> 1`.
+    AvgU,
+    /// SSE2 `PSADBW`: sum of absolute unsigned byte differences per 8-byte half into two i64 lanes.
+    SadU8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -610,6 +614,14 @@ pub enum X86Op {
     CvtDq2Ps {
         src: ValueId,
     },
+    /// SSE2 `CVTPD2PS`: convert 2 f64 lanes to 2 low f32 lanes (upper 2 f32 lanes zeroed).
+    CvtPd2Ps {
+        src: ValueId,
+    },
+    /// SSE2 `CVTDQ2PD`: convert 2 low signed i32 lanes to 2 f64 lanes.
+    CvtDq2Pd {
+        src: ValueId,
+    },
     /// SSE2 `CVTTPS2DQ`: convert 4 f32 lanes (truncating toward zero) to 4 signed i32 lanes.
     CvtTps2Dq {
         src: ValueId,
@@ -880,6 +892,8 @@ impl X86Inst {
             | X86Op::CvtTsd2Si { src, .. }
             | X86Op::CvtTss2Si { src, .. }
             | X86Op::CvtDq2Ps { src }
+            | X86Op::CvtPd2Ps { src }
+            | X86Op::CvtDq2Pd { src }
             | X86Op::CvtTps2Dq { src }
             | X86Op::VecIntShiftImm { src, .. }
             | X86Op::VecByteShift { src, .. }
@@ -1094,6 +1108,8 @@ impl X86Inst {
             | X86Op::CvtTsd2Si { src, .. }
             | X86Op::CvtTss2Si { src, .. }
             | X86Op::CvtDq2Ps { src }
+            | X86Op::CvtPd2Ps { src }
+            | X86Op::CvtDq2Pd { src }
             | X86Op::CvtTps2Dq { src }
             | X86Op::VecIntShiftImm { src, .. }
             | X86Op::VecByteShift { src, .. }

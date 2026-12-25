@@ -463,9 +463,21 @@ fn partition_shards_lpt(
             }
         }
     }
-    let total_w: usize = work_units.iter().map(|u| u.0).sum();
-    let target_bin_w: usize = total_w / num_shards.max(1);
+    let raw_total_w: usize = work_units.iter().map(|u| u.0).sum();
+    let raw_avg_bin_w: usize = (raw_total_w / num_shards.max(1)).max(1);
+    // Checkpoint v62 (Unknown #189 Phase 2): Clamp outlier single-function mega-units
+    // when computing `target_bin_w` / `balance_slack` so 1-function mega-shards cannot
+    // inflate slack and overload normal shards with 1,000+ functions.
+    let outlier_cap: usize = raw_avg_bin_w.saturating_mul(2);
+    let trimmed_total_w: usize = work_units.iter().map(|u| u.0.min(outlier_cap)).sum();
+    let target_bin_w: usize = (trimmed_total_w / num_shards.max(1)).max(1);
     let balance_slack: usize = target_bin_w / 5;
+    let avg_funcs_per_bin: usize = (active_count / num_shards.max(1)).max(1);
+    let max_funcs_soft: usize = avg_funcs_per_bin
+        .max(max_funcs.min(avg_funcs_per_bin.saturating_mul(2)))
+        .saturating_mul(3)
+        / 2
+        + 1;
 
     let mut bins: Vec<Vec<usize>> = vec![Vec::new(); num_shards];
     let mut bin_weights: Vec<usize> = vec![0; num_shards];
@@ -483,7 +495,7 @@ fn partition_shards_lpt(
         let mut found_affine = false;
         if !affinity_adj.is_empty() {
             for i in 0..num_shards {
-                if bin_weights[i] > max_allowed_w {
+                if bin_weights[i] > max_allowed_w || bins[i].len().saturating_add(idxs.len()) > max_funcs_soft {
                     continue;
                 }
                 let mut aff = 0u64;
@@ -1362,11 +1374,18 @@ fn run() -> Result<(), String> {
                                     // (`insts + blocks + (blocks * insts) / 16`) tracks LLVM -O2
                                     // regalloc/GVN/LICM cost so switch-heavy monster functions land in
                                     // dedicated light shards instead of creating 2.8x tail stragglers.
+                                    // Checkpoint v62 (Unknown #189 Phase 2): Add realistic per-function
+                                    // LLVM pass-pipeline floor (+128) and cap the quadratic CFG term at
+                                    // 32 * ir_insts so a few mega-functions don't inflate `target_bin_w`
+                                    // and pack 1,100+ small functions into a single 66s straggler shard.
                                     let ir_blocks = v2_fn.blocks.len();
                                     let ir_insts: usize = v2_fn.blocks.iter().map(|b| b.insts.len()).sum();
-                                    let ir_weight: usize = ir_insts
-                                        .saturating_add(ir_blocks)
-                                        .saturating_add(ir_blocks.saturating_mul(ir_insts) / 16);
+                                    let quad = (ir_blocks.saturating_mul(ir_insts) / 64)
+                                        .min(ir_insts.saturating_mul(32));
+                                    let ir_weight: usize = 128usize
+                                        .saturating_add(ir_insts)
+                                        .saturating_add(ir_blocks.saturating_mul(4))
+                                        .saturating_add(quad);
                                     let sync_summary = if selective_tso_mode != aot_x86_ir::passes::tso_classify::SelectiveTsoMode::Off {
                                         Some(aot_x86_ir::passes::tso_classify::summarize_function_sync(
                                             &v2_fn,
@@ -3885,6 +3904,46 @@ mod v48_pgo_tests {
             s0.contains(&0x5000),
             "hot PGO pair 0x1000/0x5000 must co-locate in the same shard: shards={:?}",
             shards.iter().map(|sh| sh.iter().map(|f| f.root_rva).collect::<Vec<_>>()).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn v62_partition_shards_lpt_outlier_does_not_overload_normal_shards() {
+        let mk_fn = |rva: u32, len: u32| aot_cfg::FunctionSpanSet {
+            root_rva: rva,
+            spans: vec![(rva, rva + len)],
+            is_leaf_discovered: false,
+            unwind_flags: 0,
+        };
+        let mut funcs = vec![mk_fn(0x1000, 2000)];
+        let mut ir_weights = BTreeMap::new();
+        ir_weights.insert(0x1000, 500_000);
+        let mut call_edges: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for i in 1..=20u32 {
+            let rva = 0x1000 + i * 0x1000;
+            funcs.push(mk_fn(rva, 256));
+            ir_weights.insert(rva, 200);
+            call_edges.entry(0x2000).or_default().push(rva);
+        }
+        let shards = partition_shards_lpt(
+            &funcs,
+            &ir_weights,
+            &call_edges,
+            None,
+            6,
+            0,
+            4,
+            &BisectFilter {
+                exclude_rvas: BTreeSet::new(),
+                only_rvas: BTreeSet::new(),
+                bisect_range: None,
+            },
+        );
+        assert_eq!(shards.len(), 4);
+        let max_shard_len = shards.iter().map(|s| s.len()).max().unwrap();
+        assert!(
+            max_shard_len <= 10,
+            "expected outlier-trimmed LPT to cap normal shard size (got max={max_shard_len}, lens={:?})",
+            shards.iter().map(|s| s.len()).collect::<Vec<_>>()
         );
     }
 }
