@@ -254,7 +254,12 @@ fn check_required_isa_features(header_flags: u32, host_flags: u32) -> Result<(),
     Err(msg)
 }
 
-const FAST_CACHE_SIZE: usize = 256;
+const FAST_CACHE_SIZE: usize = 4096;
+
+#[inline]
+fn fast_cache_slot(rva: u32) -> usize {
+    (((rva >> 4) ^ (rva >> 14)) as usize) & (FAST_CACHE_SIZE - 1)
+}
 const MAX_AOT_MODULES: usize = 64;
 
 #[repr(C)]
@@ -631,52 +636,67 @@ struct AotModuleState {
     st_rvas: Option<Box<[u32]>>,
     /// Atomic per-entry SMC invalidation bitset (1 bit per `.c86meta` entry; 1 = invalidated).
     invalid_bits: Box<[AtomicU64]>,
-    /// Lock-free 256-entry direct-mapped cache: `(rva as u64) | (((idx + 1) as u64) << 32)`.
-    fast_cache: Box<[AtomicU64; FAST_CACHE_SIZE]>,
-    /// Phase C1: Address of exported `@c86_ic_cache` (`[1024 x i64]` = 256 x 4-u64 slots) in `.aot.dll`, or 0.
+    /// Lock-free 4096-entry direct-mapped cache: `(rva as u64) | (((idx + 1) as u64) << 32)`.
+    fast_cache: Box<[AtomicU64]>,
+    /// Checkpoint v63 (Unknown #198): Address of exported `@c86_ic_cache`
+    /// (`[16384 x i64]` = 2048 sets x 2 ways x 4-u64 slots = 128 KB) in `.aot.dll`, or 0.
     ic_cache_addr: u64,
 }
 
-const IC_CACHE_SLOTS: usize = 256;
+const IC_CACHE_SETS: usize = 2048;
+const IC_CACHE_WAYS: usize = 2;
 
 #[inline]
-fn ic_cache_slot_index(guest_rip: u64) -> usize {
-    (((guest_rip >> 4) ^ (guest_rip >> 12)) & ((IC_CACHE_SLOTS as u64) - 1)) as usize
+fn ic_cache_set_index(guest_rip: u64) -> usize {
+    (((guest_rip >> 4) ^ (guest_rip >> 13)) & ((IC_CACHE_SETS as u64) - 1)) as usize
 }
 
-/// Phase C1: Write-once lock-free publication of an intra-module AOT target into `@c86_ic_cache`.
-/// Slot layout: `[guest_rip, trampoline_or_fn, body_fn_or_0, 0]`. `0` = empty, `1` = busy/tombstone.
+/// Phase C1 + Checkpoint v63 (Unknown #198): Write-once lock-free 2-way set-associative
+/// publication of an intra-module AOT target into `@c86_ic_cache`.
+/// Both ways sit in the same 64-byte cache line (`[guest_rip, tramp, body, 0]` x 2).
+/// `0` = empty, `1` = busy/tombstone.
 fn populate_ic_cache_slot(ic_cache_addr: u64, target_rip: u64, tramp: u64, body: u64) {
     if ic_cache_addr == 0 || target_rip <= 1 || tramp == 0 {
         return;
     }
-    let slot = ic_cache_slot_index(target_rip);
-    let base = (ic_cache_addr as *const AtomicU64).wrapping_add(slot * 4);
-    let rip_atom = unsafe { &*base };
-    if rip_atom.load(Ordering::Relaxed) != 0 {
-        return;
+    let set = ic_cache_set_index(target_rip);
+    let set_base = (ic_cache_addr as *const AtomicU64).wrapping_add(set * IC_CACHE_WAYS * 4);
+    for way in 0..IC_CACHE_WAYS {
+        let base = set_base.wrapping_add(way * 4);
+        let rip_atom = unsafe { &*base };
+        let cur = rip_atom.load(Ordering::Relaxed);
+        if cur == target_rip {
+            return;
+        }
+        if cur != 0 {
+            continue;
+        }
+        if rip_atom
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            unsafe {
+                (&*base.add(1)).store(tramp, Ordering::Relaxed);
+                (&*base.add(2)).store(body, Ordering::Relaxed);
+            }
+            rip_atom.store(target_rip, Ordering::Release);
+            return;
+        }
     }
-    if rip_atom
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    unsafe {
-        (&*base.add(1)).store(tramp, Ordering::Relaxed);
-        (&*base.add(2)).store(body, Ordering::Relaxed);
-    }
-    rip_atom.store(target_rip, Ordering::Release);
 }
 
-/// Phase C1 + Unknown #162: Tombstone a matching `@c86_ic_cache` slot (`guest_rip -> 1`).
+/// Phase C1 + Unknown #162 + v63: Tombstone a matching `@c86_ic_cache` slot (`guest_rip -> 1`)
+/// across all ways in its set.
 fn tombstone_ic_cache_slot(ic_cache_addr: u64, guest_rip: u64) {
     if ic_cache_addr == 0 || guest_rip <= 1 {
         return;
     }
-    let slot = ic_cache_slot_index(guest_rip);
-    let rip_atom = unsafe { &*(ic_cache_addr as *const AtomicU64).wrapping_add(slot * 4) };
-    let _ = rip_atom.compare_exchange(guest_rip, 1, Ordering::AcqRel, Ordering::Relaxed);
+    let set = ic_cache_set_index(guest_rip);
+    let set_base = (ic_cache_addr as *const AtomicU64).wrapping_add(set * IC_CACHE_WAYS * 4);
+    for way in 0..IC_CACHE_WAYS {
+        let rip_atom = unsafe { &*set_base.wrapping_add(way * 4) };
+        let _ = rip_atom.compare_exchange(guest_rip, 1, Ordering::AcqRel, Ordering::Relaxed);
+    }
 }
 
 struct ModuleRegistrySlot {
@@ -982,7 +1002,7 @@ fn demote_aot_entry(entry_rip: u64) -> bool {
         let word = idx >> 6;
         let mask = 1u64 << (idx & 63);
         let prev = m.invalid_bits[word].fetch_or(mask, Ordering::Release);
-        let cslot_idx = ((rva >> 2) as usize) & (FAST_CACHE_SIZE - 1);
+        let cslot_idx = fast_cache_slot(rva);
         let cached = m.fast_cache[cslot_idx].load(Ordering::Acquire);
         if cached != 0 && (cached as u32) == rva {
             let _ = m.fast_cache[cslot_idx].compare_exchange(
@@ -1618,7 +1638,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
     for _ in 0..bit_words.max(1) {
         inv_vec.push(AtomicU64::new(0));
     }
-    let fast_cache = Box::new(core::array::from_fn(|_| AtomicU64::new(0)));
+    let fast_cache: Box<[AtomicU64]> = (0..FAST_CACHE_SIZE).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice();
 
     let teb = current_teb();
     let ec_bit = if text_va != 0 { read_ec_bit(teb, text_va) } else { -1 };
@@ -1897,7 +1917,7 @@ pub fn invalidate_range(range: Option<(u64, u64)>) {
                             }
                         }
                     }
-                    let cslot_idx = ((e_start >> 2) as usize) & (FAST_CACHE_SIZE - 1);
+                    let cslot_idx = fast_cache_slot(e_start);
                     m.fast_cache[cslot_idx].store(0, Ordering::Release);
                 };
                 if let Some(ref deps) = m.deps {
@@ -2049,14 +2069,17 @@ fn lookup_in_module(m: &AotModuleState, guest_rip: u64) -> Option<(DispatchTarge
     let rva = (guest_rip - m.guest_base) as u32;
     let smc_epoch_ptr = (&m.smc_epoch as *const AtomicU64) as u64;
 
-    // O(1) lock-free direct-mapped fast-path lookup cache
-    let slot_idx = ((rva >> 2) as usize) & (FAST_CACHE_SIZE - 1);
+    // O(1) lock-free 4096-entry direct-mapped fast-path lookup cache (Unknown #198:
+    // shift by 4 so 16-byte aligned functions utilize all 4096 slots instead of only 64).
+    let slot_idx = fast_cache_slot(rva);
     let cached = m.fast_cache[slot_idx].load(Ordering::Acquire);
     if cached != 0 && (cached as u32) == rva {
         let idx = ((cached >> 32) as usize).wrapping_sub(1);
         if idx < m.entry_count && !is_entry_invalid(m, idx) {
             if let Some((target, has_deopt)) = resolve_entry(m, idx) {
-                AOT_FAST_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                if is_aot_debug() || is_aot_profile() {
+                    AOT_FAST_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                }
                 return Some((target, m.image_slide, smc_epoch_ptr, has_deopt));
             }
         }

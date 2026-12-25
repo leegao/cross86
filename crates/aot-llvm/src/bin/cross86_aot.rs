@@ -1286,8 +1286,11 @@ fn run() -> Result<(), String> {
         let mut v2_sharded_bare_ret_cnt: usize = 0;
         let max_v2 = v2_max_funcs.unwrap_or(usize::MAX);
 
-        // Phase A3: Parallelize v2 metadata pre-pass across `jobs` threads via std::thread::scope.
-        let eligible_idxs: Vec<usize> = funcs
+        // Phase A3 + Checkpoint v63 (Unknown #200): Parallelize v2 metadata pre-pass across `jobs`
+        // threads via std::thread::scope. Sort `eligible_idxs` by descending guest byte size so
+        // monster functions start at t=0 (eliminating pre-pass tail stragglers) and steal in
+        // chunks of `PREPASS_CHUNK` to cut atomic contention across 50K-function binaries.
+        let mut eligible_idxs: Vec<usize> = funcs
             .iter()
             .enumerate()
             .filter_map(|(idx, f)| {
@@ -1298,6 +1301,19 @@ fn run() -> Result<(), String> {
                 Some(idx)
             })
             .collect();
+        eligible_idxs.sort_by(|&a, &b| {
+            let span_len = |i: usize| -> u32 {
+                let f = &funcs[i];
+                let s = f
+                    .spans
+                    .iter()
+                    .find(|&&(beg, _)| beg == f.root_rva)
+                    .copied()
+                    .unwrap_or(f.spans[0]);
+                s.1.saturating_sub(s.0)
+            };
+            span_len(b).cmp(&span_len(a)).then_with(|| a.cmp(&b))
+        });
 
         enum PrePassOutcome {
             Ok {
@@ -1333,12 +1349,14 @@ fn run() -> Result<(), String> {
                     s.spawn(|| {
                         let mut local = Vec::new();
                         let _empty_no_escape: BTreeMap<u64, u16> = BTreeMap::new();
+                        const PREPASS_CHUNK: usize = 16;
                         loop {
-                            let pos = next_work.fetch_add(1, Ordering::Relaxed);
-                            if pos >= eligible_idxs.len() {
+                            let start = next_work.fetch_add(PREPASS_CHUNK, Ordering::Relaxed);
+                            if start >= eligible_idxs.len() {
                                 break;
                             }
-                            let idx = eligible_idxs[pos];
+                            let end = (start + PREPASS_CHUNK).min(eligible_idxs.len());
+                            for &idx in &eligible_idxs[start..end] {
                             let f = &funcs_ref[idx];
                             let root_rva = f.root_rva;
                             let primary_span = f
@@ -1378,10 +1396,18 @@ fn run() -> Result<(), String> {
                                     // LLVM pass-pipeline floor (+128) and cap the quadratic CFG term at
                                     // 32 * ir_insts so a few mega-functions don't inflate `target_bin_w`
                                     // and pack 1,100+ small functions into a single 66s straggler shard.
+                                    // Checkpoint v63 (Unknown #189 Phase 3): Scale the quadratic CFG
+                                    // cost by `opt_level` (`-O0/-O1` skips GVN/LICM/JumpThreading so
+                                    // compile cost is much closer to linear in insts + blocks).
                                     let ir_blocks = v2_fn.blocks.len();
                                     let ir_insts: usize = v2_fn.blocks.iter().map(|b| b.insts.len()).sum();
-                                    let quad = (ir_blocks.saturating_mul(ir_insts) / 64)
-                                        .min(ir_insts.saturating_mul(32));
+                                    let (quad_div, quad_cap_mult) = if opt_level <= 1 {
+                                        (256usize, 8usize)
+                                    } else {
+                                        (64usize, 32usize)
+                                    };
+                                    let quad = (ir_blocks.saturating_mul(ir_insts) / quad_div)
+                                        .min(ir_insts.saturating_mul(quad_cap_mult));
                                     let ir_weight: usize = 128usize
                                         .saturating_add(ir_insts)
                                         .saturating_add(ir_blocks.saturating_mul(4))
@@ -1443,6 +1469,7 @@ fn run() -> Result<(), String> {
                                     let short = if key.len() > 96 { key[..96].to_string() } else { key };
                                     local.push(PrePassOutcome::Err { idx, reason: short });
                                 }
+                            }
                             }
                         }
                         local
@@ -2608,13 +2635,15 @@ fn emit_meta_sections(
         writeln!(ir, "}}\n").unwrap();
     }
     if emit_ext_call_stub {
-        // Phase 3.6 + Phase C1: Cross-DLL external-call bridge pointer + 256-slot (8 KB)
-        // write-once lock-free inline indirect-call dispatch cache (`@c86_ic_cache`, 4x i64/slot:
-        // [guest_rip, trampoline_or_fn, body_fn_or_0, 0]). On hit with SMC epoch low-32 == 0,
-        // dispatches directly via `blr` without entering the Rust bridge (`#cross86_aot_ext_call_bridge`).
+        // Phase 3.6 + Phase C1 + Checkpoint v63 (Unknown #198): Cross-DLL external-call bridge
+        // pointer + 4,096-slot (2,048 sets x 2 ways, 128 KB, align 64) write-once lock-free
+        // 2-way set-associative inline indirect-call dispatch cache (`@c86_ic_cache`, 4x i64/slot:
+        // [guest_rip, trampoline_or_fn, body_fn_or_0, 0]; both ways share one 64-byte cache line).
+        // On hit with SMC epoch low-32 == 0, dispatches directly via `blr` without entering the
+        // Rust bridge (`#cross86_aot_ext_call_bridge`).
         writeln!(ir, "@c86_ext_call_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "@c86_ext_call_resume_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
-        writeln!(ir, "@c86_ic_cache = dso_local dllexport global [1024 x i64] zeroinitializer, align 32\n").unwrap();
+        writeln!(ir, "@c86_ic_cache = dso_local dllexport global [16384 x i64] zeroinitializer, align 64\n").unwrap();
         writeln!(ir, "@c86_trace_handler_ptr = dso_local dllexport global ptr null, align 8").unwrap();
         writeln!(ir, "define dso_local void @__c86_trace_fn(i32 %kind, i32 %rva, i64 %extra) noinline uwtable {{").unwrap();
         writeln!(ir, "entry:").unwrap();
@@ -2644,19 +2673,26 @@ fn emit_meta_sections(
         writeln!(ir, "  br i1 %epoch_clean, label %probe, label %slow").unwrap();
         writeln!(ir, "probe:").unwrap();
         writeln!(ir, "  %h1 = lshr i64 %target_rip, 4").unwrap();
-        writeln!(ir, "  %h2 = lshr i64 %target_rip, 12").unwrap();
+        writeln!(ir, "  %h2 = lshr i64 %target_rip, 13").unwrap();
         writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
-        writeln!(ir, "  %slot = and i64 %hx, 255").unwrap();
-        writeln!(ir, "  %base_idx = shl nuw nsw i64 %slot, 2").unwrap();
-        writeln!(ir, "  %slot_rip_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %base_idx").unwrap();
-        writeln!(ir, "  %cached_rip = load atomic i64, ptr %slot_rip_p acquire, align 8").unwrap();
-        writeln!(ir, "  %hit = icmp eq i64 %cached_rip, %target_rip").unwrap();
-        writeln!(ir, "  br i1 %hit, label %fast_hit, label %slow").unwrap();
+        writeln!(ir, "  %set = and i64 %hx, 2047").unwrap();
+        writeln!(ir, "  %way0_base = shl nuw nsw i64 %set, 3").unwrap();
+        writeln!(ir, "  %slot0_rip_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way0_base").unwrap();
+        writeln!(ir, "  %cached_rip0 = load atomic i64, ptr %slot0_rip_p acquire, align 8").unwrap();
+        writeln!(ir, "  %hit0 = icmp eq i64 %cached_rip0, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %hit0, label %fast_hit, label %probe_way1").unwrap();
+        writeln!(ir, "probe_way1:").unwrap();
+        writeln!(ir, "  %way1_base = or disjoint i64 %way0_base, 4").unwrap();
+        writeln!(ir, "  %slot1_rip_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way1_base").unwrap();
+        writeln!(ir, "  %cached_rip1 = load atomic i64, ptr %slot1_rip_p acquire, align 8").unwrap();
+        writeln!(ir, "  %hit1 = icmp eq i64 %cached_rip1, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %hit1, label %fast_hit, label %slow").unwrap();
         writeln!(ir, "fast_hit:").unwrap();
+        writeln!(ir, "  %base_idx = phi i64 [ %way0_base, %probe ], [ %way1_base, %probe_way1 ]").unwrap();
         writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
         writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
-        writeln!(ir, "  %tramp_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
-        writeln!(ir, "  %body_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
+        writeln!(ir, "  %tramp_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
+        writeln!(ir, "  %body_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
         writeln!(ir, "  %tramp_i = load i64, ptr %tramp_p, align 8").unwrap();
         writeln!(ir, "  %body_i = load i64, ptr %body_p, align 8").unwrap();
         writeln!(ir, "  %next_p = getelementptr inbounds i8, ptr %state, i64 160").unwrap();
@@ -2734,23 +2770,30 @@ fn emit_meta_sections(
         writeln!(ir, "  br i1 %is_empty, label %probe_ic, label %done").unwrap();
         writeln!(ir, "probe_ic:").unwrap();
         writeln!(ir, "  %h1 = lshr i64 %target_rip, 4").unwrap();
-        writeln!(ir, "  %h2 = lshr i64 %target_rip, 12").unwrap();
+        writeln!(ir, "  %h2 = lshr i64 %target_rip, 13").unwrap();
         writeln!(ir, "  %hx = xor i64 %h1, %h2").unwrap();
-        writeln!(ir, "  %slot = and i64 %hx, 255").unwrap();
-        writeln!(ir, "  %base_idx = shl nuw nsw i64 %slot, 2").unwrap();
-        writeln!(ir, "  %ic_rip_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %base_idx").unwrap();
-        writeln!(ir, "  %ic_rip = load atomic i64, ptr %ic_rip_p acquire, align 8").unwrap();
-        writeln!(ir, "  %ic_hit = icmp eq i64 %ic_rip, %target_rip").unwrap();
-        writeln!(ir, "  br i1 %ic_hit, label %try_claim, label %done").unwrap();
+        writeln!(ir, "  %set = and i64 %hx, 2047").unwrap();
+        writeln!(ir, "  %way0_base = shl nuw nsw i64 %set, 3").unwrap();
+        writeln!(ir, "  %ic_rip0_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way0_base").unwrap();
+        writeln!(ir, "  %ic_rip0 = load atomic i64, ptr %ic_rip0_p acquire, align 8").unwrap();
+        writeln!(ir, "  %ic_hit0 = icmp eq i64 %ic_rip0, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %ic_hit0, label %try_claim, label %probe_ic_way1").unwrap();
+        writeln!(ir, "probe_ic_way1:").unwrap();
+        writeln!(ir, "  %way1_base = or disjoint i64 %way0_base, 4").unwrap();
+        writeln!(ir, "  %ic_rip1_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %way1_base").unwrap();
+        writeln!(ir, "  %ic_rip1 = load atomic i64, ptr %ic_rip1_p acquire, align 8").unwrap();
+        writeln!(ir, "  %ic_hit1 = icmp eq i64 %ic_rip1, %target_rip").unwrap();
+        writeln!(ir, "  br i1 %ic_hit1, label %try_claim, label %done").unwrap();
         writeln!(ir, "try_claim:").unwrap();
+        writeln!(ir, "  %base_idx = phi i64 [ %way0_base, %probe_ic ], [ %way1_base, %probe_ic_way1 ]").unwrap();
         writeln!(ir, "  %cas = cmpxchg ptr %st_p, i64 0, i64 1 acq_rel monotonic").unwrap();
         writeln!(ir, "  %won = extractvalue {{ i64, i1 }} %cas, 1").unwrap();
         writeln!(ir, "  br i1 %won, label %fill, label %done").unwrap();
         writeln!(ir, "fill:").unwrap();
         writeln!(ir, "  %tramp_idx = or disjoint i64 %base_idx, 1").unwrap();
         writeln!(ir, "  %body_idx = or disjoint i64 %base_idx, 2").unwrap();
-        writeln!(ir, "  %ic_tramp_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
-        writeln!(ir, "  %ic_body_p = getelementptr inbounds [1024 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
+        writeln!(ir, "  %ic_tramp_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %tramp_idx").unwrap();
+        writeln!(ir, "  %ic_body_p = getelementptr inbounds [16384 x i64], ptr @c86_ic_cache, i64 0, i64 %body_idx").unwrap();
         writeln!(ir, "  %tramp_i = load i64, ptr %ic_tramp_p, align 8").unwrap();
         writeln!(ir, "  %body_i = load i64, ptr %ic_body_p, align 8").unwrap();
         writeln!(ir, "  %p_tramp = getelementptr inbounds [4 x i64], ptr %pic_slot, i64 0, i64 1").unwrap();
@@ -3945,5 +3988,54 @@ mod v48_pgo_tests {
             "expected outlier-trimmed LPT to cap normal shard size (got max={max_shard_len}, lens={:?})",
             shards.iter().map(|s| s.len()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn v63_ic_cache_2way_4096_slots_compiles_clean_arm64ec() {
+        let mut ir = String::from(
+            "target datalayout = \"e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128\"\n             target triple = \"arm64ec-pc-windows-msvc\"\n\n",
+        );
+        let dummy_pe = PeImage {
+            raw: Vec::new(),
+            image_base: 0x1_4000_0000,
+            image_size: 0x10000,
+            entry_point_rva: 0x1000,
+            export_rvas: Vec::new(),
+            sections: Vec::new(),
+            pdata: Vec::new(),
+            has_volatile_metadata: false,
+            volatile_access_rvas: BTreeSet::new(),
+            volatile_info_ranges: Vec::new(),
+            has_writable_code_section: false,
+        };
+        emit_meta_sections(
+            &mut ir,
+            &dummy_pe,
+            &[],
+            false,
+            0,
+            false,
+            true,
+            true,
+            true,
+            &BTreeMap::new(),
+        );
+        assert!(
+            ir.contains("@c86_ic_cache = dso_local dllexport global [16384 x i64] zeroinitializer, align 64"),
+            "expected 4096-slot 2-way @c86_ic_cache global"
+        );
+        assert!(ir.contains("probe_way1:"), "expected 2-way probe in @__c86_ext_call");
+        assert!(ir.contains("probe_ic_way1:"), "expected 2-way probe in @__c86_pic1_miss");
+        assert!(ir.contains("and i64 %hx, 2047"), "expected 2048-set mask");
+        aot_llvm_sys::init_aarch64();
+        let out = aot_llvm_sys::compile_ir(
+            &ir,
+            "arm64ec-pc-windows-msvc",
+            "generic",
+            "",
+            2,
+        )
+        .expect("v63 2-way @c86_ic_cache IR must compile cleanly to ARM64EC COFF");
+        assert!(!out.object_bytes.is_empty(), "compiled object must be non-empty");
     }
 }
