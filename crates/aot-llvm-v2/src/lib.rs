@@ -2629,6 +2629,68 @@ fn emit_ir_impl(
             rip_rel_count += 1;
         }
     }
+    // Checkpoint v65 (Unknown #204): Promote direct or indirect self-tail-calls in GuestContext
+    // functions (e.g. libstdc++ `__si_class_type_info::__do_dyncast` 0x1cb6aa0 walking C++
+    // single-inheritance RTTI chains) into an inline loop back to `bb0` whenever `target_rip`
+    // equals `func.entry_rip + %image_slide`. Avoids spilling/reloading `%state`, prologue/epilogue,
+    // and `@__c86_ext_call` `slow_tail` bridge transitions on every recursive hop.
+    let is_guest_context_early = matches!(mode, EmitMode::GuestContext { .. });
+    let mut self_tail_blocks: BTreeSet<BlockId> = BTreeSet::new();
+    let mut self_tail_entry_gprs: Vec<(Gpr, ValueId)> = Vec::new();
+    let mut self_tail_entry_xmms: Vec<(Xmm, ValueId)> = Vec::new();
+    if is_guest_context_early && !func.blocks.is_empty() && func.blocks[0].id == BlockId(0)
+        && func.blocks[0].phis.is_empty() && func.blocks[0].flag_phis.is_empty()
+    {
+        let mut eligible = true;
+        for b in &func.blocks {
+            for inst in &b.insts {
+                match inst.op {
+                    X86Op::EntryFlags => {
+                        eligible = false;
+                        break;
+                    }
+                    X86Op::EntryGpr(g) => {
+                        if b.id != BlockId(0) {
+                            eligible = false;
+                            break;
+                        }
+                        if let Some(dst) = inst.dst {
+                            self_tail_entry_gprs.push((g, dst));
+                        }
+                    }
+                    X86Op::EntryXmm(x) => {
+                        if b.id != BlockId(0) {
+                            eligible = false;
+                            break;
+                        }
+                        if let Some(dst) = inst.dst {
+                            self_tail_entry_xmms.push((x, dst));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !eligible {
+                break;
+            }
+            if let Terminator::TailJump { target_rip, .. } = &b.term {
+                let direct = fast_abi::resolve_direct_tail_jump_target(func, *target_rip);
+                // Promote direct self-tail-calls and indirect tail-calls (which may target self);
+                // skip statically-known direct tail-calls to a different function.
+                if direct.is_none() || direct == Some(func.entry_rip) {
+                    self_tail_blocks.insert(b.id);
+                }
+            }
+        }
+        if !eligible || self_tail_blocks.is_empty() {
+            self_tail_blocks.clear();
+            self_tail_entry_gprs.clear();
+            self_tail_entry_xmms.clear();
+        } else {
+            rip_rel_count += 1;
+        }
+    }
+    let enable_self_tail_loop = !self_tail_blocks.is_empty();
     if opts.eh_spec.is_some() {
         rip_rel_count += 1;
     }
@@ -2957,7 +3019,7 @@ fn emit_ir_impl(
 
     let is_guest_context = matches!(mode, EmitMode::GuestContext { .. });
     let (known_zero_upper32, trunc_w32_from_w64) = compute_known_zero_upper32(func, &em.val_widths);
-    let block_entry_sync = if has_state_ptr {
+    let block_entry_sync = if has_state_ptr && !enable_self_tail_loop {
         state_sync::compute_block_entry_sync(func, is_guest_context, v2_fast_callees, &inline_memop_toks)
     } else {
         BTreeMap::new()
@@ -3048,35 +3110,116 @@ fn emit_ir_impl(
     for b in &func.blocks {
         let mut cur_sync = block_entry_sync.get(&b.id).cloned().unwrap_or_default();
         let mut local_split_idx = 0usize;
-        let _ = writeln!(em.ir, "{}:", bb_name(b.id));
-        if b.id == BlockId(0) && has_state_ptr {
+        if b.id == BlockId(0) && enable_self_tail_loop {
+            let _ = writeln!(em.ir, "bb0_entry:");
             if uses_gs {
                 let _ = writeln!(em.ir, "  %p_gs = getelementptr inbounds i64, ptr %state, i64 17");
                 let _ = writeln!(em.ir, "  %gs_base = load i64, ptr %p_gs, align 8");
             }
-            if uses_rip_rel {
-                let _ = writeln!(em.ir, "  %p_sl = getelementptr inbounds i64, ptr %state, i64 21");
-                let _ = writeln!(em.ir, "  %image_slide = load i64, ptr %p_sl, align 8");
-            }
+            let _ = writeln!(em.ir, "  %p_sl = getelementptr inbounds i64, ptr %state, i64 21");
+            let _ = writeln!(em.ir, "  %image_slide = load i64, ptr %p_sl, align 8");
+            let _ = writeln!(em.ir, "  %self_entry_va = add i64 %image_slide, {}", func.entry_rip as i64);
             if uses_smc_guard {
                 let _ = writeln!(em.ir, "  %p_smc = getelementptr inbounds i64, ptr %state, i64 23");
                 let _ = writeln!(em.ir, "  %smc_ptr_i = load i64, ptr %p_smc, align 8");
                 let _ = writeln!(em.ir, "  %smc_has = icmp ne i64 %smc_ptr_i, 0");
             }
-        }
-        if b.id == BlockId(0) {
             if let Some(trace_rva) = opts.perfetto_trace_rva {
                 em.needed_intrinsics
                     .insert("declare void @__c86_trace_fn(i32, i32, i64)".to_string());
                 let _ = writeln!(em.ir, "  call void @__c86_trace_fn(i32 0, i32 {trace_rva}, i64 0)");
             }
-            if has_state_ptr && uses_rip_rel {
-                if let Some(anchor_base) = em.rip_anchor_base {
-                    let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
-                    let _ = writeln!(em.ir, "  %rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)");
+            if let Some(anchor_base) = em.rip_anchor_base {
+                let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
+                let _ = writeln!(em.ir, "  %rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)");
+            }
+            for &(g, dst) in &self_tail_entry_gprs {
+                let slot = g as u8;
+                let p = em.next_tmp();
+                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                let _ = writeln!(em.ir, "  %init_v{} = load i64, ptr {p}, align 8", dst.0);
+            }
+            for &(x, dst) in &self_tail_entry_xmms {
+                let slot = 12 + (x.0 as usize);
+                let p = em.next_tmp();
+                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                let _ = writeln!(em.ir, "  %init_v{} = load <2 x i64>, ptr {p}, align 16", dst.0);
+            }
+            let _ = writeln!(em.ir, "  br label %bb0");
+            let _ = writeln!(em.ir, "bb0:");
+            for &(g, dst) in &self_tail_entry_gprs {
+                let mut incoming = vec![format!("[ %init_v{}, %bb0_entry ]", dst.0)];
+                for tb in &func.blocks {
+                    if !self_tail_blocks.contains(&tb.id) {
+                        continue;
+                    }
+                    if let Terminator::TailJump { out_gprs, .. } = &tb.term {
+                        let plbl = block_exit_labels
+                            .get(&tb.id)
+                            .map(|s| s.as_str())
+                            .unwrap_or("bb0");
+                        let back_val = out_gprs
+                            .iter()
+                            .find(|&&(og, _)| og == g)
+                            .map(|&(_, ov)| ov)
+                            .unwrap_or(dst);
+                        incoming.push(format!("[ {}, %{} ]", val_name(back_val), plbl));
+                    }
                 }
-            } else {
-                em.rip_anchor_base = None;
+                let _ = writeln!(em.ir, "  {} = phi i64 {}", val_name(dst), incoming.join(", "));
+            }
+            for &(x, dst) in &self_tail_entry_xmms {
+                let mut incoming = vec![format!("[ %init_v{}, %bb0_entry ]", dst.0)];
+                for tb in &func.blocks {
+                    if !self_tail_blocks.contains(&tb.id) {
+                        continue;
+                    }
+                    if let Terminator::TailJump { out_xmms, .. } = &tb.term {
+                        let plbl = block_exit_labels
+                            .get(&tb.id)
+                            .map(|s| s.as_str())
+                            .unwrap_or("bb0");
+                        let back_val = out_xmms
+                            .iter()
+                            .find(|&&(ox, _)| ox == x)
+                            .map(|&(_, ov)| ov)
+                            .unwrap_or(dst);
+                        incoming.push(format!("[ {}, %{} ]", val_name(back_val), plbl));
+                    }
+                }
+                let _ = writeln!(em.ir, "  {} = phi <2 x i64> {}", val_name(dst), incoming.join(", "));
+            }
+        } else {
+            let _ = writeln!(em.ir, "{}:", bb_name(b.id));
+            if b.id == BlockId(0) && has_state_ptr {
+                if uses_gs {
+                    let _ = writeln!(em.ir, "  %p_gs = getelementptr inbounds i64, ptr %state, i64 17");
+                    let _ = writeln!(em.ir, "  %gs_base = load i64, ptr %p_gs, align 8");
+                }
+                if uses_rip_rel {
+                    let _ = writeln!(em.ir, "  %p_sl = getelementptr inbounds i64, ptr %state, i64 21");
+                    let _ = writeln!(em.ir, "  %image_slide = load i64, ptr %p_sl, align 8");
+                }
+                if uses_smc_guard {
+                    let _ = writeln!(em.ir, "  %p_smc = getelementptr inbounds i64, ptr %state, i64 23");
+                    let _ = writeln!(em.ir, "  %smc_ptr_i = load i64, ptr %p_smc, align 8");
+                    let _ = writeln!(em.ir, "  %smc_has = icmp ne i64 %smc_ptr_i, 0");
+                }
+            }
+            if b.id == BlockId(0) {
+                if let Some(trace_rva) = opts.perfetto_trace_rva {
+                    em.needed_intrinsics
+                        .insert("declare void @__c86_trace_fn(i32, i32, i64)".to_string());
+                    let _ = writeln!(em.ir, "  call void @__c86_trace_fn(i32 0, i32 {trace_rva}, i64 0)");
+                }
+                if has_state_ptr && uses_rip_rel {
+                    if let Some(anchor_base) = em.rip_anchor_base {
+                        let _ = writeln!(em.ir, "  %rip_anchor_raw = add i64 %image_slide, {}", anchor_base as i64);
+                        let _ = writeln!(em.ir, "  %rip_anchor = call i64 asm \"\", \"=r,0\"(i64 %rip_anchor_raw)");
+                    }
+                } else {
+                    em.rip_anchor_base = None;
+                }
             }
         }
 
@@ -3193,10 +3336,12 @@ fn emit_ir_impl(
                                 }
                             }
                             EmitMode::GuestContext { .. } => {
-                                let slot = *g as u8;
-                                let p = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
-                                let _ = writeln!(em.ir, "  {} = load i64, ptr {p}, align 8", val_name(dst));
+                                if !enable_self_tail_loop {
+                                    let slot = *g as u8;
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds i64, ptr %state, i64 {slot}");
+                                    let _ = writeln!(em.ir, "  {} = load i64, ptr {p}, align 8", val_name(dst));
+                                }
                             }
                         }
                     }
@@ -4508,10 +4653,12 @@ fn emit_ir_impl(
                                 }
                             }
                             EmitMode::GuestContext { .. } => {
-                                let slot = 12 + (x.0 as usize);
-                                let p = em.next_tmp();
-                                let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
-                                let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
+                                if !enable_self_tail_loop {
+                                    let slot = 12 + (x.0 as usize);
+                                    let p = em.next_tmp();
+                                    let _ = writeln!(em.ir, "  {p} = getelementptr inbounds <2 x i64>, ptr %state, i64 {slot}");
+                                    let _ = writeln!(em.ir, "  {} = load <2 x i64>, ptr {p}, align 16", val_name(dst));
+                                }
                             }
                         }
                     }
@@ -7052,6 +7199,14 @@ fn emit_ir_impl(
                 }
             }
             Terminator::TailJump { target_rip, out_gprs, out_xmms } => {
+                let is_self_tail_site = enable_self_tail_loop && self_tail_blocks.contains(&b.id);
+                if is_self_tail_site {
+                    let is_self = em.next_tmp();
+                    let exit_lbl = format!("tail_exit_{}", b.id.0);
+                    let _ = writeln!(em.ir, "  {is_self} = icmp eq i64 {}, %self_entry_va", val_name(*target_rip));
+                    let _ = writeln!(em.ir, "  br i1 {is_self}, label %bb0, label %{exit_lbl}");
+                    let _ = writeln!(em.ir, "{exit_lbl}:");
+                }
                 if let Some(trace_rva) = opts.perfetto_trace_rva {
                     em.needed_intrinsics
                         .insert("declare void @__c86_trace_fn(i32, i32, i64)".to_string());
@@ -9743,5 +9898,74 @@ Between calls:
         assert!(dis.contains("urhadd"), "expected ARM64 NEON urhadd in:\n{dis}");
         assert!(dis.contains("fcvtn"), "expected ARM64 NEON fcvtn for cvtpd2ps in:\n{dis}");
         assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn v65_indirect_self_tail_call_promotes_to_inline_loop() {
+        // Simulates `__si_class_type_info::__do_dyncast` (KittyToy 0x1cb6aa0):
+        //   test rcx, rcx; je done; mov rcx, [rcx+8]; mov rax, [rcx]; jmp qword ptr [rax+0x38]
+        //   done: mov eax, 1; ret
+        let code: &[u8] = &[
+            0x48, 0x85, 0xc9,             // test rcx, rcx
+            0x74, 0x0b,                   // je +11 (done)
+            0x48, 0x8b, 0x49, 0x08,       // mov rcx, [rcx+8]
+            0x48, 0x8b, 0x01,             // mov rax, [rcx]
+            0xff, 0x60, 0x38,             // jmp qword ptr [rax+0x38]
+            0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+            0xc3,                         // ret
+        ];
+        let mut func = aot_x86_ir::lift::lift_function(
+            "v65_self_tail_indirect",
+            0x140070000,
+            code,
+            &LiftConfig::default(),
+        )
+        .expect("lift self tail indirect");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        assert_eq!(aot_x86_ir::verify_function(&func), Ok(()));
+        let opts = EmitOptions::default();
+        let (fn_ir, intrs, _) =
+            emit_guest_context_function_ir(&func, "v65_self_tail_indirect", &opts, true)
+                .expect("emit");
+        assert!(
+            fn_ir.contains("bb0_entry:") && fn_ir.contains("%self_entry_va") && fn_ir.contains("label %bb0, label %tail_exit_"),
+            "expected self-tail-call loop promotion IR:\n{fn_ir}"
+        );
+        let mut mod_ir = String::from("target triple = \"arm64ec-pc-windows-msvc\"\n");
+        for decl in &intrs {
+            mod_ir.push_str(decl);
+            mod_ir.push('\n');
+        }
+        mod_ir.push_str(&fn_ir);
+        mod_ir.push_str("\n!99 = !{}\n");
+        let obj = compile_ir_to_arm64ec_obj(&mod_ir, &opts).expect("compile obj");
+        let dis = disassemble_coff(&obj, "v65_self_tail_indirect");
+        assert_zero_forbidden_ec_regs(&dis);
+    }
+
+    #[test]
+    fn v65_direct_non_self_tail_call_skips_loop_promotion() {
+        // Direct tail-jump to a different function (`jmp rel32` to 0x140080000) should NOT
+        // add a `bb0_entry:` self-tail-call check.
+        //   add rcx, 1; jmp 0x140080000 (from 0x140071004, next=0x140071009, rel=0xeff7)
+        let code: &[u8] = &[
+            0x48, 0x83, 0xc1, 0x01,       // add rcx, 1
+            0xe9, 0xf7, 0xef, 0x00, 0x00, // jmp 0x140080000
+        ];
+        let mut func = aot_x86_ir::lift::lift_function(
+            "v65_other_tail",
+            0x140071000,
+            code,
+            &LiftConfig::default(),
+        )
+        .expect("lift other tail");
+        passes::run_default_pipeline(&mut func, &TsoConfig::default());
+        let opts = EmitOptions::default();
+        let (fn_ir, _, _) =
+            emit_guest_context_function_ir(&func, "v65_other_tail", &opts, true).expect("emit");
+        assert!(
+            !fn_ir.contains("bb0_entry:") && !fn_ir.contains("%self_entry_va"),
+            "non-self direct tail-call should not emit self-tail loop:\n{fn_ir}"
+        );
     }
 }

@@ -565,6 +565,7 @@ pub fn transition_to_multi_threaded(reason: &str) {
         return;
     }
     clear_direct_ec_cache();
+    invalidate_ic_cache_direct_ec_entries(None);
     let count = AOT_MODULE_COUNT.load(Ordering::Acquire);
     let mut modules_touched: usize = 0;
     let mut patched_now: usize = 0;
@@ -644,6 +645,9 @@ struct AotModuleState {
     /// True if `.aot.dll` exported `@c86_ic_deopt_call_handler_ptr` and was patched with
     /// `#cross86_aot_ic_deopt_call`, enabling anchor-protected IC caching of `has_deopt` entries.
     has_ic_deopt_handler: bool,
+    /// Checkpoint v65 (Unknown #203): True if `.aot.dll` exported `@c86_ic_ec_call_handler_ptr`
+    /// and was patched with `#cross86_aot_ic_ec_call`, enabling direct ARM64EC IC caching.
+    has_ic_ec_handler: bool,
 }
 
 const IC_CACHE_SETS: usize = 2048;
@@ -706,6 +710,130 @@ fn populate_ic_cache_slot(
         (&*base.add(2)).store(body_tagged, Ordering::Relaxed);
     }
     seq_atom.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+/// Bit 1 of `@c86_ic_cache_v2` `slot[2]` (`body_raw`): marks a direct ARM64EC cross-DLL target.
+const IC_BODY_FLAG_DIRECT_EC: u64 = 1 << 1;
+
+/// Checkpoint v65 (Unknown #203): Publish a verified direct ARM64EC cross-DLL target
+/// (`ec_target_tagged`, with bit 0 = `pending_rbx_home_write`) into the caller module's
+/// `@c86_ic_cache_v2` using the same lock-free 4-way seqlock protocol (`body_raw = 2`).
+fn populate_ic_cache_direct_ec_slot(
+    ic_cache_addr: u64,
+    target_rip: u64,
+    ec_target_tagged: u64,
+) {
+    if ic_cache_addr == 0 || target_rip <= 1 || (ec_target_tagged & !1u64) == 0 {
+        return;
+    }
+    let set = ic_cache_set_index(target_rip);
+    let set_base = (ic_cache_addr as *const AtomicU64).wrapping_add(set * IC_CACHE_WAYS * 4);
+    let mut empty_way: Option<usize> = None;
+    for way in 0..IC_CACHE_WAYS {
+        let base = set_base.wrapping_add(way * 4);
+        let cur = unsafe { (&*base).load(Ordering::Relaxed) };
+        if cur == target_rip {
+            return;
+        }
+        if (cur == 0 || cur == 1) && empty_way.is_none() {
+            empty_way = Some(way);
+        }
+    }
+    let chosen_way = empty_way.unwrap_or_else(|| {
+        IC_VICTIM_CTR.fetch_add(1, Ordering::Relaxed) & (IC_CACHE_WAYS - 1)
+    });
+    let base = set_base.wrapping_add(chosen_way * 4);
+    let seq_atom = unsafe { &*base.add(3) };
+    let seq = seq_atom.load(Ordering::Acquire);
+    if (seq & 1) != 0 {
+        return;
+    }
+    if seq_atom
+        .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    unsafe {
+        (&*base).store(target_rip, Ordering::Relaxed);
+        (&*base.add(1)).store(ec_target_tagged, Ordering::Relaxed);
+        (&*base.add(2)).store(IC_BODY_FLAG_DIRECT_EC, Ordering::Relaxed);
+    }
+    seq_atom.store(seq.wrapping_add(2), Ordering::Release);
+}
+
+/// Checkpoint v65 (Unknown #203): Tombstone cached direct ARM64EC entries in every loaded AOT
+/// module's `@c86_ic_cache_v2` whenever `invalidate_range` or `transition_to_multi_threaded`
+/// clears `DIRECT_EC_CACHE` (guarantees soundness under `FreeLibrary` / DLL remap).
+fn invalidate_ic_cache_direct_ec_entries(range: Option<(u64, u64)>) {
+    let count = AOT_MODULE_COUNT.load(Ordering::Acquire);
+    let total_slots = IC_CACHE_SETS * IC_CACHE_WAYS;
+    for i in 0..count {
+        let ptr = AOT_MODULES[i].load(Ordering::Acquire);
+        if ptr.is_null() {
+            continue;
+        }
+        let slot = unsafe { &*ptr };
+        let Some(ref m) = slot.aot else {
+            continue;
+        };
+        if m.ic_cache_addr == 0 || !m.has_ic_ec_handler {
+            continue;
+        }
+        let base_ptr = m.ic_cache_addr as *const AtomicU64;
+        for idx in 0..total_slots {
+            let entry = base_ptr.wrapping_add(idx * 4);
+            let body_raw = unsafe { (&*entry.add(2)).load(Ordering::Relaxed) };
+            if (body_raw & IC_BODY_FLAG_DIRECT_EC) == 0 {
+                continue;
+            }
+            let key = unsafe { (&*entry).load(Ordering::Relaxed) };
+            if key <= 1 {
+                continue;
+            }
+            let ec_addr = unsafe { (&*entry.add(1)).load(Ordering::Relaxed) } & !1u64;
+            let matches = match range {
+                None => true,
+                Some((start, end)) => (key >= start && key < end) || (ec_addr >= start && ec_addr < end),
+            };
+            if !matches {
+                continue;
+            }
+            let seq_atom = unsafe { &*entry.add(3) };
+            let seq = seq_atom.load(Ordering::Acquire);
+            if (seq & 1) == 0
+                && seq_atom
+                    .compare_exchange(seq, seq.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                unsafe { (&*entry).store(1, Ordering::Relaxed) };
+                seq_atom.store(seq.wrapping_add(2), Ordering::Release);
+            }
+        }
+    }
+}
+
+/// Resolve the caller module's `(ic_cache_addr, has_ic_ec_handler)` from `st.smc_epoch_ptr`.
+fn ic_cache_for_smc_epoch_ptr(smc_epoch_ptr: u64) -> Option<(u64, bool)> {
+    if smc_epoch_ptr == 0 {
+        return None;
+    }
+    let count = AOT_MODULE_COUNT.load(Ordering::Acquire);
+    for i in 0..count {
+        let ptr = AOT_MODULES[i].load(Ordering::Acquire);
+        if ptr.is_null() {
+            continue;
+        }
+        let slot = unsafe { &*ptr };
+        let Some(ref m) = slot.aot else {
+            continue;
+        };
+        let m_smc = (&m.smc_epoch) as *const AtomicU64 as u64;
+        if m_smc == smc_epoch_ptr {
+            return Some((m.ic_cache_addr, m.has_ic_ec_handler));
+        }
+    }
+    None
 }
 
 /// Phase C1 + Unknown #162 + v64: Race-free seqlock tombstone (`guest_rip -> 1`)
@@ -1435,7 +1563,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
 
     let dll_base = hmod as u64;
     let base_ptr = dll_base as *const u8;
-    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr, has_ic_deopt_handler) = unsafe {
+    let (meta_ptr, text_va, dll_size, llvm_st_slice, deopt_ptr_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr, has_ic_deopt_handler, has_ic_ec_handler) = unsafe {
         let mz = base_ptr.cast::<u16>().read();
         if mz != 0x5a4d {
             if is_aot_strict() {
@@ -1552,6 +1680,15 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 b"c86_ic_deopt_call_handler_ptr",
                 cross86_aot_ic_deopt_call as *const () as u64,
             );
+        let has_ic_ec_handler = patch_exported_handler(
+                base_ptr,
+                dll_base,
+                opt_base,
+                opt_magic,
+                opt_size,
+                b"c86_ic_ec_call_handler_ptr",
+                cross86_aot_ic_ec_call as *const () as u64,
+            );
         let ic_cache_addr = find_exported_symbol_addr(
                 base_ptr,
                 dll_base,
@@ -1560,7 +1697,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
                 opt_size,
                 b"c86_ic_cache_v2",
             );
-        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr, has_ic_deopt_handler)
+        (meta, text, size_of_image, llvm_st, deopt_patched, pdata_rva, pdata_size, deps_v2, st_raw, ic_cache_addr, has_ic_deopt_handler, has_ic_ec_handler)
     };
     let deopt_table = llvm_st_slice.and_then(|raw| {
         crate::deopt_unwinder::parse_concatenated_llvm_stackmaps_to_c86deopt(raw, dll_base)
@@ -1847,6 +1984,7 @@ fn try_load_companion_aot(guest_base: u64, guest_size: u64, full_path: &[u16]) -
         fast_cache,
         ic_cache_addr,
         has_ic_deopt_handler,
+        has_ic_ec_handler,
     })
 }
 
@@ -1904,6 +2042,7 @@ fn probe_and_register_module(guest_rip: u64) {
 /// and bump each affected module's `smc_epoch` so in-flight direct AOT->AOT `BL` guards bail out (M3.3b/c).
 pub fn invalidate_range(range: Option<(u64, u64)>) {
     clear_direct_ec_cache();
+    invalidate_ic_cache_direct_ec_entries(range);
     let count = AOT_MODULE_COUNT.load(Ordering::Acquire);
     for i in 0..count {
         let ptr = AOT_MODULES[i].load(Ordering::Acquire);
@@ -3281,6 +3420,32 @@ pub unsafe extern "C" fn cross86_aot_ic_deopt_call(
     }
 }
 
+/// Checkpoint v65 (Unknown #203): Ultra-lightweight direct ARM64EC cross-DLL IC fast-path.
+/// Invoked directly by `@__c86_ext_call` when `@c86_ic_cache_v2` hits an `IC_BODY_FLAG_DIRECT_EC`
+/// entry (`ec_target_tagged = ec_addr | pending_rbx_home_write_bit`). Skips Rust bridge lookup,
+/// `AOT_EXT_CALLS` global atomic contention, `find_active_deopt_anchor`, and `DIRECT_EC_CACHE`
+/// probing while preserving `.hexpthk` home-slot writes and post-call invalidation draining.
+#[unsafe(export_name = "#cross86_aot_ic_ec_call")]
+pub unsafe extern "C" fn cross86_aot_ic_ec_call(
+    ec_target_tagged: u64,
+    st_ptr: *mut MiniGuestState,
+) {
+    let pending_rbx_home_write = (ec_target_tagged & 1) != 0;
+    let ec_addr = ec_target_tagged & !1;
+    if pending_rbx_home_write {
+        let st = unsafe { &mut *st_ptr };
+        if st.gpr[4] >= 0x1_0000 {
+            if let Some(slot) = st.gpr[4].checked_add(0x20) {
+                if fast_read_stack_u64(slot).is_some() {
+                    unsafe { (slot as *mut u64).write_unaligned(st.gpr[3]) };
+                }
+            }
+        }
+    }
+    unsafe { cross86_aot_call_arm64ec(ec_addr, st_ptr) };
+    drain_pending_invalidations_after_ec_call();
+}
+
 #[unsafe(export_name = "#cross86_aot_ext_call_bridge")]
 pub unsafe extern "C" fn cross86_aot_ext_call_bridge(
     target_rip: u64,
@@ -3485,9 +3650,37 @@ unsafe fn cross86_aot_ext_call_bridge_inner(
 
     if !aot_fast_ran {
         if let Some(ec_target) = resolve_direct_ec_target(target_rip, st) {
+            let mut mt_trigger = false;
             if !is_multi_threaded() {
                 if let Some(reason) = is_mt_trigger_ec_target(ec_target) {
+                    mt_trigger = true;
                     transition_to_multi_threaded(reason);
+                }
+            }
+            // Checkpoint v65 (Unknown #203): Cache non-MT-trigger (or post-MT) direct ARM64EC
+            // cross-DLL targets in the caller module's `@c86_ic_cache_v2` so hot Win32/CRT/OpenGL
+            // calls bypass the Rust bridge on subsequent invocations.
+            if !mt_trigger && !is_ic_cache_disabled() {
+                if let Some(cached_tagged) = direct_ec_cache_lookup(target_rip) {
+                    if cached_tagged > 1 && st.smc_epoch_ptr != 0 {
+                        let epoch_clean = (unsafe {
+                            (*(st.smc_epoch_ptr as *const AtomicU64)).load(Ordering::Relaxed)
+                        } as u32)
+                            == 0;
+                        if epoch_clean {
+                            if let Some((ic_cache_addr, has_ic_ec_handler)) =
+                                ic_cache_for_smc_epoch_ptr(st.smc_epoch_ptr)
+                            {
+                                if has_ic_ec_handler && ic_cache_addr != 0 {
+                                    populate_ic_cache_direct_ec_slot(
+                                        ic_cache_addr,
+                                        target_rip,
+                                        cached_tagged,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             unsafe { cross86_aot_call_arm64ec(ec_target, st_ptr) };
